@@ -1,0 +1,124 @@
+# 平台移植指南
+
+目标是复用状态机、任务调度和记忆策略，而不是强求所有端使用同一套网络、推理或存储实现。先构建 `agent_core`，再按平台能力实现 `include/agent/platform.hpp` 的接口。
+
+## 1. 移植原则
+
+- **核心不感知 OS**：不在核心引入 JNI、Objective-C、POSIX、RTOS 头文件或平台 SDK。
+- **能力按端注入**：某端没有本地 LLM、网络或系统工具时，对应可选依赖传 `nullptr`；调用到该能力时核心返回明确错误。
+- **主路径有界**：`tick()`、队列操作、存储操作和 `poll()` 不应长时间阻塞。慢操作交给 worker/RTOS 任务处理。
+- **内存预算先行**：统计对象静态大小、任务栈、线程/任务栈、DMA 与推理 arena；调低类型容量时同步更新测试和上下游协议。
+- **实时路径与 Agent 路径分离**：ISR 仅采样/入有界队列，不运行路由、摘要、推理、网络或阻塞存储。
+- **数据策略不隐式升级**：设备端必须明确标注受保护事实和归档授权，并提供删除、加密和保留周期策略。
+
+## 2. 平台接口清单
+
+| 接口 | 必需性 | 平台实现要点 |
+| --- | --- | --- |
+| `IEventQueue` | 必需 | 有界事件队列；多生产者/ISR 场景需安全实现并定义溢出策略 |
+| `ITaskSnapshotStore` | 必需 | 保存、加载、列举快照；若需重启恢复则使用持久化原子写入 |
+| `ITaskRouter` | 必需 | 异步选择继续/新建/恢复/澄清；可在手机或云端完成语义分类 |
+| `ITaskMemory` | 必需 | 任务记忆、受保护事实、归档、检索和压缩结果持久化 |
+| `ITokenCounter` | 必需 | 对目标模型实际输入格式精确计数 |
+| `IRuleEngine` | 必需 | 快速本地确定性规则；适合唤醒、手势、硬阈值等逻辑 |
+| `IAgentOutput` | 必需 | 有界发布用户响应；处理 UI/IPC 队列背压 |
+| `IContextCompressor` | 条件可选 | 可能触发高水位压缩时必须提供；否则该请求会报错。可在端侧或远端实现，核心会复核压缩后 token |
+| `IInferenceEngine` | 条件可选 | 普通文本默认会提交推理；仅当规则引擎能处理该产品接收的全部事件时才可不提供 |
+| `INetworkClient` | 可选 | 云端 Agent/服务请求；必须有超时、断网和取消/过期策略 |
+| `ISystemToolExecutor` | 可选 | OS 能力封装；必须做权限校验、参数校验和最小权限控制 |
+| `IRealtimeSession` | 实时多模态场景需要 | 长连接双向控制和媒体事件；媒体队列有界，时间戳/序号、消费确认和打断语义明确 |
+
+所有接口继承虚析构并使用 `noexcept`。对 submit/poll 异步接口：`submit()` 必须复制入参并快速返回 request ID；`poll()` 不阻塞，结果要写入调用者提供的固定容量对象。request ID 应能识别陈旧结果，失败不得返回部分伪造成功数据。
+
+`AgentCore` 持有接口引用或指针，故接口对象生命周期必须长于核心对象。传入空指针代表该能力不可用；一旦流程需要该能力，核心会返回错误，而不是自动模拟成功。核心状态只允许一个执行上下文访问。若 UI、音频、传感器或网络线程并发产生事件，应在线程安全队列处分界，而不是并发调用 `AgentCore::tick()`。
+
+`IRealtimeSession` 是事件驱动接口：控制方法快速返回 `RealtimeResult`，媒体/服务端状态通过 `poll()` 异步交付；`would_block` 不代表数据已发送，必须按原序号重试。生产实现可由单独 I/O worker 驱动，但公开 API 的 session 状态应由一个 owner 线程串行操作。
+
+实时会话的 C++ 调用、控制消息和 52 字节媒体包头格式见 [realtime-api.md](realtime-api.md)。实时 session 是设备/用户的通信会话，不等同于 Agent `TaskId`；一个长连接可跨多个任务 turn。
+
+## 3. Linux 服务端
+
+Linux 是行为和算法验证基线。当前仓库只带有内存型验证 adapter。生产替换建议按独立 adapter 实现：
+
+- `IEventQueue`：服务内部有界队列，并设置清晰的拒绝、背压或优先级丢弃规则。
+- `ITaskSnapshotStore` / `ITaskMemory`：SQLite 或其他事务数据库；保护快照状态转换和记忆提交一致性，做好加密、迁移和删除。
+- `ITaskRouter`：模型或分类器判断任务延续/切换；输入包括活跃任务和有限暂停任务目录，歧义应返回 `clarify`。
+- `ITokenCounter`：按实际模型模板、系统提示和工具 schema 计数。
+- `IContextCompressor`：生成结构化短期摘要，并原样保留受保护事实字段；摘要写入前核验容量。
+- `IInferenceEngine` / `INetworkClient`：异步请求池，带 deadline、限流、重试预算和请求追踪 ID。
+- `ISystemToolExecutor`：工具 allowlist、参数 schema、超时、审计和授权检查。
+
+若在 Linux 使用 `std::thread`、gRPC、Protobuf、SQLite 或 llama.cpp，尽量将这些依赖限制在 adapter/应用目标，不传入公共核心值类型，也不让库的全局状态隐式影响 AgentCore。
+
+## 4. Android
+
+使用 Android NDK 将纯 C++ 核心编译进 `.so`。JNI/Kotlin 层负责生命周期、权限、网络与系统服务桥接；不要让 JNI 对象或 `JNIEnv*` 进入核心库。
+
+- 在 JNI 调用线程中将 Java 字符串和对象转换到固定容量 C++ 值类型，并检查编码、长度和转换失败。
+- 网络、数据库和推理调用放在平台 worker；`poll()` 从完成队列读取结果。
+- WebSocket v1 可先复用 Android TLS/WebSocket 能力；若采用 WebRTC，则音视频走媒体轨、控制/转写走 DataChannel，保持 `IRealtimeSession` 不变。
+- 传感器/音频回调向 `IEventQueue` 投递轻量事件，不从回调直接执行 Agent。
+- 用 CMake Android toolchain 单独构建核心目标；可在 host Linux 跑核心测试，在设备上补集成测试。
+- Vulkan、NNAPI 或厂商 NPU 后端应封装在 `IInferenceEngine` 或新增计算接口中；当前核心并没有通用 `ComputeTask` API。
+
+## 5. iOS
+
+通过 Xcode/CMake iOS toolchain 将核心构建为静态库或 framework。使用 Objective-C++ 边界适配 Swift；Swift/Foundation 类型不要穿透到核心接口。
+
+- Swift/Objective-C++ 层负责应用生命周期、权限、Keychain 和系统框架调用。
+- Core ML、Metal 等实现放入 inference/compute adapter；核心维持 C++ ABI 边界。
+- 实时音视频可先用 WebSocket adapter；后续 WebRTC adapter 复用同一 session API，不让 Apple 框架类型进入公共 C++ 头文件。
+- 遵循 iOS 后台执行限制；异步请求必须允许挂起/恢复，并避免假设进程长期存活。
+- 通过 host 构建验证通用核心，再在 Xcode 做架构切片、签名和设备集成验证。
+
+当前仓库没有 Android/iOS toolchain 文件、桥接层或移动端 CI；这些步骤是接入建议，尚非现成构建目标。
+
+## 6. SoC Linux / AI 眼镜
+
+复用核心 C++ 目标与 Linux adapter 的接口设计，但根据镜像和 SoC 实际 ABI 替换工具链、sysroot、线程/网络/存储实现。不要因为 SoC 厂商提供 Linux 用户态就假定具备完整桌面发行版能力。
+
+- 先验证 C++ 标准库、异常/RTTI 选项、原子操作、文件系统和动态库支持。
+- 将推理 backend 与设备算子库隔离，按模型量化、RAM、NPU 驱动和热设计选择实现。
+- 对音频/传感器常开路径采用规则引擎和轻量特征事件；把摘要、语义路由和大模型请求委托给手机或云端。
+- 做长时间待机、弱网、设备热降频、内存压力与升级迁移测试。
+
+本项目没有 SoC 专属算子或 llama.cpp/TFLite 集成。选型需以具体芯片 SDK、模型和功耗实测为准。
+
+## 7. MCU / RTOS
+
+MCU 模式应视为“本地规则执行器”，而非完整大模型 Agent。优先构建 `agent_core` 子集，只接入可满足内存、实时与存储约束的能力。
+
+建议架构：
+
+```text
+ISR / DMA
+  -> 固定容量 SPSC 队列（只传小型采样/事件）
+  -> 高优先级传感器采集任务
+  -> 中优先级 AgentCore 任务 + IRuleEngine
+  -> 低优先级 IPC/串口/Wi-Fi 上报任务
+  -> 手机/网关执行语义路由、归档、摘要和 LLM
+```
+
+- ISR 中不调用 `AgentCore`、虚函数、日志、堆分配或存储驱动。队列必须经过目标编译器和芯片验证；Linux `FixedEventQueue` 单线程使用，不是 lock-free，也不是 ISR-safe。
+- 在 FreeRTOS/Zephyr 任务内单线程调用 `tick()`。给模型/网络能力传 `nullptr`，并保证规则、输出与必要 memory adapter 可用。
+- `RealtimePayload`/`RealtimeEvent` 只含元数据，媒体字节通过 `RealtimeMediaView` 非拥有视图或在 adapter 自有媒体池中传递，所以事件本身可安全放入有界队列。但 Linux loopback 仍静态预留上传/事件环形队列和媒体池（上传 4 槽 + 下行 8 槽 × 1 KiB）；小 SRAM MCU 不应实例化该 loopback 或把大媒体池放进核内，应由手机/网关承载实时媒体，MCU 只发送轻量传感器事件。若必须直连 MCU 媒体，应实现基于静态 DMA pool 的 `IRealtimeSession`，`borrow_media()` 返回 DMA 缓冲视图，并维持同样的背压、帧序号和取消语义。
+- 通过静态任务栈、静态队列和链接脚本控制内存。当前代码避免动态容器，但 C++ 虚接口、RTOS adapter、libc、启动代码及第三方库是否分配，仍需全链路审计。
+- `FixedText` 是字节数组，不是 Unicode 字符容器；UTF-8 文本截断/长度需由边界层按字节容量校验，禁止在码点中间截断。
+- `noexcept` 不能替代无分配证明。用 map 文件、heap hook、链接符号检查和运行期分配监控确认目标固件没有非预期堆使用。
+- 评估 `uint32_t` 时间回绕、任务 ID 回绕、时钟单调性、掉电写入和 NVM 擦写寿命。
+- 视资源情况裁剪 `TaskStack`、任务快照、归档和 token 计数；若需要编译开关，应保持不同配置下值类型布局与 IPC ABI 明确一致。
+
+当前没有 FreeRTOS/Zephyr BSP、ISR 队列或 MCU 交叉编译测试。必须在目标硬件上验证栈水位、WCET、延迟、丢包、功耗和掉电恢复。
+
+## 8. 跨端验证清单
+
+每个新平台至少验证：
+
+- 核心目标能独立交叉编译，公共头文件不泄漏平台依赖。
+- 接口对象生命周期正确，所有异步提交参数都有独立副本。
+- 每个 backend 的 pending、ready、failed、超时和队列满载路径均有测试。
+- 快照保存/加载、切换任务、掉电/进程重启恢复状态一致。
+- token counter 与目标模型真实模板对齐；压缩后超过低水位会失败关闭。
+- `task_only` 数据不进入长期归档，授权记录按承诺持久化，删除策略可验证。
+- 最大文本、任务目录、归档、工具参数和输出队列达到上限时行为确定。
+- 线程、ISR、功耗、栈/堆使用、内存碎片和长期运行符合平台目标。

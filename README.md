@@ -5,6 +5,13 @@ platform-injected services. Linux is the executable validation target. Android,
 iOS, SoC Linux, and RTOS ports implement the interfaces in
 `include/agent/platform.hpp`.
 
+## Developer documentation
+
+- [Architecture and design principles](docs/architecture.md)
+- [Development, build, and test guide](docs/development.md)
+- [Realtime multimodal API and wire protocol](docs/realtime-api.md)
+- [Platform porting guide](docs/porting.md)
+
 ## Runtime flow
 
 ```text
@@ -18,6 +25,10 @@ routing, compression, inference, network, and tools all use submit/poll APIs.
 The UI can remain a single conversation stream: `AgentResponse` carries an
 internal task ID for rendering or diagnostics, while the UI decides whether to
 show it.
+
+Live audio/image/video uses the separate `IRealtimeSession` event API described
+in [the realtime guide](docs/realtime-api.md). It is not yet bridged into task
+memory or the `AgentCore` request/response state machine.
 
 `TaskStack` owns one active task and delegates snapshots to
 `ITaskSnapshotStore`. New-task routing snapshots and suspends the active task;
@@ -71,6 +82,7 @@ Commands:
 - `/resume <id> <text>` restores a suspended task.
 - `/archive <text>` opts that turn into exact archival.
 - `/recall <phrase>` searches the active task's archive.
+- `/important <text>` marks the input as protected and explicitly archiveable.
 - `tool:<text>` and `remote:<text>` exercise tool and network routes.
 - `/wake`, `/gesture`, and `/threshold <value>` exercise inference-free rules.
 

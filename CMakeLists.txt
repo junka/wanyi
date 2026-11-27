@@ -20,7 +20,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
-    add_library(agent_linux platform/linux/linux_adapters.cpp)
+    add_library(agent_linux
+        platform/linux/linux_adapters.cpp
+        platform/linux/realtime_loopback.cpp
+    )
     target_include_directories(agent_linux PUBLIC include platform/linux)
     target_link_libraries(agent_linux PUBLIC agent_core)
     target_compile_features(agent_linux PUBLIC cxx_std_17)

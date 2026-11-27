@@ -1,6 +1,7 @@
 #include "agent/agent_core.hpp"
 #include "agent/basic_rules.hpp"
 #include "linux_adapters.hpp"
+#include "realtime_loopback.hpp"
 
 #include <array>
 #include <cstddef>
@@ -426,6 +427,349 @@ bool test_fixed_queue_capacity() {
     return expect(!queue.try_push(event), "queue should reject overflow without allocation");
 }
 
+bool test_realtime_session_contract() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    LoopbackRealtimeSession session;
+    RealtimeSessionConfig config;
+    config.model.assign("loopback-realtime");
+    config.input_modalities =
+        modality_mask(RealtimeModality::text) |
+        modality_mask(RealtimeModality::audio) |
+        modality_mask(RealtimeModality::image) |
+        modality_mask(RealtimeModality::video);
+    config.output_modalities =
+        modality_mask(RealtimeModality::text) |
+        modality_mask(RealtimeModality::audio);
+    config.endpoint_mode = RealtimeEndpointMode::manual;
+    config.receive_window = 1;
+
+    bool ok = expect(config.is_valid(), "realtime session config should validate");
+    RealtimeSessionConfig semantic_config = config;
+    semantic_config.endpoint_mode = RealtimeEndpointMode::semantic_endpointing;
+    semantic_config.semantic_min_silence_ms = 900;
+    semantic_config.semantic_max_wait_ms = 1500;
+    ok = expect(semantic_config.is_valid(),
+                "semantic endpoint settings should accept a bounded wait range") && ok;
+    semantic_config.semantic_max_wait_ms = 800;
+    ok = expect(!semantic_config.is_valid(),
+                "semantic endpoint settings should reject an inverted wait range") && ok;
+    semantic_config.semantic_max_wait_ms = 1500;
+    LoopbackRealtimeSession semantic_session;
+    ok = expect(semantic_session.open(53, semantic_config) == RealtimeResult::unsupported,
+                "loopback should reject semantic VAD it does not implement") && ok;
+    RealtimeSessionConfig rtc_required = config;
+    rtc_required.transport = RealtimeTransportPreference::require_rtc_media;
+    LoopbackRealtimeSession rtc_session;
+    ok = expect(rtc_session.open(54, rtc_required) == RealtimeResult::unsupported,
+                "required RTC transport should fail when the adapter lacks RTC") && ok;
+    config.transport = RealtimeTransportPreference::prefer_rtc_media;
+    ok = expect(session.open(54, RealtimeSessionConfig{}) ==
+                         RealtimeResult::invalid_argument,
+                     "session setup should reject a missing model") &&
+              expect(session.open(55, config) == RealtimeResult::accepted,
+                     "preferred RTC may fall back to a WebSocket-capable adapter") && ok;
+
+    RealtimeEvent event;
+    ok = expect(session.poll(event) == RealtimePollStatus::ready &&
+                    event.kind == RealtimeEventKind::session_ready &&
+                    event.session_id == 55 &&
+                    event.negotiation.media_transport ==
+                        RealtimeMediaTransport::websocket &&
+                    event.negotiation.endpoint_mode == RealtimeEndpointMode::manual,
+                "session readiness should report negotiated transport and endpoint") && ok;
+
+    RealtimeTurnOptions options;
+    options.automatic_response = false;
+    ok = expect(session.begin_turn(55, 7, options) == RealtimeResult::accepted,
+                "session should start a logical turn") && ok;
+    ok = expect(session.poll(event) == RealtimePollStatus::ready &&
+                    event.kind == RealtimeEventKind::turn_started &&
+                    event.turn_id == 7,
+                "turn start should be observable") && ok;
+
+    RealtimeInputPacket packet;
+    packet.session_id = 55;
+    packet.turn_id = 7;
+    packet.payload.modality = RealtimeModality::audio;
+    packet.payload.encoding = RealtimeEncoding::opus;
+    packet.payload.frame_id = 1;
+    packet.payload.total_bytes = 4;
+    packet.payload.size = 4;
+    packet.payload.final_fragment = true;
+    std::array<std::uint8_t, kRealtimePayloadCapacity> media_bytes{};
+    media_bytes[0] = 0x11;
+    media_bytes[1] = 0x22;
+    media_bytes[2] = 0x33;
+    media_bytes[3] = 0x44;
+    packet.media.data = media_bytes.data();
+    packet.media.size = packet.payload.size;
+
+    // A payload that claims bytes the view does not provide is malformed.
+    RealtimeInputPacket bad_media = packet;
+    bad_media.sequence = 1;
+    bad_media.media.size = 0;
+    ok = expect(session.send(bad_media) == RealtimeResult::invalid_argument,
+                "media view must match the payload size") && ok;
+    bad_media.media.size = 3;
+    ok = expect(session.send(bad_media) == RealtimeResult::invalid_argument,
+                "truncated media view must be rejected") && ok;
+
+    for (std::uint32_t sequence = 1;
+         sequence <= LoopbackRealtimeSession::kUploadQueueCapacity;
+         ++sequence) {
+        packet.sequence = sequence;
+        packet.payload.frame_id = sequence;
+        media_bytes[0] = static_cast<std::uint8_t>(sequence);
+        ok = expect(session.send(packet) == RealtimeResult::accepted,
+                    "bounded upload queue should accept packets up to capacity") && ok;
+    }
+    packet.sequence = static_cast<std::uint32_t>(
+        LoopbackRealtimeSession::kUploadQueueCapacity + 1);
+    packet.payload.frame_id = packet.sequence;
+    ok = expect(session.send(packet) == RealtimeResult::would_block,
+                "full upload queue should report backpressure instead of dropping") && ok;
+
+    RealtimeInputPacket uploaded;
+    RealtimeMediaView uploaded_media;
+    ok = expect(session.take_uploaded(uploaded, uploaded_media) &&
+                    uploaded.sequence == 1 &&
+                    uploaded_media.size == 4 &&
+                    uploaded_media.data != nullptr &&
+                    uploaded_media.data[0] == 0x01 &&
+                    uploaded_media.data[3] == 0x44,
+                "transport progress should free the oldest upload slot and expose "
+                "its own adapter-owned copy of the bytes") && ok;
+    // Retry the blocked packet with the same sequence after a slot frees up.
+    media_bytes[0] = static_cast<std::uint8_t>(packet.sequence);
+    ok = expect(session.send(packet) == RealtimeResult::accepted,
+                "blocked packet should be retryable with the same sequence") && ok;
+    // Each taken upload must report its own bytes, not the slot it shifted into.
+    std::uint32_t drained = 0;
+    while (session.take_uploaded(uploaded, uploaded_media)) {
+        ok = expect(uploaded_media.size == 4 &&
+                        uploaded_media.data[0] ==
+                            static_cast<std::uint8_t>(uploaded.sequence),
+                    "each dequeued upload keeps its own media bytes") && ok;
+        ++drained;
+    }
+    ok = expect(drained == LoopbackRealtimeSession::kUploadQueueCapacity,
+                "draining should visit every queued upload once") && ok;
+
+    RealtimeInputPacket image;
+    image.session_id = 55;
+    image.turn_id = 7;
+    image.payload.modality = RealtimeModality::image;
+    image.payload.encoding = RealtimeEncoding::jpeg;
+    image.payload.frame_id = 90;
+    image.payload.total_bytes = 6;
+    image.payload.width = 2;
+    image.payload.height = 2;
+    image.payload.size = 4;
+    image.payload.final_fragment = false;
+    image.media.data = media_bytes.data();
+    image.media.size = image.payload.size;
+    image.sequence = 5;
+    ok = expect(session.send(image) == RealtimeResult::invalid_argument,
+                "sequence reuse must be rejected after an accepted packet") && ok;
+    image.sequence = 6;
+    ok = expect(session.send(image) == RealtimeResult::accepted,
+                "first image fragment should be accepted") && ok;
+    image.sequence = 7;
+    image.payload.byte_offset = 4;
+    image.payload.size = 2;
+    image.media.size = image.payload.size;
+    image.payload.final_fragment = true;
+    ok = expect(session.send(image) == RealtimeResult::accepted,
+                "final image fragment should complete the frame") && ok;
+    ok = expect(session.abort_media_frame(55, 7, 90) == RealtimeResult::accepted &&
+                    !session.take_uploaded(uploaded),
+                "aborting an image frame should remove queued fragments") && ok;
+
+    RealtimeInputPacket video;
+    video.session_id = 55;
+    video.turn_id = 7;
+    video.sequence = 8;
+    video.payload.modality = RealtimeModality::video;
+    video.payload.encoding = RealtimeEncoding::h264_annexb;
+    video.payload.frame_id = 91;
+    video.payload.total_bytes = 8;
+    video.payload.width = 640;
+    video.payload.height = 360;
+    video.payload.size = 8;
+    video.payload.final_fragment = true;
+    video.payload.key_frame = true;
+    video.media.data = media_bytes.data();
+    video.media.size = video.payload.size;
+    ok = expect(session.send(video) == RealtimeResult::accepted &&
+                    session.take_uploaded(uploaded) &&
+                    uploaded.payload.modality == RealtimeModality::video &&
+                    uploaded.payload.key_frame,
+                "H.264 video frames should preserve timestamp and keyframe metadata") && ok;
+
+    packet.sequence = 9;
+    packet.media = RealtimeMediaView{};
+    packet.payload.modality = RealtimeModality::text;
+    packet.payload.encoding = RealtimeEncoding::utf8;
+    packet.payload.frame_id = 0;
+    packet.payload.total_bytes = 0;
+    packet.payload.size = 0;
+    packet.payload.final_fragment = true;
+    packet.payload.text.assign("look at this image");
+    ok = expect(session.send(packet) == RealtimeResult::accepted,
+                "text can share a realtime turn with media") && ok;
+    ok = expect(session.take_uploaded(uploaded) && uploaded.payload.text.equals(
+                    "look at this image"),
+                "transport adapter should own a copy of accepted input") && ok;
+
+    ok = expect(session.end_input(55, 7) == RealtimeResult::accepted &&
+                    session.request_response(55, 7) == RealtimeResult::accepted,
+                "manual turn should support end-input and response-create controls") && ok;
+
+    RealtimeEvent audio;
+    audio.turn_id = 7;
+    audio.kind = RealtimeEventKind::output_audio;
+    audio.requires_ack = true;
+    audio.payload.modality = RealtimeModality::audio;
+    audio.payload.encoding = RealtimeEncoding::opus;
+    audio.payload.frame_id = 1;
+    audio.payload.total_bytes = 2;
+    audio.payload.size = 2;
+    audio.payload.final_fragment = true;
+    std::array<std::uint8_t, kRealtimePayloadCapacity> downlink_bytes{};
+    downlink_bytes[0] = 0xAB;
+    downlink_bytes[1] = 0xCD;
+    RealtimeMediaView downlink_media;
+    downlink_media.data = downlink_bytes.data();
+    downlink_media.size = 2;
+    ok = expect(session.inject_server_event(audio) == RealtimeResult::invalid_argument,
+                "audio events must carry a matching media view") && ok;
+    ok = expect(session.inject_server_event(audio, downlink_media) ==
+                    RealtimeResult::accepted,
+                "loopback should inject a server audio event") && ok;
+    ok = expect(session.inject_server_event(audio, downlink_media) ==
+                    RealtimeResult::would_block,
+                "receive window should bound unacknowledged media") && ok;
+    ok = expect(session.acknowledge(55, 3) == RealtimeResult::invalid_argument,
+                "media cannot be acknowledged before it is polled by the consumer") && ok;
+    ok = expect(session.poll(event) == RealtimePollStatus::ready &&
+                    event.kind == RealtimeEventKind::output_audio &&
+                    event.requires_ack,
+                "downlink audio should be delivered as a typed event") && ok;
+    RealtimeMediaView borrowed;
+    ok = expect(!session.borrow_media(55, event.event_id + 1, borrowed),
+                "undelivered event should not expose media") && ok;
+    ok = expect(session.borrow_media(55, event.event_id, borrowed) &&
+                    borrowed.size == 2 && borrowed.data != nullptr &&
+                    borrowed.data[0] == 0xAB && borrowed.data[1] == 0xCD,
+                "borrowed media should expose the adapter-owned audio bytes") && ok;
+    ok = expect(session.acknowledge(55, event.event_id) == RealtimeResult::accepted,
+                "consumer should return credit after accepting playback data") && ok;
+    ok = expect(!session.borrow_media(55, event.event_id, borrowed),
+                "acknowledged media should no longer be borrowable") && ok;
+    ok = expect(session.inject_server_event(audio, downlink_media) ==
+                    RealtimeResult::accepted,
+                "acknowledgement should return receive capacity") && ok;
+    ok = expect(session.poll(event) == RealtimePollStatus::ready &&
+                    session.acknowledge(55, event.event_id) == RealtimeResult::accepted,
+                "subsequent media event should be independently acknowledged") && ok;
+
+    RealtimeEvent text_delta;
+    text_delta.turn_id = 7;
+    text_delta.kind = RealtimeEventKind::output_text_delta;
+    text_delta.payload.text.assign("hello");
+    ok = expect(session.inject_server_event(text_delta) == RealtimeResult::accepted &&
+                    session.poll(event) == RealtimePollStatus::ready &&
+                    event.kind == RealtimeEventKind::output_text_delta &&
+                    event.payload.text.equals("hello"),
+                "text deltas should be delivered independently from audio") && ok;
+
+    ok = expect(session.interrupt(55, 7, 12) == RealtimeResult::accepted &&
+                    session.poll(event) == RealtimePollStatus::ready &&
+                    event.kind == RealtimeEventKind::response_interrupted &&
+                    event.response_id == 12,
+                "barge-in should produce an explicit response interruption") && ok;
+    ok = expect(session.reconnect(55, event.sequence) == RealtimeResult::unsupported,
+                "loopback should report that session resumption is unsupported") && ok;
+    ok = expect(session.close(55) == RealtimeResult::accepted &&
+                    session.poll(event) == RealtimePollStatus::ready &&
+                    event.kind == RealtimeEventKind::session_closed &&
+                    session.poll(event) == RealtimePollStatus::closed,
+                "closing should drain a final event before reporting closed") && ok;
+    return ok;
+}
+
+bool test_realtime_discontinuity_and_failure() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    RealtimeSessionConfig config;
+    config.model.assign("loopback-realtime");
+    config.endpoint_mode = RealtimeEndpointMode::manual;
+
+    LoopbackRealtimeSession session;
+    bool ok = expect(session.open(70, config) == RealtimeResult::accepted,
+                     "plain audio session should open");
+    RealtimeEvent event;
+    while (session.poll(event) == RealtimePollStatus::ready) {
+    }
+
+    std::array<std::uint8_t, 4> bytes{};
+    RealtimeInputPacket audio;
+    audio.session_id = 70;
+    audio.turn_id = 20;
+    audio.payload.modality = RealtimeModality::audio;
+    audio.payload.encoding = RealtimeEncoding::opus;
+    audio.payload.total_bytes = 4;
+    audio.payload.size = 4;
+    audio.payload.final_fragment = true;
+    audio.media.data = bytes.data();
+    audio.media.size = 4;
+
+    ok = expect(session.begin_turn(70, 20, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted,
+                "turn for discontinuity check should start") && ok;
+    audio.sequence = 1;
+    audio.payload.frame_id = 1;
+    ok = expect(session.send(audio) == RealtimeResult::accepted, "audio accepted") && ok;
+    audio.sequence = 2;
+    audio.payload.frame_id = 2;
+    ok = expect(session.send(audio) == RealtimeResult::accepted, "audio accepted") && ok;
+
+    ok = expect(session.interrupt(70, 20, 5) == RealtimeResult::accepted &&
+                    session.dropped_audio_fragments() == 2,
+                "interrupt should record the discarded, unsent audio fragments") && ok;
+    while (session.poll(event) == RealtimePollStatus::ready) {
+    }
+
+    ok = expect(session.begin_turn(70, 21, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted,
+                "post-interrupt turn should start") && ok;
+    audio.turn_id = 21;
+    audio.sequence = 3;
+    audio.payload.frame_id = 3;
+    ok = expect(session.send(audio) == RealtimeResult::accepted, "audio accepted") && ok;
+    RealtimeInputPacket uploaded;
+    ok = expect(session.take_uploaded(uploaded) && uploaded.payload.discontinuity,
+                "first audio after barge-in must be flagged as a discontinuity") && ok;
+    audio.sequence = 4;
+    audio.payload.frame_id = 4;
+    ok = expect(session.send(audio) == RealtimeResult::accepted &&
+                    session.take_uploaded(uploaded) && !uploaded.payload.discontinuity,
+                "continuity flag should clear once the gap has been signalled") && ok;
+
+    LoopbackRealtimeSession failed_session;
+    ok = expect(failed_session.open(71, config) == RealtimeResult::accepted,
+                "second session should open") && ok;
+    while (failed_session.poll(event) == RealtimePollStatus::ready) {
+    }
+    failed_session.fail_transport();
+    ok = expect(failed_session.poll(event) == RealtimePollStatus::failed,
+                "transport failure should surface as RealtimePollStatus::failed") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -438,6 +782,8 @@ int main() {
     ok = test_sensor_rules_without_inference() && ok;
     ok = test_archive_and_hysteresis_compression() && ok;
     ok = test_fixed_queue_capacity() && ok;
+    ok = test_realtime_session_contract() && ok;
+    ok = test_realtime_discontinuity_and_failure() && ok;
     if (!ok) {
         return 1;
     }

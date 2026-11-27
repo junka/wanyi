@@ -1,0 +1,168 @@
+# 架构与设计原则
+
+本文描述当前仓库中已经实现的 C++17 Agent 核心。平台接入和生产服务中尚未落地的能力会明确标为“适配器职责”或“后续工作”。
+
+## 1. 设计目标
+
+### 单一交互流，多个后台任务
+
+面向用户的 UI 可以始终保持一条连续对话流，不要求用户手动创建或切换会话。内部仍为每个独立目标维护 `TaskId`、任务摘要和任务记忆。路由器根据输入决定继续当前任务、创建新任务、恢复暂停任务或要求用户澄清。任务 ID 是运行时与诊断信息，不要求 UI 将其暴露为会话切换控件。
+
+当前 Linux demo 使用显式命令 `/new` 和 `/resume` 验证任务生命周期；`StubTaskRouter` 不具备语义意图识别。自动语义路由属于生产 `ITaskRouter` 适配器的职责。
+
+### 显式状态，不使用黑盒循环
+
+一次事件通过 `AgentCore::tick()` 推进。每次调用只执行一个有限步骤或轮询一个异步后端，不在核心内等待网络、模型或工具完成。状态和完成条件可检查、可测试，也便于将事件循环接入服务线程或 RTOS 任务。
+
+### 核心与平台依赖反转
+
+`agent_core` 只依赖固定容量值类型和抽象接口。队列、任务路由、记忆存储、tokenizer、压缩器、推理、网络、工具及输出通过构造函数注入。核心不直接依赖操作系统、数据库、HTTP 栈、推理 SDK 或 UI 框架。
+
+### 有界资源与明确失败
+
+核心数据结构使用 `FixedText`、`std::array` 和固定容量结构，不依赖 `std::string`、`std::vector` 等动态容器。容量不足、后端失败、上下文无法压到目标范围时以失败结果返回，不静默丢弃受保护事实或已获授权的归档记录。核心中的固定容量不代表所有平台适配器天然无分配；各端必须审计自己的运行时和第三方库。
+
+### 隐私策略显式输入
+
+核心不推断输入是否包含 PII，也不自动授予长期留存权限。调用方应为事件设置 `protected_fact` 和 `RetentionPolicy`。归档仅允许 `archive_allowed` 记录；受保护事实与归档授权是两个独立维度：前者表示压缩时不得丢弃，后者表示允许保留到归档层。
+
+## 2. 模块结构
+
+```text
+app/linux_demo.cpp                 Linux 命令行入口与对象组装
+platform/linux/                   固定容量队列、内存存储和确定性桩后端
+src/agent_core.cpp                事件编排、状态迁移、上下文调度
+src/task_stack.cpp                活跃任务、暂停快照和恢复
+src/basic_rules.cpp               不依赖模型的传感器规则
+include/agent/types.hpp           事件、任务、记忆、请求/响应值类型
+include/agent/platform.hpp        核心依赖的接口契约
+include/agent/realtime.hpp        双向实时会话与多模态分片契约
+include/agent/fixed_text.hpp      固定容量文本类型
+tests/core_tests.cpp              Linux 验证适配器上的行为测试
+```
+
+依赖方向：
+
+```text
+应用装配层
+  ├── AgentCore / TaskStack
+  │     ├── 固定容量领域类型
+  │     └── 平台接口（虚接口）
+  └── 平台适配器实现接口
+```
+
+`agent_core` 是可单独构建的目标。`agent_linux` 仅为 Linux demo 和测试提供验证实现，不是核心依赖。
+
+实时音视频会话与 `AgentCore` request/response 流程并列。普通文字问答和后台任务继续使用 `IInferenceEngine`/`INetworkClient`；连续语音、图像帧、视频和流式语音回复使用 `IRealtimeSession`。两者共享领域层的任务/记忆概念，但实时通道目前尚未自动接入 `TaskStack` 或 `ITaskMemory`。
+
+## 3. 运行时流程与状态机
+
+核心状态定义在 `AgentState`：
+
+| 状态 | 含义 | 完成后的转移 |
+| --- | --- | --- |
+| `idle` | 等待事件；取出事件后先尝试规则处理 | 规则命中则派发；普通文本提交任务路由 |
+| `waiting_task_route` | 等待 `ITaskRouter` 返回任务动作 | `clarify` 发布澄清；其他动作更新任务栈并装配上下文 |
+| `waiting_compression` | 等待 `IContextCompressor` 返回摘要与近期记忆 | 重新计数并持久化压缩结果，然后提交推理 |
+| `waiting_inference` | 等待本地/云端推理决策 | 直接回复、调用工具或委派网络 |
+| `waiting_tool` | 等待系统工具结果 | 结束本轮并写入任务记忆 |
+| `waiting_network` | 等待远端处理结果 | 结束本轮并写入任务记忆 |
+
+同步流转概览：
+
+```text
+事件队列
+  -> 规则引擎（命中时可不经过 LLM）
+  -> 任务路由 -> 更新/恢复 TaskStack
+  -> 回忆任务上下文 -> 可选归档检索 -> token 预算判断
+  -> 可选：压缩前归档 -> 压缩 -> 复核 token -> 持久化压缩结果
+  -> 推理 -> reply / tool / remote
+  -> 写入本轮记忆 -> 发布 AgentResponse
+```
+
+`TickResult` 的意义：
+
+- `idle`：当前没有可处理事件，或核心已回到空闲且没有新进展。
+- `progress`：本次调用推进了状态、提交了工作或发布了响应。
+- `waiting`：异步后端仍处于 `PollStatus::pending`，调用方之后应再次 tick。
+- `error`：本轮失败；核心会尝试发布错误响应并返回空闲，当前没有内建自动重试队列。
+
+后端 `poll()` 必须有界且非阻塞。长期操作应在适配器内部使用超时，并最终报告 `ready` 或 `failed`；接口没有通用取消操作。`AgentCore` 是单消费者状态机，不承诺可被多个线程并发调用。
+
+规则引擎在任务路由之前运行。当前 `BasicSensorRules` 可对唤醒词、手势直接回复，并把阈值事件转成工具调用；它不创建任务，也不经过推理。没有规则处理的非文本传感器事件会产生错误。
+
+## 4. 任务栈与快照
+
+这里的“任务栈”不是任意深度的调用栈：运行时只有一个活跃任务，其他任务以暂停快照形式保存在 `ITaskSnapshotStore` 中。路由请求包含活跃快照和有界的暂停任务目录。
+
+- `continue_active`：更新活跃任务时间戳；若尚无活跃任务，则创建一个。
+- `new_task`：先保存并暂停旧任务，再创建新任务。
+- `resume_task`：加载目标暂停快照；必要时先暂停当前任务，再激活目标。
+- `clarify`：不改动任务栈，不创建快照，直接将澄清问题返回给用户。
+- `AgentCore::restore_task(id)`：只允许在核心空闲时调用，适用于启动时恢复持久化任务。
+
+`TaskSnapshot` 当前包含 ID、状态、更新时间、轮数、标题和短期摘要。近期逐字记录和归档不在快照值本身，而通过 `ITaskMemory` 单独读取。要支持进程重启，平台必须让快照存储和记忆存储均持久化；Linux 验证 store 仅在进程内有效。
+
+任务创建、暂停和恢复可能涉及多个存储写入。当前接口没有跨快照/记忆的事务，平台存储应保证单次 `save` 原子性，并在掉电恢复、容量耗尽和部分失败时定义一致性策略。核心在常见失败路径尝试恢复原活跃任务，但不能代替底层事务。
+
+## 5. 记忆层次与生命周期
+
+工作上下文由 `MemoryContext` 提供给 token counter、compressor、推理和网络请求，字段为：
+
+| 字段 | 当前用途 |
+| --- | --- |
+| `summary` | 来自当前任务快照的短期摘要 |
+| `recent` | 同任务内近期对话记录；Linux store 优先返回最新记录 |
+| `protected_facts` | 独立于近期记忆的受保护事实，压缩请求必须保留 |
+| `archive` | 本轮显式检索到的归档命中，不在每轮自动装入上下文 |
+| `recent_truncated` | 记忆适配器因上下文容量限制截断近期记录时置位 |
+
+成功结束的文本事件会写入用户输入和 Agent 输出；Agent 输出继承本轮 retention policy，但不会被标为 protected fact。若任一必要写入失败，本轮按错误处理。接口当前没有成对写入事务，因此后端需使用幂等键（例如 task/event/role）防止重试产生重复数据。
+
+短期摘要保存在 `TaskSnapshot::summary`。压缩结果替换摘要和近期上下文；受保护事实及已检索归档保持独立。具体如何生成高质量语义摘要由 `IContextCompressor` 实现，Linux 的 `BoundedExtractiveCompressor` 仅按行截取文本，不理解语义。
+
+长期归档需显式允许：`RetentionPolicy::archive_allowed`。归档检索通过 `search_archive` 完成；当前 Linux 实现是精确子串搜索，最多返回 4 条最新命中。语义/向量检索、持久化、加密、删除策略和跨设备同步均不属于现有核心实现。
+
+隐私注意：若调用方同时设置 `protected_fact=true` 与 `archive_allowed`，该事实在压缩前会进入归档。需要“保留在任务内但不进入长期归档”的敏感事实，应设 `task_only`。平台负责授权、数据加密、用户删除请求和保留期限。
+
+## 6. Token 预算与滞回压缩
+
+默认 `ContextBudget`：最大输入预算 4096 token，高水位 80%，低水位 50%。`max_tokens` 应是扣除 system prompt、工具 schema 和输出 token 预留后的实际输入预算。
+
+1. 每次推理前，由 `ITokenCounter` 统计最终组装上下文；达到或超过高水位时触发压缩。
+2. 压缩前调用 `archive_before_compression(task_id)`，保证允许归档的可回溯记录先被处理。
+3. compressor 收到低水位对应的 `target_tokens`，返回新摘要和近期记忆。
+4. 核心使用同一 token counter 重新计数；高于低水位即拒绝结果，不提交推理。
+5. 只有复核通过后才写入压缩记忆和任务摘要；受保护事实/归档上下文不由 compressor 改写。
+
+预算必须满足：`max_tokens > 0`、`0 < target_percent < trigger_percent <= 100`，且两个百分比换算后的 token 数均非零。token 计数失败、压缩器缺失、归档失败或压缩结果未达标都会显式报错。若固定内容本身（输入、标题、受保护事实、归档结果等）已超过低水位，当前核心不会擅自删除这些内容，而是失败；产品层应决定是否缩短输入、减少检索结果或向用户说明。
+
+生产 tokenizer 必须使用目标模型真实的 tokenizer，并对实际发送的 prompt 计数。Linux `ApproxTokenCounter` 使用约 4 字节估算 1 token，仅用于演示和确定性测试。
+
+## 7. 固定容量参考
+
+`FixedText<N>` 的 `N` 是底层数组大小，最多可保存 `N - 1` 个内容字节，剩余 1 字节用于 `\0`。超长赋值/追加返回 `false`，不会部分截断。
+
+| 类型 | 数组大小 | 最大内容字节数 |
+| --- | ---: | ---: |
+| `Text` | 192 | 191 |
+| `MemoryText` | 512 | 511 |
+| `TaskTitle` | 64 | 63 |
+| `TaskSummary` | 256 | 255 |
+| `ToolName` | 32 | 31 |
+| `ToolArgs` | 128 | 127 |
+
+其他主要上限：任务目录 8，单次归档检索结果 4。Linux 验证适配器额外限制：事件队列 16、任务快照 8、每任务近期记录 12、每任务受保护事实 8、全局归档记录 32。超限时操作失败，不应将这些 Linux 数字误认为所有平台的强制值。
+
+实时通道的值类型只含元数据：`RealtimePayload` 约 240 字节、`RealtimeEvent` 约 664 字节，媒体字节经 `RealtimeMediaView` 借用或在 adapter 自有池中持有，因此事件可在有界队列中整体复制。loopback 的媒体池为上传 4 槽 + 下行 8 槽，每槽 1 KiB。
+
+## 8. 当前未实现的生产能力
+
+- Linux router 不做语义意图分类；Linux inference、network 和 tool 都是确定性桩。
+- Linux store 不落盘、不加密、不跨进程保留；archive 只做精确子串搜索。
+- Linux tokenizer 是字节近似；压缩器是抽取式截断，不是模型摘要。
+- 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索、统一工具授权或自动 PII 识别。
+- 当前单活跃任务加暂停目录，不支持多个并行 Agent 执行，也无持久化事件队列和自动重试机制。
+- 多模态实时 API 已定义固定容量 session/turn/packet/event 契约并有 Linux loopback 验证；媒体字节不内嵌于公共事件类型。目前没有生产 WebSocket/WebRTC adapter，也没有把最终转写/回复自动提交到任务记忆的 bridge。
+
+新接入的生产功能应通过平台接口实现，或先评估后扩展核心值类型和接口；不要在 `agent_core` 中直接引入某个平台 SDK。
