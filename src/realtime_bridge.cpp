@@ -3,10 +3,6 @@
 namespace agent {
 namespace {
 
-bool append_text(Text& destination, const char* source, std::size_t size) noexcept {
-    return destination.append(source, size);
-}
-
 bool assign_truncated(Text& destination,
                       const char* source,
                       std::size_t size) noexcept {
@@ -142,8 +138,10 @@ bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
                 reply_active_ = true;
             }
             if (!reply_overflow_ &&
-                !append_text(reply_, event.payload.text.c_str(),
-                             event.payload.text.size())) {
+                !reply_.append(event.payload.text.c_str(),
+                               event.payload.text.size())) {
+                // Exceeded the bounded reply buffer; the reply will be dropped
+                // at completion rather than persisted truncated.
                 reply_overflow_ = true;
             }
             return true;
