@@ -310,7 +310,10 @@ bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
     if (bound_task_ == 0) {
         return true;
     }
-    if (!reply_.empty()) {
+    // Never persist a reply that exceeded the bounded buffer: a truncated
+    // assistant turn in long-term memory is worse than no entry. The user
+    // transcript is already recorded, so the turn still exists.
+    if (!reply_.empty() && !reply_overflow_) {
         MemoryEntry entry;
         entry.role = MemoryRole::agent;
         // Shares the user entry's turn id; stores dedupe on (task, turn, role).
@@ -329,7 +332,8 @@ bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
         }
         ++replies_recorded_;
     }
-    if (publisher_ != nullptr && reply_active_ && !reply_.empty()) {
+    if (publisher_ != nullptr && reply_active_ && !reply_.empty() &&
+        !reply_overflow_) {
         AgentResponse response;
         response.task_id = bound_task_;
         response.event_id = turn_memory_id_;

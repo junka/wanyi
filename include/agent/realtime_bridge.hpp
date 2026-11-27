@@ -109,7 +109,8 @@ private:
     RealtimeTurnId buffered_turn_ = 0;
 
     // Accumulated assistant output for the turn; only committed on completion.
-    static constexpr std::size_t kReplyCapacity = 512;
+    // Stored in a Text (same bound as MemoryEntry::text), so a reply that does
+    // not fit is dropped rather than persisted partially.
     Text reply_;
     bool reply_overflow_ = false;
     RealtimeSessionId reply_session_ = 0;

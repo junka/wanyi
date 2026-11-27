@@ -956,6 +956,108 @@ bool test_realtime_bridge_turns_and_memory() {
     return ok;
 }
 
+bool test_realtime_bridge_overflow_and_publisher() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+    StubTaskRouter router;
+    LoopbackRealtimeSession session;
+    CapturingOutput output;
+    RealtimeAgentBridge bridge(session, tasks, router, store, nullptr, &output);
+
+    RealtimeSessionConfig config;
+    config.model.assign("loopback-realtime");
+    config.endpoint_mode = RealtimeEndpointMode::manual;
+    bool ok = expect(session.open(91, config) == RealtimeResult::accepted,
+                     "overflow session opens");
+    RealtimeEvent e;
+    while (session.poll(e) == RealtimePollStatus::ready) {
+    }
+
+    auto settle = [&bridge](RealtimeSessionId s, RealtimeTurnId t,
+                            std::uint32_t now) {
+        for (int i = 0; i < 6; ++i) {
+            if (!bridge.pump(s, t, now)) {
+                return false;
+            }
+            if (!bridge.routing_pending()) {
+                return true;
+            }
+        }
+        return !bridge.routing_pending();
+    };
+
+    ok = expect(session.begin_turn(91, 1, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted,
+                "overflow turn begins") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::input_transcript_final;
+    e.turn_id = 1;
+    e.message.assign("summarize everything");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(91, 1, 1000),
+                "overflow transcript routed") && ok;
+
+    // A single delta bigger than Text is rejected by the adapter (Text::assign
+    // fails), so overflow must be demonstrated by many bounded deltas.
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::output_text_delta;
+    e.turn_id = 1;
+    e.payload.text.assign("seed");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted,
+                "seed delta accepted") && ok;
+
+    // Feed many deltas until overflow, then complete.
+    const std::string chunk(100, 'y');
+    for (int i = 0; i < 6; ++i) {
+        e = RealtimeEvent{};
+        e.kind = RealtimeEventKind::output_text_delta;
+        e.turn_id = 1;
+        e.payload.text.assign(chunk.c_str(), chunk.size());
+        ok = expect(session.inject_server_event(e) == RealtimeResult::accepted,
+                    "chunk accepted") && ok;
+    }
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::response_completed;
+    e.turn_id = 1;
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(91, 1, 2000),
+                "overflow completion handled without error") && ok;
+    ok = expect(bridge.replies_recorded() == 0 && output.count() == 0,
+                "an over-long reply is neither persisted nor published") && ok;
+
+    // A normal reply is published to the output sink exactly once.
+    ok = expect(session.begin_turn(91, 2, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted,
+                "second overflow turn begins") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::input_transcript_final;
+    e.turn_id = 2;
+    e.message.assign("say hi");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(91, 2, 3000),
+                "second transcript routed") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::output_text_delta;
+    e.turn_id = 2;
+    e.payload.text.assign("hi there");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    bridge.pump(91, 2, 3000),
+                "reply delta forwarded") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::response_completed;
+    e.turn_id = 2;
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(91, 2, 3000),
+                "second completion handled") && ok;
+    ok = expect(bridge.replies_recorded() == 1 && output.count() == 1 &&
+                    output.at(0).text.equals("hi there"),
+                "a normal reply is recorded and published once") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -971,6 +1073,7 @@ int main() {
     ok = test_realtime_session_contract() && ok;
     ok = test_realtime_discontinuity_and_failure() && ok;
     ok = test_realtime_bridge_turns_and_memory() && ok;
+    ok = test_realtime_bridge_overflow_and_publisher() && ok;
     if (!ok) {
         return 1;
     }
