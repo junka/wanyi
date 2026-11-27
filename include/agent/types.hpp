@@ -1,0 +1,203 @@
+#pragma once
+
+#include "agent/fixed_text.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace agent {
+
+constexpr std::size_t kTextCapacity = 192;
+constexpr std::size_t kMemoryContextCapacity = 512;
+constexpr std::size_t kTaskTitleCapacity = 64;
+constexpr std::size_t kTaskSummaryCapacity = 256;
+constexpr std::size_t kToolNameCapacity = 32;
+constexpr std::size_t kToolArgsCapacity = 128;
+constexpr std::size_t kTaskCatalogCapacity = 8;
+constexpr std::size_t kArchiveResultsCapacity = 4;
+
+using Text = FixedText<kTextCapacity>;
+using MemoryText = FixedText<kMemoryContextCapacity>;
+using TaskTitle = FixedText<kTaskTitleCapacity>;
+using TaskSummary = FixedText<kTaskSummaryCapacity>;
+using ToolName = FixedText<kToolNameCapacity>;
+using ToolArgs = FixedText<kToolArgsCapacity>;
+using RequestId = std::uint32_t;
+using TaskId = std::uint32_t;
+using ArchiveId = std::uint32_t;
+
+enum class TaskRouteHint : std::uint8_t {
+    automatic,
+    new_task,
+    resume_task,
+};
+
+enum class TaskRouteAction : std::uint8_t {
+    continue_active,
+    new_task,
+    resume_task,
+    clarify,
+};
+
+enum class TaskStatus : std::uint8_t {
+    active,
+    suspended,
+    completed,
+};
+
+enum class RetentionPolicy : std::uint8_t {
+    task_only,
+    archive_allowed,
+};
+
+enum class EventKind : std::uint8_t {
+    user_text,
+    sensor,
+};
+
+enum class SensorCode : std::uint8_t {
+    none,
+    wake_word,
+    gesture,
+    threshold,
+};
+
+struct AgentEvent {
+    std::uint32_t id = 0;
+    std::uint32_t timestamp_ms = 0;
+    EventKind kind = EventKind::user_text;
+    SensorCode sensor = SensorCode::none;
+    std::uint8_t importance = 0;
+    TaskRouteHint task_route_hint = TaskRouteHint::automatic;
+    TaskId requested_task_id = 0;
+    RetentionPolicy retention = RetentionPolicy::task_only;
+    bool protected_fact = false;
+    bool search_archive = false;
+    Text archive_query;
+    Text text;
+};
+
+struct TaskSnapshot {
+    TaskId id = 0;
+    TaskStatus status = TaskStatus::active;
+    std::uint32_t updated_at_ms = 0;
+    std::uint32_t turn_count = 0;
+    TaskTitle title;
+    TaskSummary summary;
+};
+
+struct TaskSnapshotList {
+    std::array<TaskSnapshot, kTaskCatalogCapacity> items{};
+    std::size_t count = 0;
+};
+
+struct TaskRouteRequest {
+    AgentEvent event;
+    bool has_active_task = false;
+    TaskSnapshot active_task;
+    TaskSnapshotList suspended_tasks;
+};
+
+struct TaskRouteDecision {
+    TaskRouteAction action = TaskRouteAction::continue_active;
+    TaskId task_id = 0;
+    bool search_archive = false;
+    Text archive_query;
+    Text clarification;
+    TaskTitle new_task_title;
+};
+
+enum class MemoryRole : std::uint8_t {
+    user,
+    agent,
+};
+
+struct MemoryEntry {
+    MemoryRole role = MemoryRole::user;
+    std::uint32_t event_id = 0;
+    std::uint32_t timestamp_ms = 0;
+    std::uint8_t importance = 0;
+    RetentionPolicy retention = RetentionPolicy::task_only;
+    bool protected_fact = false;
+    Text text;
+};
+
+struct ArchiveHit {
+    ArchiveId id = 0;
+    std::uint32_t event_id = 0;
+    std::uint32_t timestamp_ms = 0;
+    MemoryRole role = MemoryRole::user;
+    Text text;
+};
+
+struct ArchiveResults {
+    std::array<ArchiveHit, kArchiveResultsCapacity> items{};
+    std::size_t count = 0;
+};
+
+struct MemoryContext {
+    TaskSummary summary;
+    MemoryText recent;
+    MemoryText protected_facts;
+    MemoryText archive;
+    bool recent_truncated = false;
+};
+
+struct ContextCompressionRequest {
+    TaskSnapshot task;
+    AgentEvent event;
+    MemoryContext memory;
+    std::uint32_t target_tokens = 0;
+};
+
+struct ContextCompressionResult {
+    TaskSummary summary;
+    MemoryText recent;
+};
+
+struct ContextBudget {
+    std::uint32_t max_tokens = 4096;
+    std::uint8_t trigger_percent = 80;
+    std::uint8_t target_percent = 50;
+};
+
+enum class DecisionKind : std::uint8_t {
+    reply,
+    call_tool,
+    delegate_remote,
+};
+
+struct AgentDecision {
+    DecisionKind kind = DecisionKind::reply;
+    Text text;
+    ToolName tool_name;
+    ToolArgs tool_args;
+};
+
+struct InferenceRequest {
+    TaskId task_id = 0;
+    TaskSnapshot task;
+    AgentEvent event;
+    MemoryContext memory;
+};
+
+struct RemoteRequest {
+    TaskId task_id = 0;
+    AgentEvent event;
+    MemoryContext memory;
+};
+
+struct ToolRequest {
+    ToolName name;
+    ToolArgs args;
+};
+
+struct AgentResponse {
+    std::uint32_t event_id = 0;
+    TaskId task_id = 0;
+    bool is_error = false;
+    Text text;
+};
+
+}  // namespace agent

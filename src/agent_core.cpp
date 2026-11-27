@@ -1,0 +1,419 @@
+#include "agent/agent_core.hpp"
+
+#include <cstdint>
+
+namespace agent {
+namespace {
+
+constexpr const char* kTaskRouteFailed = "task routing failed";
+constexpr const char* kTaskSnapshotFailed = "task snapshot operation failed";
+constexpr const char* kMemoryUnavailable = "task memory recall failed";
+constexpr const char* kArchiveUnavailable = "archive retrieval failed";
+constexpr const char* kArchiveFailed = "archive before compression failed";
+constexpr const char* kCompressionUnavailable = "context compressor unavailable";
+constexpr const char* kCompressionSubmitFailed = "context compression submission failed";
+constexpr const char* kCompressionFailed = "context compression failed";
+constexpr const char* kCompressionTargetMissed = "compressed context exceeds target budget";
+constexpr const char* kTokenCountFailed = "token counting failed";
+constexpr const char* kInvalidContextBudget = "invalid context budget";
+constexpr const char* kInferenceUnavailable = "inference backend unavailable";
+constexpr const char* kInferenceSubmitFailed = "inference submission failed";
+constexpr const char* kInferenceFailed = "inference failed";
+constexpr const char* kNetworkUnavailable = "network backend unavailable";
+constexpr const char* kNetworkSubmitFailed = "network submission failed";
+constexpr const char* kNetworkFailed = "remote request failed";
+constexpr const char* kToolUnavailable = "tool executor unavailable";
+constexpr const char* kToolSubmitFailed = "tool submission failed";
+constexpr const char* kToolFailed = "tool execution failed";
+constexpr const char* kNoSensorHandler = "no rule or inference handler for event";
+constexpr const char* kMemoryWriteFailed = "task memory write failed";
+
+std::uint32_t percent_of(std::uint32_t value, std::uint8_t percent) noexcept {
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(value) * percent) / 100U);
+}
+
+bool append_archive_hit(MemoryText& archive, const ArchiveHit& hit) noexcept {
+    MemoryText line;
+    const char* role = hit.role == MemoryRole::user ? "user" : "agent";
+    char digits[10];
+    std::size_t digit_count = 0;
+    ArchiveId value = hit.id;
+    do {
+        digits[digit_count++] = static_cast<char>('0' + (value % 10U));
+        value /= 10U;
+    } while (value != 0 && digit_count < sizeof(digits));
+    if (!line.append("[archive ")) {
+        return false;
+    }
+    while (digit_count > 0) {
+        const char digit = digits[--digit_count];
+        if (!line.append(&digit, 1)) {
+            return false;
+        }
+    }
+    if (!line.append("] ") || !line.append(role) || !line.append(": ") ||
+        !line.append(hit.text.c_str(), hit.text.size()) || !line.append("\n")) {
+        return false;
+    }
+    return archive.append(line.c_str(), line.size());
+}
+
+}  // namespace
+
+AgentCore::AgentCore(IEventQueue& events,
+                     ITaskSnapshotStore& task_store,
+                     ITaskRouter& task_router,
+                     ITaskMemory& memory,
+                     ITokenCounter& token_counter,
+                     IContextCompressor* compressor,
+                     IRuleEngine& rules,
+                     IAgentOutput& output,
+                     IInferenceEngine* inference,
+                     INetworkClient* network,
+                     ISystemToolExecutor* tools,
+                     ContextBudget context_budget) noexcept
+    : events_(events),
+      task_router_(task_router),
+      memory_(memory),
+      token_counter_(token_counter),
+      compressor_(compressor),
+      rules_(rules),
+      output_(output),
+      inference_(inference),
+      network_(network),
+      tools_(tools),
+      tasks_(task_store),
+      context_budget_(context_budget) {}
+
+bool AgentCore::restore_task(TaskId id) noexcept {
+    return state_ == AgentState::idle && tasks_.restore(id);
+}
+
+TickResult AgentCore::tick() noexcept {
+    if (state_ == AgentState::idle) {
+        return start_next_event();
+    }
+
+    if (state_ == AgentState::waiting_task_route) {
+        TaskRouteDecision decision;
+        const PollStatus status = task_router_.poll(task_route_id_, decision);
+        if (status == PollStatus::pending) {
+            return TickResult::waiting;
+        }
+        if (status == PollStatus::failed) {
+            return fail(kTaskRouteFailed);
+        }
+        state_ = AgentState::idle;
+        return apply_task_route(decision);
+    }
+
+    if (state_ == AgentState::waiting_compression) {
+        ContextCompressionResult result;
+        const PollStatus status = compressor_->poll(compression_id_, result);
+        if (status == PollStatus::pending) {
+            return TickResult::waiting;
+        }
+        if (status == PollStatus::failed) {
+            return fail(kCompressionFailed);
+        }
+
+        MemoryContext compressed = current_memory_;
+        compressed.summary = result.summary;
+        compressed.recent = result.recent;
+
+        std::uint32_t tokens = 0;
+        if (!token_counter_.count(tasks_.active_task(), current_event_, compressed, tokens)) {
+            return fail(kTokenCountFailed);
+        }
+        const std::uint32_t target =
+            percent_of(context_budget_.max_tokens, context_budget_.target_percent);
+        if (tokens > target) {
+            return fail(kCompressionTargetMissed);
+        }
+        if (!memory_.apply_compression(tasks_.active_task().id, compressed.recent) ||
+            !tasks_.update_summary(compressed.summary)) {
+            return fail(kMemoryWriteFailed);
+        }
+        current_memory_ = compressed;
+        state_ = AgentState::idle;
+        return submit_inference();
+    }
+
+    if (state_ == AgentState::waiting_inference) {
+        AgentDecision decision;
+        const PollStatus status = inference_->poll(request_id_, decision);
+        if (status == PollStatus::pending) {
+            return TickResult::waiting;
+        }
+        if (status == PollStatus::failed) {
+            return fail(kInferenceFailed);
+        }
+        state_ = AgentState::idle;
+        return dispatch(decision);
+    }
+
+    if (state_ == AgentState::waiting_network) {
+        Text response;
+        const PollStatus status = network_->poll(request_id_, response);
+        if (status == PollStatus::pending) {
+            return TickResult::waiting;
+        }
+        if (status == PollStatus::failed) {
+            return fail(kNetworkFailed);
+        }
+        state_ = AgentState::idle;
+        return finish(response, false);
+    }
+
+    Text result;
+    const PollStatus status = tools_->poll(request_id_, result);
+    if (status == PollStatus::pending) {
+        return TickResult::waiting;
+    }
+    if (status == PollStatus::failed) {
+        return fail(kToolFailed);
+    }
+    state_ = AgentState::idle;
+    return finish(result, false);
+}
+
+TickResult AgentCore::start_next_event() noexcept {
+    if (!events_.try_pop(current_event_)) {
+        return TickResult::idle;
+    }
+
+    current_memory_ = MemoryContext{};
+    search_archive_ = current_event_.search_archive;
+
+    AgentDecision rule_decision;
+    if (rules_.evaluate(current_event_, rule_decision)) {
+        return dispatch(rule_decision);
+    }
+
+    if (current_event_.kind != EventKind::user_text) {
+        return fail(kNoSensorHandler);
+    }
+
+    TaskRouteRequest request;
+    if (!tasks_.build_route_request(current_event_, request)) {
+        return fail(kTaskSnapshotFailed);
+    }
+    if (!task_router_.submit(request, task_route_id_)) {
+        return fail(kTaskRouteFailed);
+    }
+    state_ = AgentState::waiting_task_route;
+    return TickResult::progress;
+}
+
+TickResult AgentCore::apply_task_route(const TaskRouteDecision& decision) noexcept {
+    if (decision.action == TaskRouteAction::clarify) {
+        if (decision.clarification.empty()) {
+            return fail("task router omitted clarification prompt");
+        }
+        AgentResponse response;
+        response.event_id = current_event_.id;
+        response.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+        response.text = decision.clarification;
+        state_ = AgentState::idle;
+        const bool published = output_.publish(response);
+        current_event_ = AgentEvent{};
+        archive_query_.clear();
+        search_archive_ = false;
+        return published ? TickResult::progress : TickResult::error;
+    }
+    if (!tasks_.apply_route(decision, current_event_)) {
+        return fail(kTaskSnapshotFailed);
+    }
+    search_archive_ = decision.search_archive || current_event_.search_archive;
+    archive_query_ = decision.archive_query.empty()
+                         ? current_event_.archive_query
+                         : decision.archive_query;
+    if (archive_query_.empty()) {
+        archive_query_ = current_event_.text;
+    }
+    return prepare_task_context();
+}
+
+TickResult AgentCore::prepare_task_context() noexcept {
+    const TaskSnapshot& task = tasks_.active_task();
+    current_memory_ = MemoryContext{};
+    if (!memory_.recall(task.id, current_event_.text, current_memory_)) {
+        return fail(kMemoryUnavailable);
+    }
+    current_memory_.summary = task.summary;
+
+    if (search_archive_) {
+        ArchiveResults results;
+        if (!memory_.search_archive(task.id, archive_query_, results)) {
+            return fail(kArchiveUnavailable);
+        }
+        for (std::size_t i = 0; i < results.count && i < results.items.size(); ++i) {
+            if (!append_archive_hit(current_memory_.archive, results.items[i])) {
+                return fail(kArchiveUnavailable);
+            }
+        }
+        if (results.count > results.items.size()) {
+            return fail(kArchiveUnavailable);
+        }
+    }
+
+    if (context_budget_.max_tokens == 0 || context_budget_.trigger_percent == 0 ||
+        context_budget_.trigger_percent > 100 ||
+        context_budget_.target_percent == 0 ||
+        context_budget_.target_percent >= context_budget_.trigger_percent ||
+        percent_of(context_budget_.max_tokens, context_budget_.trigger_percent) == 0 ||
+        percent_of(context_budget_.max_tokens, context_budget_.target_percent) == 0) {
+        return fail(kInvalidContextBudget);
+    }
+    std::uint32_t tokens = 0;
+    if (!token_counter_.count(task, current_event_, current_memory_, tokens)) {
+        return fail(kTokenCountFailed);
+    }
+    const std::uint32_t trigger =
+        percent_of(context_budget_.max_tokens, context_budget_.trigger_percent);
+    if (tokens >= trigger) {
+        return begin_compression();
+    }
+    return submit_inference();
+}
+
+TickResult AgentCore::begin_compression() noexcept {
+    if (compressor_ == nullptr) {
+        return fail(kCompressionUnavailable);
+    }
+    const TaskId task_id = tasks_.active_task().id;
+    if (!memory_.archive_before_compression(task_id)) {
+        return fail(kArchiveFailed);
+    }
+
+    ContextCompressionRequest request;
+    request.task = tasks_.active_task();
+    request.event = current_event_;
+    request.memory = current_memory_;
+    request.target_tokens =
+        percent_of(context_budget_.max_tokens, context_budget_.target_percent);
+    if (!compressor_->submit(request, compression_id_)) {
+        return fail(kCompressionSubmitFailed);
+    }
+    state_ = AgentState::waiting_compression;
+    return TickResult::progress;
+}
+
+TickResult AgentCore::submit_inference() noexcept {
+    if (inference_ == nullptr) {
+        return fail(kInferenceUnavailable);
+    }
+    InferenceRequest request;
+    request.task_id = tasks_.active_task().id;
+    request.task = tasks_.active_task();
+    request.event = current_event_;
+    request.memory = current_memory_;
+    if (!inference_->submit(request, request_id_)) {
+        return fail(kInferenceSubmitFailed);
+    }
+    state_ = AgentState::waiting_inference;
+    return TickResult::progress;
+}
+
+TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
+    if (decision.kind == DecisionKind::reply) {
+        state_ = AgentState::idle;
+        return finish(decision.text, false);
+    }
+
+    if (decision.kind == DecisionKind::delegate_remote) {
+        if (network_ == nullptr) {
+            return fail(kNetworkUnavailable);
+        }
+        RemoteRequest request;
+        request.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+        request.event = current_event_;
+        request.memory = current_memory_;
+        if (!network_->submit(request, request_id_)) {
+            return fail(kNetworkSubmitFailed);
+        }
+        state_ = AgentState::waiting_network;
+        return TickResult::progress;
+    }
+
+    if (decision.kind == DecisionKind::call_tool) {
+        if (tools_ == nullptr) {
+            return fail(kToolUnavailable);
+        }
+        ToolRequest request;
+        request.name = decision.tool_name;
+        request.args = decision.tool_args;
+        if (!tools_->submit(request, request_id_)) {
+            return fail(kToolSubmitFailed);
+        }
+        state_ = AgentState::waiting_tool;
+        return TickResult::progress;
+    }
+
+    return fail("invalid agent decision");
+}
+
+TickResult AgentCore::finish(const Text& text, bool is_error) noexcept {
+    const TaskId task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+    if (!is_error && current_event_.kind == EventKind::user_text && task_id != 0) {
+        MemoryEntry user_entry;
+        user_entry.role = MemoryRole::user;
+        user_entry.event_id = current_event_.id;
+        user_entry.timestamp_ms = current_event_.timestamp_ms;
+        user_entry.importance = current_event_.importance;
+        user_entry.retention = current_event_.retention;
+        user_entry.protected_fact = current_event_.protected_fact;
+        user_entry.text = current_event_.text;
+        if (!memory_.remember(task_id, user_entry)) {
+            return fail(kMemoryWriteFailed);
+        }
+
+        MemoryEntry agent_entry;
+        agent_entry.role = MemoryRole::agent;
+        agent_entry.event_id = current_event_.id;
+        agent_entry.timestamp_ms = current_event_.timestamp_ms;
+        agent_entry.importance = current_event_.importance;
+        agent_entry.retention = current_event_.retention;
+        agent_entry.text = text;
+        if (!memory_.remember(task_id, agent_entry) ||
+            !tasks_.record_turn(current_event_.timestamp_ms)) {
+            return fail(kMemoryWriteFailed);
+        }
+    }
+
+    AgentResponse response;
+    response.event_id = current_event_.id;
+    response.task_id = task_id;
+    response.is_error = is_error;
+    response.text = text;
+
+    state_ = AgentState::idle;
+    const bool published = output_.publish(response);
+    current_memory_ = MemoryContext{};
+    current_event_ = AgentEvent{};
+    archive_query_.clear();
+    search_archive_ = false;
+    return published ? TickResult::progress : TickResult::error;
+}
+
+TickResult AgentCore::fail(const char* message) noexcept {
+    Text error;
+    if (!error.assign(message)) {
+        error.assign("agent error");
+    }
+    AgentResponse response;
+    response.event_id = current_event_.id;
+    response.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+    response.is_error = true;
+    response.text = error;
+    state_ = AgentState::idle;
+    output_.publish(response);
+    current_memory_ = MemoryContext{};
+    current_event_ = AgentEvent{};
+    archive_query_.clear();
+    search_archive_ = false;
+    return TickResult::error;
+}
+
+}  // namespace agent

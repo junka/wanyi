@@ -1,0 +1,97 @@
+# Portable Agent Core
+
+A dependency-free C++17 Agent runtime using fixed-capacity value types and
+platform-injected services. Linux is the executable validation target. Android,
+iOS, SoC Linux, and RTOS ports implement the interfaces in
+`include/agent/platform.hpp`.
+
+## Runtime flow
+
+```text
+event -> task router -> TaskStack -> task memory/archive
+                                -> token budget/compressor
+                                -> inference -> tool/network -> output
+```
+
+`AgentCore::tick()` advances one explicit asynchronous state at a time. Task
+routing, compression, inference, network, and tools all use submit/poll APIs.
+The UI can remain a single conversation stream: `AgentResponse` carries an
+internal task ID for rendering or diagnostics, while the UI decides whether to
+show it.
+
+`TaskStack` owns one active task and delegates snapshots to
+`ITaskSnapshotStore`. New-task routing snapshots and suspends the active task;
+resume routing restores a suspended snapshot. The task router receives the
+active snapshot and a bounded catalog of suspended tasks, and may choose to
+search the task archive. Applications can call `TaskStack::restore(id)` during
+startup to restore a persisted task.
+
+## Memory and context budget
+
+- Working context is per request: current input, task summary, recent turns,
+  protected facts, and optionally retrieved archive records.
+- Short-term task state is stored in `TaskSnapshot::summary` plus bounded recent
+  memory. `IContextCompressor` can replace the summary and recent context.
+- `RetentionPolicy::archive_allowed` explicitly authorizes exact-record
+  archival. Protected facts stay in a separate context field and cannot be
+  removed by the compressor. Task-only data is not copied to the archive.
+- The platform/input policy must identify protected facts and set the retention
+  flags; the core does not infer privacy labels on its own.
+- `ITokenCounter` counts the actual assembled prompt for the target model. The
+  default budget triggers compression at 80 percent and requires the result to
+  fit within 50 percent. Configure `max_tokens` as the usable input budget after
+  reserving system instructions, tool schemas, and output tokens. A result that
+  misses the low-water target is rejected.
+- Exact archive search is an interface operation. Production ports can use
+  semantic/vector retrieval and durable storage; no result should be invented
+  when retrieval fails.
+
+The Linux adapters are deterministic verification implementations, not
+production AI or persistent services. `StubTaskRouter` routes using explicit
+event hints, `ApproxTokenCounter` estimates one token per four bytes, and
+`BoundedExtractiveCompressor` keeps a bounded verbatim excerpt rather than
+generating a semantic LLM summary. `LinuxAgentStore` uses fixed in-process
+arrays, exact substring archive search, and enforces archive opt-in. Replace
+these adapters with a model-aware router/summarizer/tokenizer and a durable
+store for production.
+
+## Linux demo
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/agent_linux_demo
+```
+
+Commands:
+
+- Ordinary text continues the active task.
+- `/new <text>` starts a task and suspends the current one.
+- `/resume <id> <text>` restores a suspended task.
+- `/archive <text>` opts that turn into exact archival.
+- `/recall <phrase>` searches the active task's archive.
+- `tool:<text>` and `remote:<text>` exercise tool and network routes.
+- `/wake`, `/gesture`, and `/threshold <value>` exercise inference-free rules.
+
+The in-memory Linux store is bounded: at most eight task snapshots, twelve
+recent records and eight protected facts per task, and 32 archive records in
+total. It fails rather than silently evict protected facts or authorized
+archive records when those capacities are exhausted.
+
+## Porting notes
+
+- **Android:** build `agent_core` with the NDK and implement the interfaces via
+  JNI/NDK adapters.
+- **iOS:** build with an iOS CMake toolchain or Xcode and bridge Swift using
+  Objective-C++.
+- **SoC Linux:** replace demo adapters with production inference, tokenizer,
+  semantic task routing, durable archive, and memory backends.
+- **FreeRTOS/Zephyr MCU:** build only `agent_core`; use a platform-verified
+  bounded queue and rule-only execution when semantic services are unavailable.
+  Task routing, summarization, and archive search can be delegated to a phone or
+  cloud service.
+
+The supplied Linux queue and stores are single-threaded and not ISR-safe.
+Platform ports own synchronization, persistence, privacy/retention controls,
+task priorities, stack sizing, and memory placement.

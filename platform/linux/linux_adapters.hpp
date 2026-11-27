@@ -1,0 +1,162 @@
+#pragma once
+
+#include "agent/agent_core.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iosfwd>
+
+namespace agent::linux_port {
+
+class FixedEventQueue final : public IEventQueue {
+public:
+    static constexpr std::size_t kCapacity = 16;
+
+    bool try_push(const AgentEvent& event) noexcept;
+    bool try_pop(AgentEvent& event) noexcept override;
+    std::size_t size() const noexcept { return size_; }
+
+private:
+    std::array<AgentEvent, kCapacity> events_{};
+    std::size_t head_ = 0;
+    std::size_t size_ = 0;
+};
+
+class LinuxAgentStore final : public ITaskSnapshotStore, public ITaskMemory {
+public:
+    static constexpr std::size_t kRecentCapacity = 12;
+    static constexpr std::size_t kProtectedCapacity = 8;
+    static constexpr std::size_t kArchiveCapacity = 32;
+
+    bool save(const TaskSnapshot& snapshot) noexcept override;
+    bool load(TaskId id, TaskSnapshot& snapshot) noexcept override;
+    bool list_snapshots(TaskSnapshotList& snapshots) noexcept override;
+
+    bool recall(TaskId task_id,
+                const Text& query,
+                MemoryContext& context) noexcept override;
+    bool remember(TaskId task_id, const MemoryEntry& entry) noexcept override;
+    bool archive_before_compression(TaskId task_id) noexcept override;
+    bool search_archive(TaskId task_id,
+                       const Text& query,
+                       ArchiveResults& results) noexcept override;
+    bool apply_compression(TaskId task_id,
+                           const MemoryText& recent) noexcept override;
+
+    std::size_t archive_size(TaskId task_id) const noexcept;
+
+private:
+    struct TaskData {
+        bool occupied = false;
+        TaskSnapshot snapshot;
+        std::array<MemoryEntry, kRecentCapacity> recent{};
+        std::size_t recent_next = 0;
+        std::size_t recent_size = 0;
+        std::array<MemoryEntry, kProtectedCapacity> protected_entries{};
+        std::size_t protected_size = 0;
+        MemoryText compacted_recent;
+        bool has_compacted_recent = false;
+    };
+
+    struct ArchivedEntry {
+        TaskId task_id = 0;
+        ArchiveHit hit;
+    };
+
+    TaskData* find_task(TaskId id) noexcept;
+    const TaskData* find_task(TaskId id) const noexcept;
+    TaskData* allocate_task(TaskId id) noexcept;
+    bool archive_entry(TaskId task_id, const MemoryEntry& entry) noexcept;
+
+    std::array<TaskData, kTaskCatalogCapacity> tasks_{};
+    std::array<ArchivedEntry, kArchiveCapacity> archive_{};
+    std::size_t archive_size_ = 0;
+    ArchiveId next_archive_id_ = 1;
+};
+
+class StubTaskRouter final : public ITaskRouter {
+public:
+    bool submit(const TaskRouteRequest& request, RequestId& id) noexcept override;
+    PollStatus poll(RequestId id, TaskRouteDecision& decision) noexcept override;
+    const TaskRouteRequest& last_request() const noexcept { return request_; }
+
+private:
+    TaskRouteRequest request_;
+    RequestId id_ = 0;
+    bool active_ = false;
+    std::uint8_t polls_remaining_ = 0;
+};
+
+class ApproxTokenCounter final : public ITokenCounter {
+public:
+    bool count(const TaskSnapshot& task,
+               const AgentEvent& event,
+               const MemoryContext& memory,
+               std::uint32_t& tokens) noexcept override;
+};
+
+class BoundedExtractiveCompressor final : public IContextCompressor {
+public:
+    bool submit(const ContextCompressionRequest& request,
+                RequestId& id) noexcept override;
+    PollStatus poll(RequestId id, ContextCompressionResult& result) noexcept override;
+    std::uint32_t last_target_tokens() const noexcept { return last_target_tokens_; }
+    std::size_t submission_count() const noexcept { return submission_count_; }
+
+private:
+    ContextCompressionRequest request_;
+    RequestId id_ = 0;
+    bool active_ = false;
+    std::uint8_t polls_remaining_ = 0;
+    std::uint32_t last_target_tokens_ = 0;
+    std::size_t submission_count_ = 0;
+};
+
+class StubInferenceEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override;
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override;
+    const InferenceRequest& last_request() const noexcept { return request_; }
+
+private:
+    InferenceRequest request_;
+    RequestId id_ = 0;
+    bool active_ = false;
+    std::uint8_t polls_remaining_ = 0;
+};
+
+class LoopbackNetworkClient final : public INetworkClient {
+public:
+    bool submit(const RemoteRequest& request, RequestId& id) noexcept override;
+    PollStatus poll(RequestId id, Text& response) noexcept override;
+
+private:
+    RemoteRequest request_;
+    RequestId id_ = 0;
+    bool active_ = false;
+    std::uint8_t polls_remaining_ = 0;
+};
+
+class DemoToolExecutor final : public ISystemToolExecutor {
+public:
+    bool submit(const ToolRequest& request, RequestId& id) noexcept override;
+    PollStatus poll(RequestId id, Text& result) noexcept override;
+
+private:
+    ToolRequest request_;
+    RequestId id_ = 0;
+    bool active_ = false;
+    std::uint8_t polls_remaining_ = 0;
+};
+
+class StreamOutput final : public IAgentOutput {
+public:
+    explicit StreamOutput(std::ostream& stream) noexcept : stream_(stream) {}
+    bool publish(const AgentResponse& response) noexcept override;
+
+private:
+    std::ostream& stream_;
+};
+
+}  // namespace agent::linux_port
