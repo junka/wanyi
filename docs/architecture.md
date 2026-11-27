@@ -145,22 +145,27 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 后端 `poll()` 必须有界且非阻塞。五类异步后端（router、compressor、inference、network、tool）都有 `cancel(id)`：放弃请求时核心调用它，后端应释放资源并让之后的 `poll(id)` 返回 `failed`；默认实现为空操作。`AgentCore` 是单消费者状态机，不承诺可被多个线程并发调用。
 
-### 并发模型：单轮在途
+### 并发模型：多轮在途
 
-`AgentCore` 内部没有任何线程、锁或原子量。它的并发语义只有一条：**同一时刻最多有一个 turn 在途**。`state_ != idle` 时 `tick()` 只推进当前 turn 的异步步骤，不会取出队列里的下一个事件；新事件停留在 `IEventQueue` 中，直到当前 turn 结束（回到 `idle`）才被处理。因此事件按到达顺序串行执行，不会交错、不会出现两个 turn 同时等待后端。这一行为由 `test_single_turn_in_flight` 固定。
+`AgentCore` 内部没有线程、锁或原子量，但它现在同时推进**多个 turn**：`turns_` 是一个固定容量（`kMaxConcurrentTurns`，默认 4）的 turn 槽数组。`tick()` 每一轮先推进所有在途 turn 各一步（每个 turn 只 poll 一次自己的后端），再用空闲槽从事件队列取新事件启动新 turn。因此多个查询可以真正并行——例如"同时检索不同内容"。
 
-这意味着：
+- **turn 与任务绑定**。每个 turn 在路由后绑定一个 `TaskId`，并持有自己的 `current_event_`/`MemoryContext`/后端请求对象，互不共享。`TaskStack` 维护一个有界的活跃任务集合（`kMaxActiveTasks`），不再只有一个活跃任务。
+- **切任务不打断在途 turn**。`new_task`/`resume_task` 只 suspend **没有在途 turn 的**活跃任务；有 turn 正在用的任务保持 active。核心把在途 turn 的任务 id 传给 `TaskStack::apply_route` 表达这一点。
+- **有界**。turn 槽固定容量；当所有槽都忙时，新事件留在队列里（不启动第 5 个 turn），队列满则 `try_push` 失败。后端请求也应各自有界（Linux 验证适配器为每后端 `kMaxInFlightRequests` 个）。
+- **线程边界仍在 `IEventQueue` 和 `IAgentOutput`**；`AgentCore` 本身仍是单消费者，必须由**一个**执行上下文调用 `tick()`，不承诺多线程并发调用。
+- **共享任务的并发写入需上层串行化**。两个 turn 落在同一任务上时，`update_summary`/`record_turn` 会互相覆盖对方的快照字段；核心不提供跨 turn 事务。要"不同任务并行"没问题，要"同一任务并行"请由应用层避免。
 
-- **不存在并行 turn**，也不存在两个 turn 竞争同一个活跃任务快照。要“同时跑多个 agent”，当前设计不支持，必须扩展核心或在上层起多个 `AgentCore` 实例（各自独立的事件队列、任务栈与存储）。
-- **可取消**。`cancel_turn()` 放弃当前在途 turn：对正在等待的后端调用 `cancel(id)`，发布 `is_error` 的 `"turn cancelled"` 响应并回到 `idle`；被放弃的 turn 不写入任务记忆（任务路由若已生效，任务栈变更保留）。核心空闲时返回 `false`。它与 `tick()` 一样只能由单一消费者线程调用。
-- **单步等待超时**。构造时传入 `AgentTimeouts{wait_timeout_ms}` 并使用 `tick(now_ms)`（单调毫秒时钟，`uint32_t` 回绕安全）。任一后端等待持续 `pending` 达到上限时，核心取消该请求并发布 `"<阶段> timed out"` 错误。上限按单个等待计时，不是整轮总时长；`0` 关闭超时。无参 `tick()` 没有时钟，永不超时；在 `tick()` 下开始的等待从第一次 `tick(now_ms)` 起计时。由 `test_wait_timeout_cancels_backend`、`test_cancel_turn_releases_backend` 固定。
-- **线程边界在 `IEventQueue` 和 `IAgentOutput`**。传感器/网络/UI 线程只应通过线程安全队列投递事件、通过输出接口取响应，绝不并发调用 `tick()`。
+- **仍不支持多个独立 Agent 进程**。多个 turn 共享一个 `AgentCore`、事件队列与存储；要各自独立的 agent，仍须起多个实例。
+- **可取消**。`cancel_turn()` 放弃**所有**在途 turn：对每个正在等待的后端调用 `cancel(id)`，为各自事件发布 `is_error` 的 `"turn cancelled"` 响应并释放槽位；被放弃的 turn 不写入任务记忆（任务路由若已生效，任务栈变更保留）。没有在途 turn 时返回 `false`。它与 `tick()` 一样只能由单一消费者线程调用。
+- **单步等待超时**。构造时传入 `AgentTimeouts{wait_timeout_ms}` 并使用 `tick(now_ms)`（单调毫秒时钟，`uint32_t` 回绕安全）。每个 turn 的后端等待持续 `pending` 达到上限时，核心取消**该 turn** 的请求并发布 `"<阶段> timed out"` 错误，其他 turn 不受影响。上限按每个 turn 的单个等待计时，不是整轮总时长；`0` 关闭超时。无参 `tick()` 没有时钟，永不超时；在 `tick()` 下开始的等待从第一次 `tick(now_ms)` 起计时。由 `test_wait_timeout_cancels_backend`、`test_cancel_turn_releases_backend` 固定。
 
 实时多模态通道（`IRealtimeSession` + `RealtimeAgentBridge`）与上述模型并列且互不阻塞：实时 session 由自己的 owner 驱动 `pump()`，bridge 借用 `TaskStack`/`ITaskMemory` 但不进入 `tick()` 的状态机。bridge 有自己的等待上限（`set_wait_timeout_ms`）和 `reset()`，语义见 [realtime-api.md](realtime-api.md) 第 6 点。若同一任务既有实时 turn 又有文本 turn，二者对任务快照/记忆的写入需要应用层串行化——核心不提供跨两者的事务。
 
+`TickResult` 的聚合：任一 turn 出错返回 `error`；否则有推进返回 `progress`；否则有在途返回 `waiting`；都没有则 `idle`。`tick()` 每轮对每个在途 turn 只走一步，保持"submit 与 poll 分属不同 tick"的原有契约。`state()` 返回代表状态（第一个在途 turn 的状态，全空闲时为 `idle`），具体槽位用 `turn_state(i)` 查看。
+
 ### 观测（trace）
 
-`AgentCore::set_tracer(IAgentTracer*)` 注入可选的观测钩子，参考各 agent SDK 给每一步记一个 span 的做法，但写到哪里由平台决定，不会默认上报到第三方。事件同步回调，必须有界、不阻塞，且不能回调 `AgentCore`；事件中的指针只在回调期间有效。
+`AgentCore::set_tracer(IAgentTracer*)` 注入可选的观测钩子，参考各 agent SDK 给每一步记一个 span 的做法，但写到哪里由平台决定，不会默认上报到第三方。事件同步回调，必须有界、不阻塞，且不能回调 `AgentCore`；事件中的指针只在回调期间有效。并发时每个事件都带自己的 `event_id`/`task_id`，多个 turn 的 trace 按这些字段区分。
 
 | 事件 | 时机与字段 |
 | --- | --- |
@@ -176,15 +181,16 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 ## 4. 任务栈与快照
 
-这里的“任务栈”不是任意深度的调用栈：运行时只有一个活跃任务，其他任务以暂停快照形式保存在 `ITaskSnapshotStore` 中。路由请求包含活跃快照和有界的暂停任务目录：`list_suspended()` 只返回最近更新的至多 8 个暂停任务（按时间倒序），更多时置 `truncated`，存储中任务再多也不会使路由失败。任务 ID 由存储的 `allocate_task_id()` 分配，持久存储须保证跨重启不复用。
+这里的“任务栈”不是任意深度的调用栈：运行时维护一个有界的活跃任务集合（`kMaxActiveTasks`，与在途 turn 对应），其余任务以暂停快照形式保存在 `ITaskSnapshotStore` 中。路由请求包含最近活跃任务快照和有界的暂停任务目录：`list_suspended()` 只返回最近更新的至多 8 个暂停任务（按时间倒序），更多时置 `truncated`，存储中任务再多也不会使路由失败。任务 ID 由存储的 `allocate_task_id()` 分配，持久存储须保证跨重启不复用。切换任务时只 suspend 没有在途 turn 的活跃任务。
 
-- `continue_active`：更新活跃任务时间戳；若尚无活跃任务，则创建一个。
-- `new_task`：先保存并暂停旧任务，再创建新任务。
-- `resume_task`：加载目标暂停快照；必要时先暂停当前任务，再激活目标。
+- `continue_active`：更新最近活跃任务时间戳；若尚无活跃任务，则创建一个。
+- `new_task`：创建新任务，并 suspend 其余活跃任务——但保留仍有在途 turn 的活跃任务，使其快照不被在途 turn 抽走。
+- `resume_task`：加载目标快照并置为活跃；同样只 suspend 没有在途 turn 的其他活跃任务。
 - `clarify`：不改动任务栈，不创建快照，直接将澄清问题返回给用户。
-- `AgentCore::restore_task(id)`：只允许在核心空闲时调用，恢复指定的持久化任务。
+- `AgentCore::restore_task(id)`：只允许在没有在途 turn 时调用，恢复指定的持久化任务（启动时使用）。
 - `AgentCore::restore_active_task()`：启动时调用一次，重新接管存储中标记为活跃的任务（`load_active()`）；没有则保持无活跃任务。
-- `AgentCore::erase_task(id)`：只允许在空闲时调用，先删记忆与归档（`ITaskMemory::erase_task`），再删快照（`ITaskSnapshotStore::erase`），失败时不会留下无主记录。
+- `AgentCore::erase_task(id)`：只允许在没有在途 turn 时调用，先删记忆与归档（`ITaskMemory::erase_task`），再删快照（`ITaskSnapshotStore::erase`），失败时不会留下无主记录。
+- `TaskStack::is_active(id)`：查询某任务当前是否在活跃集合内。
 
 `TaskSnapshot` 当前包含 ID、状态、更新时间、轮数、标题和短期摘要。近期逐字记录和归档不在快照值本身，而通过 `ITaskMemory` 单独读取。要支持进程重启，平台必须让快照存储和记忆存储均持久化；Linux 验证 store 仅在进程内有效。
 
@@ -262,7 +268,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - Linux store 不落盘、不加密、不跨进程保留；archive 只做精确子串搜索。持久化由 `platform/sqlite/` 的 SQLite store 提供（见 [storage.md](storage.md)），尚无语义检索与跨任务检索。
 - Linux tokenizer 是字节近似；压缩器是抽取式截断，不是模型摘要。
 - 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索或自动 PII 识别；工具授权按设备各一张能力清单（见 agent-boundaries.md），尚无跨设备的统一授权。
-- 当前单活跃任务加暂停目录，不支持多个并行 Agent 执行，也无持久化事件队列和自动重试机制。核心是单轮在途状态机，支持按等待计时的超时与显式取消，但没有自动重试（见第 3 节）。
+- 支持多个并行 turn（不同任务），但仍不支持多个独立 Agent 进程，也无持久化事件队列和自动重试机制。核心是多轮在途状态机，支持按等待计时的超时与显式取消，但没有自动重试；同一任务上的并发写入需应用层串行化（见第 3 节）。
 - 多模态实时 API 已定义固定容量 session/turn/packet/event 契约并有 Linux loopback 验证；媒体字节不内嵌于公共事件类型。`RealtimeAgentBridge` 已实现实时 turn 到任务路由/记忆/本地工具的回传，但仍是验证级实现，且没有生产 WebSocket/WebRTC adapter。
 
 新接入的生产功能应通过平台接口实现，或先评估后扩展核心值类型和接口；不要在 `agent_core` 中直接引入某个平台 SDK。

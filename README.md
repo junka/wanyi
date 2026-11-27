@@ -38,12 +38,15 @@ event -> task router -> TaskStack -> task memory/archive
                                 -> inference -> tool/network -> output
 ```
 
-`AgentCore::tick()` advances one explicit asynchronous state at a time. Task
-routing, compression, inference, network, and tools all use submit/poll APIs.
-A model tool call loops: its result goes back to inference as a `ToolStep`
-until the model replies, bounded by `AgentLimits::max_tool_steps` (at most
-`kToolStepCapacity` = 4); failed or timed-out tools reach the model as failed
-steps.
+`AgentCore::tick()` advances a bounded set of concurrent turns
+(`kMaxConcurrentTurns`): every in-flight event owns its own task binding, context
+and backend request, so a device can work on several tasks at once. Each tick
+steps every in-flight turn once (routing, compression, inference, network, and
+tools all use submit/poll APIs) and then admits queued events into free slots;
+once every slot is busy, new events stay queued. A model tool call loops: its
+result goes back to inference as a `ToolStep` until the model replies, bounded
+by `AgentLimits::max_tool_steps` (at most `kToolStepCapacity` = 4); failed or
+timed-out tools reach the model as failed steps.
 The UI can remain a single conversation stream: `AgentResponse` carries an
 internal task ID for rendering or diagnostics, while the UI decides whether to
 show it.
@@ -58,18 +61,19 @@ output). The bridge has its own wait limit (`set_wait_timeout_ms`) and a
 Call `tick(now_ms)` with a monotonic millisecond clock and pass
 `AgentTimeouts{wait_timeout_ms}` to bound each backend wait: a wait that stays
 pending that long is cancelled on the backend via `cancel(id)` and reported as
-an error response. `cancel_turn()` abandons the in-flight turn on demand (for
+an error response. `cancel_turn()` abandons every in-flight turn on demand (for
 example when the user barges in). The clockless `tick()` never times out.
 
-`TaskStack` owns one active task and delegates snapshots to
-`ITaskSnapshotStore`. New-task routing snapshots and suspends the active task;
-resume routing restores a suspended snapshot. The task router receives the
-active snapshot and a bounded catalog of suspended tasks, and may choose to
-search the task archive. The catalog holds at most the eight most recently
-suspended tasks (`truncated` marks more), and the store allocates task ids so
-they are never reused. At startup call `AgentCore::restore_active_task()` to
-re-adopt the persisted active task; `AgentCore::erase_task(id)` deletes a
-task's memory, archive and snapshot.
+`TaskStack` owns a bounded set of active tasks and delegates snapshots to
+`ITaskSnapshotStore`. New-task routing suspends the other active tasks except any
+that still has a turn in flight, so a switch never pulls a snapshot out from
+under a running turn. Resume routing restores a suspended snapshot. The task
+router receives the most recent active snapshot and a bounded catalog of
+suspended tasks, and may choose to search the task archive. The catalog holds at
+most the eight most recently suspended tasks (`truncated` marks more), and the
+store allocates task ids so they are never reused. At startup call
+`AgentCore::restore_active_task()` to re-adopt the persisted active task;
+`AgentCore::erase_task(id)` deletes a task's memory, archive and snapshot.
 
 ## Memory and context budget
 

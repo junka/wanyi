@@ -86,6 +86,14 @@ bool append_archive_hit(MemoryText& archive, const ArchiveHit& hit) noexcept {
     return archive.append(line.c_str(), line.size());
 }
 
+bool valid_budget(const ContextBudget& budget) noexcept {
+    return budget.max_tokens != 0 && budget.trigger_percent != 0 &&
+           budget.trigger_percent <= 100 && budget.target_percent != 0 &&
+           budget.target_percent < budget.trigger_percent &&
+           percent_of(budget.max_tokens, budget.trigger_percent) != 0 &&
+           percent_of(budget.max_tokens, budget.target_percent) != 0;
+}
+
 }  // namespace
 
 const char* to_string(AgentState state) noexcept {
@@ -162,68 +170,182 @@ AgentCore::AgentCore(IEventQueue& events,
 }
 
 bool AgentCore::restore_task(TaskId id) noexcept {
-    return state_ == AgentState::idle && tasks_.restore(id);
+    return turn_count_ == 0 && tasks_.restore(id);
 }
 
 bool AgentCore::restore_active_task() noexcept {
-    return state_ == AgentState::idle && tasks_.restore_active();
+    return turn_count_ == 0 && tasks_.restore_active();
 }
 
 bool AgentCore::set_task_sync_scope(TaskId id, SyncScope scope) noexcept {
-    return state_ == AgentState::idle && tasks_.set_sync_scope(id, scope);
+    return turn_count_ == 0 && tasks_.set_sync_scope(id, scope);
 }
 
 bool AgentCore::erase_task(TaskId id) noexcept {
-    return state_ == AgentState::idle && id != 0 && memory_.erase_task(id) &&
-           tasks_.erase(id);
+    return turn_count_ == 0 && id != 0 && memory_.erase_task(id) && tasks_.erase(id);
+}
+
+std::size_t AgentCore::allocate_turn() noexcept {
+    for (std::size_t i = 0; i < turns_.size(); ++i) {
+        if (!turns_[i].in_use) {
+            const std::size_t index = i;
+            turns_[index] = Turn{};
+            turns_[index].in_use = true;
+            ++turn_count_;
+            return index;
+        }
+    }
+    return turns_.size();
+}
+
+void AgentCore::release_turn(std::size_t index) noexcept {
+    if (turns_[index].in_use) {
+        turns_[index] = Turn{};
+        --turn_count_;
+    }
+}
+
+std::size_t AgentCore::collect_live_tasks(TaskId* out, std::size_t capacity) const noexcept {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < turns_.size() && count < capacity; ++i) {
+        if (!turns_[i].in_use || turns_[i].task_id == 0) {
+            continue;
+        }
+        bool seen = false;
+        for (std::size_t j = 0; j < count; ++j) {
+            if (out[j] == turns_[i].task_id) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            out[count++] = turns_[i].task_id;
+        }
+    }
+    return count;
+}
+
+AgentState AgentCore::state() const noexcept {
+    for (const Turn& turn : turns_) {
+        if (turn.in_use) {
+            return turn.state;
+        }
+    }
+    return AgentState::idle;
+}
+
+const ToolRequest* AgentCore::pending_approval() const noexcept {
+    for (const Turn& turn : turns_) {
+        if (turn.in_use && turn.state == AgentState::waiting_approval) {
+            return &turn.pending_tool;
+        }
+    }
+    return nullptr;
 }
 
 TickResult AgentCore::tick() noexcept {
     clock_valid_ = false;
-    return advance();
+    return advance_all();
 }
 
 TickResult AgentCore::tick(std::uint32_t now_ms) noexcept {
     now_ms_ = now_ms;
     clock_valid_ = true;
-    return advance();
+    return advance_all();
+}
+
+TickResult AgentCore::advance_all() noexcept {
+    // Aggregate one pass over all turns: report error if any turn failed,
+    // otherwise progress if anything advanced, otherwise waiting while a
+    // backend is pending, and idle only when there is nothing left to do.
+    bool progressed = false;
+    bool any_waiting = false;
+    bool any_error = false;
+
+    // Advance turns that are already in flight first, then admit new events.
+    // Keeping the two phases separate preserves "submit and poll happen on
+    // different ticks": a turn started this tick is not polled until the next.
+    for (std::size_t i = 0; i < turns_.size(); ++i) {
+        if (!turns_[i].in_use) {
+            continue;
+        }
+        const TickResult result = step_turn(i);
+        if (result == TickResult::progress) {
+            progressed = true;
+        } else if (result == TickResult::waiting) {
+            any_waiting = true;
+        } else if (result == TickResult::error) {
+            any_error = true;
+        }
+    }
+
+    for (std::size_t i = 0; i < turns_.size(); ++i) {
+        if (turns_[i].in_use) {
+            continue;
+        }
+        const TickResult started = start_next_event();
+        if (started == TickResult::progress) {
+            progressed = true;
+            continue;
+        }
+        if (started == TickResult::error) {
+            any_error = true;
+            continue;
+        }
+        break;  // no event available right now
+    }
+
+    if (any_error) {
+        return TickResult::error;
+    }
+    if (progressed) {
+        return TickResult::progress;
+    }
+    return any_waiting ? TickResult::waiting : TickResult::idle;
 }
 
 bool AgentCore::cancel_turn() noexcept {
-    if (state_ == AgentState::idle) {
+    if (turn_count_ == 0) {
         return false;
     }
-    if (state_ == AgentState::waiting_approval) {
-        trace(TraceKind::approval_resolved, TraceOutcome::cancelled, kTurnCancelled,
-              &pending_tool_.name, false);
-    } else {
-        trace(TraceKind::wait_ended, TraceOutcome::cancelled);
+    for (std::size_t i = 0; i < turns_.size(); ++i) {
+        Turn& turn = turns_[i];
+        if (!turn.in_use) {
+            continue;
+        }
+        if (turn.state == AgentState::waiting_approval) {
+            trace(i, TraceKind::approval_resolved, TraceOutcome::cancelled, kTurnCancelled,
+                  &turn.pending_tool.name, false);
+        } else {
+            trace(i, TraceKind::wait_ended, TraceOutcome::cancelled);
+        }
+        cancel_backend(turn);
+        fail(i, kTurnCancelled);
     }
-    cancel_backend();
-    fail(kTurnCancelled);
     return true;
 }
 
-TickResult AgentCore::enter_wait(AgentState state) noexcept {
-    state_ = state;
-    wait_started_ms_ = now_ms_;
-    wait_started_valid_ = clock_valid_;
+TickResult AgentCore::enter_wait(std::size_t index, AgentState state) noexcept {
+    Turn& turn = turns_[index];
+    turn.state = state;
+    turn.wait_started_ms = now_ms_;
+    turn.wait_started_valid = clock_valid_;
     if (state != AgentState::waiting_approval) {
-        trace(TraceKind::wait_started);
+        trace(index, TraceKind::wait_started);
     }
     return TickResult::progress;
 }
 
-RequestId AgentCore::current_request_id() const noexcept {
-    switch (state_) {
+RequestId AgentCore::current_request_id(const Turn& turn) const noexcept {
+    switch (turn.state) {
         case AgentState::waiting_task_route:
-            return task_route_id_;
+            return turn.route_id;
         case AgentState::waiting_compression:
-            return compression_id_;
+            return turn.compression_id;
         case AgentState::waiting_inference:
         case AgentState::waiting_network:
         case AgentState::waiting_tool:
-            return request_id_;
+            return turn.request_id;
         case AgentState::waiting_approval:
         case AgentState::idle:
             break;
@@ -231,18 +353,19 @@ RequestId AgentCore::current_request_id() const noexcept {
     return 0;
 }
 
-void AgentCore::trace(TraceKind kind, TraceOutcome outcome, const char* detail,
-                      const ToolName* tool, bool flag) noexcept {
+void AgentCore::trace(std::size_t index, TraceKind kind, TraceOutcome outcome,
+                      const char* detail, const ToolName* tool, bool flag) noexcept {
     if (tracer_ == nullptr) {
         return;
     }
+    const Turn& turn = turns_[index];
     TraceEvent event;
     event.kind = kind;
-    event.state = state_;
+    event.state = turn.state;
     event.outcome = outcome;
-    event.event_id = current_event_.id;
-    event.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
-    event.request_id = current_request_id();
+    event.event_id = turn.event.id;
+    event.task_id = turn.task_id;
+    event.request_id = current_request_id(turn);
     event.now_ms = now_ms_;
     event.clock_valid = clock_valid_;
     event.failed = kind == TraceKind::tool_step && flag;
@@ -252,45 +375,54 @@ void AgentCore::trace(TraceKind kind, TraceOutcome outcome, const char* detail,
     tracer_->on_trace(event);
 }
 
-bool AgentCore::wait_expired(std::uint32_t limit_ms) noexcept {
+bool AgentCore::wait_expired(Turn& turn, std::uint32_t limit_ms) noexcept {
     if (!clock_valid_ || limit_ms == 0) {
         return false;
     }
-    if (!wait_started_valid_) {
+    if (!turn.wait_started_valid) {
         // The wait began under the clockless tick(); start timing it now.
-        wait_started_ms_ = now_ms_;
-        wait_started_valid_ = true;
+        turn.wait_started_ms = now_ms_;
+        turn.wait_started_valid = true;
         return false;
     }
-    const std::uint32_t elapsed = now_ms_ - wait_started_ms_;
+    const std::uint32_t elapsed = now_ms_ - turn.wait_started_ms;
     return elapsed >= limit_ms;
 }
 
-TickResult AgentCore::on_pending(const char* timeout_message) noexcept {
-    if (!wait_expired(timeouts_.wait_timeout_ms)) {
+TickResult AgentCore::on_pending(std::size_t index, const char* timeout_message) noexcept {
+    Turn& turn = turns_[index];
+    if (!wait_expired(turn, timeouts_.wait_timeout_ms)) {
         return TickResult::waiting;
     }
-    trace(TraceKind::wait_ended, TraceOutcome::timed_out);
-    cancel_backend();
-    return fail(timeout_message);
+    trace(index, TraceKind::wait_ended, TraceOutcome::timed_out);
+    cancel_backend(turn);
+    return fail(index, timeout_message);
 }
 
-void AgentCore::cancel_backend() noexcept {
-    switch (state_) {
+void AgentCore::cancel_backend(Turn& turn) noexcept {
+    switch (turn.state) {
         case AgentState::waiting_task_route:
-            task_router_.cancel(task_route_id_);
+            task_router_.cancel(turn.route_id);
             break;
         case AgentState::waiting_compression:
-            compressor_->cancel(compression_id_);
+            if (compressor_ != nullptr) {
+                compressor_->cancel(turn.compression_id);
+            }
             break;
         case AgentState::waiting_inference:
-            inference_->cancel(request_id_);
+            if (inference_ != nullptr) {
+                inference_->cancel(turn.request_id);
+            }
             break;
         case AgentState::waiting_network:
-            network_->cancel(request_id_);
+            if (network_ != nullptr) {
+                network_->cancel(turn.request_id);
+            }
             break;
         case AgentState::waiting_tool:
-            tools_->cancel(request_id_);
+            if (tools_ != nullptr) {
+                tools_->cancel(turn.request_id);
+            }
             break;
         case AgentState::waiting_approval:
         case AgentState::idle:
@@ -298,354 +430,387 @@ void AgentCore::cancel_backend() noexcept {
     }
 }
 
-TickResult AgentCore::advance() noexcept {
-    if (state_ == AgentState::idle) {
-        return start_next_event();
+TickResult AgentCore::step_turn(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
+    switch (turn.state) {
+        case AgentState::waiting_task_route: {
+            TaskRouteDecision decision;
+            const PollStatus status = task_router_.poll(turn.route_id, decision);
+            if (status == PollStatus::pending) {
+                return on_pending(index, kTaskRouteTimedOut);
+            }
+            trace(index, TraceKind::wait_ended,
+                  status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
+            if (status == PollStatus::failed) {
+                return fail(index, kTaskRouteFailed);
+            }
+            turn.state = AgentState::idle;
+            return apply_task_route(index, decision);
+        }
+
+        case AgentState::waiting_compression: {
+            ContextCompressionResult result;
+            const PollStatus status = compressor_->poll(turn.compression_id, result);
+            if (status == PollStatus::pending) {
+                return on_pending(index, kCompressionTimedOut);
+            }
+            trace(index, TraceKind::wait_ended,
+                  status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
+            if (status == PollStatus::failed) {
+                return fail(index, kCompressionFailed);
+            }
+
+            MemoryContext compressed = turn.memory;
+            compressed.summary = result.summary;
+            compressed.recent = result.recent;
+
+            std::uint32_t tokens = 0;
+            if (!token_counter_.count(turn.compression_request.task, turn.event,
+                                      compressed, tokens)) {
+                return fail(index, kTokenCountFailed);
+            }
+            const std::uint32_t target =
+                percent_of(context_budget_.max_tokens, context_budget_.target_percent);
+            if (tokens > target) {
+                return fail(index, kCompressionTargetMissed);
+            }
+            if (!memory_.apply_compression(turn.task_id, compressed.recent) ||
+                !tasks_.update_summary(turn.task_id, compressed.summary)) {
+                return fail(index, kMemoryWriteFailed);
+            }
+            turn.memory = compressed;
+            turn.state = AgentState::idle;
+            return submit_inference(index);
+        }
+
+        case AgentState::waiting_inference: {
+            AgentDecision decision;
+            const PollStatus status = inference_->poll(turn.request_id, decision);
+            if (status == PollStatus::pending) {
+                return on_pending(index, kInferenceTimedOut);
+            }
+            trace(index, TraceKind::wait_ended,
+                  status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
+            if (status == PollStatus::failed) {
+                return fail(index, kInferenceFailed);
+            }
+            turn.state = AgentState::idle;
+            turn.tool_from_model = true;
+            return dispatch(index, decision);
+        }
+
+        case AgentState::waiting_approval: {
+            if (!wait_expired(turn, timeouts_.approval_timeout_ms)) {
+                return TickResult::waiting;
+            }
+            trace(index, TraceKind::approval_resolved, TraceOutcome::timed_out,
+                  kApprovalTimedOut, &turn.pending_tool.name, false);
+            turn.state = AgentState::idle;
+            return reject_tool(index, kApprovalTimedOut);
+        }
+
+        case AgentState::waiting_network: {
+            Text response;
+            const PollStatus status = network_->poll(turn.request_id, response);
+            if (status == PollStatus::pending) {
+                return on_pending(index, kNetworkTimedOut);
+            }
+            trace(index, TraceKind::wait_ended,
+                  status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
+            if (status == PollStatus::failed) {
+                return fail(index, kNetworkFailed);
+            }
+            turn.state = AgentState::idle;
+            return finish(index, response, false);
+        }
+
+        case AgentState::waiting_tool: {
+            Text result;
+            PollStatus status = tools_->poll(turn.request_id, result);
+            if (status == PollStatus::pending) {
+                if (!turn.tool_from_model) {
+                    return on_pending(index, kToolTimedOut);
+                }
+                if (!wait_expired(turn, timeouts_.wait_timeout_ms)) {
+                    return TickResult::waiting;
+                }
+                // The model gets an explicit failed result and may try something else.
+                trace(index, TraceKind::wait_ended, TraceOutcome::timed_out);
+                tools_->cancel(turn.request_id);
+                result.assign(kToolResultTimedOut);
+                status = PollStatus::failed;
+            } else {
+                trace(index, TraceKind::wait_ended,
+                      status == PollStatus::ready ? TraceOutcome::ready
+                                                  : TraceOutcome::failed);
+                if (status == PollStatus::failed) {
+                    result.assign(kToolResultFailed);
+                }
+            }
+            return on_tool_result(index, status, result);
+        }
+
+        case AgentState::idle:
+        default:
+            return TickResult::idle;
     }
-
-    if (state_ == AgentState::waiting_task_route) {
-        TaskRouteDecision decision;
-        const PollStatus status = task_router_.poll(task_route_id_, decision);
-        if (status == PollStatus::pending) {
-            return on_pending(kTaskRouteTimedOut);
-        }
-        trace(TraceKind::wait_ended,
-              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
-        if (status == PollStatus::failed) {
-            return fail(kTaskRouteFailed);
-        }
-        state_ = AgentState::idle;
-        return apply_task_route(decision);
-    }
-
-    if (state_ == AgentState::waiting_compression) {
-        ContextCompressionResult result;
-        const PollStatus status = compressor_->poll(compression_id_, result);
-        if (status == PollStatus::pending) {
-            return on_pending(kCompressionTimedOut);
-        }
-        trace(TraceKind::wait_ended,
-              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
-        if (status == PollStatus::failed) {
-            return fail(kCompressionFailed);
-        }
-
-        MemoryContext compressed = current_memory_;
-        compressed.summary = result.summary;
-        compressed.recent = result.recent;
-
-        std::uint32_t tokens = 0;
-        if (!token_counter_.count(tasks_.active_task(), current_event_, compressed, tokens)) {
-            return fail(kTokenCountFailed);
-        }
-        const std::uint32_t target =
-            percent_of(context_budget_.max_tokens, context_budget_.target_percent);
-        if (tokens > target) {
-            return fail(kCompressionTargetMissed);
-        }
-        if (!memory_.apply_compression(tasks_.active_task().id, compressed.recent) ||
-            !tasks_.update_summary(compressed.summary)) {
-            return fail(kMemoryWriteFailed);
-        }
-        current_memory_ = compressed;
-        state_ = AgentState::idle;
-        return submit_inference();
-    }
-
-    if (state_ == AgentState::waiting_inference) {
-        AgentDecision decision;
-        const PollStatus status = inference_->poll(request_id_, decision);
-        if (status == PollStatus::pending) {
-            return on_pending(kInferenceTimedOut);
-        }
-        trace(TraceKind::wait_ended,
-              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
-        if (status == PollStatus::failed) {
-            return fail(kInferenceFailed);
-        }
-        state_ = AgentState::idle;
-        tool_from_model_ = true;
-        return dispatch(decision);
-    }
-
-    if (state_ == AgentState::waiting_approval) {
-        if (!wait_expired(timeouts_.approval_timeout_ms)) {
-            return TickResult::waiting;
-        }
-        trace(TraceKind::approval_resolved, TraceOutcome::timed_out, kApprovalTimedOut,
-              &pending_tool_.name, false);
-        state_ = AgentState::idle;
-        return reject_tool(kApprovalTimedOut);
-    }
-
-    if (state_ == AgentState::waiting_network) {
-        Text response;
-        const PollStatus status = network_->poll(request_id_, response);
-        if (status == PollStatus::pending) {
-            return on_pending(kNetworkTimedOut);
-        }
-        trace(TraceKind::wait_ended,
-              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
-        if (status == PollStatus::failed) {
-            return fail(kNetworkFailed);
-        }
-        state_ = AgentState::idle;
-        return finish(response, false);
-    }
-
-    Text result;
-    PollStatus status = tools_->poll(request_id_, result);
-    if (status == PollStatus::pending) {
-        if (!tool_from_model_) {
-            return on_pending(kToolTimedOut);
-        }
-        if (!wait_expired(timeouts_.wait_timeout_ms)) {
-            return TickResult::waiting;
-        }
-        // The model gets an explicit failed result and may try something else.
-        trace(TraceKind::wait_ended, TraceOutcome::timed_out);
-        tools_->cancel(request_id_);
-        result.assign(kToolResultTimedOut);
-        status = PollStatus::failed;
-    } else {
-        trace(TraceKind::wait_ended,
-              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
-        if (status == PollStatus::failed) {
-            result.assign(kToolResultFailed);
-        }
-    }
-    return on_tool_result(status, result);
 }
 
-TickResult AgentCore::on_tool_result(PollStatus status, const Text& result) noexcept {
-    state_ = AgentState::idle;
-    if (!tool_from_model_) {
-        return status == PollStatus::ready ? finish(result, false) : fail(kToolFailed);
+TickResult AgentCore::on_tool_result(std::size_t index, PollStatus status,
+                                     const Text& result) noexcept {
+    Turn& turn = turns_[index];
+    turn.state = AgentState::idle;
+    if (!turn.tool_from_model) {
+        return status == PollStatus::ready ? finish(index, result, false)
+                                           : fail(index, kToolFailed);
     }
-    ToolStep& step = steps_.items[steps_.count];
+    ToolStep& step = turn.steps.items[turn.steps.count];
     step.failed = status != PollStatus::ready;
     step.result = result;
-    ++steps_.count;
-    trace(TraceKind::tool_step, TraceOutcome::none, step.failed ? step.result.c_str() : nullptr,
-          &step.name, step.failed);
-    return submit_inference();
+    ++turn.steps.count;
+    trace(index, TraceKind::tool_step, TraceOutcome::none,
+          step.failed ? step.result.c_str() : nullptr, &step.name, step.failed);
+    return submit_inference(index);
 }
 
 TickResult AgentCore::start_next_event() noexcept {
-    if (!events_.try_pop(current_event_)) {
+    const std::size_t index = allocate_turn();
+    if (index == turns_.size()) {
         return TickResult::idle;
     }
-    trace(TraceKind::turn_started);
+    Turn& turn = turns_[index];
+    if (!events_.try_pop(turn.event)) {
+        release_turn(index);
+        return TickResult::idle;
+    }
+    trace(index, TraceKind::turn_started);
 
-    current_memory_ = MemoryContext{};
-    steps_ = ToolSteps{};
-    search_archive_ = current_event_.search_archive;
+    turn.memory = MemoryContext{};
+    turn.steps = ToolSteps{};
+    turn.search_archive = turn.event.search_archive;
 
+    // Rules run synchronously and need no task binding, so they never occupy a
+    // backend slot.
     AgentDecision rule_decision;
-    if (rules_.evaluate(current_event_, rule_decision)) {
-        tool_from_model_ = false;
-        return dispatch(rule_decision);
+    if (rules_.evaluate(turn.event, rule_decision)) {
+        turn.tool_from_model = false;
+        return dispatch(index, rule_decision);
     }
 
-    if (current_event_.kind != EventKind::user_text) {
-        return fail(kNoSensorHandler);
+    if (turn.event.kind != EventKind::user_text) {
+        return fail(index, kNoSensorHandler);
     }
-
-    TaskRouteRequest request;
-    if (!tasks_.build_route_request(current_event_, request)) {
-        return fail(kTaskSnapshotFailed);
-    }
-    if (!task_router_.submit(request, task_route_id_)) {
-        return fail(kTaskRouteFailed);
-    }
-    return enter_wait(AgentState::waiting_task_route);
+    return begin_route(index);
 }
 
-TickResult AgentCore::apply_task_route(const TaskRouteDecision& decision) noexcept {
+TickResult AgentCore::begin_route(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
+    TaskRouteRequest request;
+    if (!tasks_.build_route_request(turn.event, request)) {
+        return fail(index, kTaskSnapshotFailed);
+    }
+    if (!task_router_.submit(request, turn.route_id)) {
+        return fail(index, kTaskRouteFailed);
+    }
+    return enter_wait(index, AgentState::waiting_task_route);
+}
+
+TickResult AgentCore::apply_task_route(std::size_t index,
+                                       const TaskRouteDecision& decision) noexcept {
+    Turn& turn = turns_[index];
     if (decision.action == TaskRouteAction::clarify) {
         if (decision.clarification.empty()) {
-            return fail("task router omitted clarification prompt");
+            return fail(index, "task router omitted clarification prompt");
         }
         AgentResponse response;
-        response.event_id = current_event_.id;
-        response.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+        response.event_id = turn.event.id;
+        response.task_id = turn.task_id;
         response.text = decision.clarification;
-        state_ = AgentState::idle;
+        // A clarify turn completes without binding a task. Release the slot
+        // first so a publish failure does not try to publish twice.
         const bool published = output_.publish(response);
-        trace(TraceKind::turn_finished);
-        current_event_ = AgentEvent{};
-        archive_query_.clear();
-        search_archive_ = false;
+        trace(index, TraceKind::turn_finished);
+        release_turn(index);
         return published ? TickResult::progress : TickResult::error;
     }
-    if (!tasks_.apply_route(decision, current_event_)) {
-        return fail(kTaskSnapshotFailed);
+
+    // A task switch must not suspend tasks that still have a live turn.
+    TaskId live[kMaxConcurrentTurns];
+    const std::size_t live_count = collect_live_tasks(live, kMaxConcurrentTurns);
+    TaskId bound = 0;
+    if (!tasks_.apply_route(decision, turn.event, live, live_count, bound)) {
+        return fail(index, kTaskSnapshotFailed);
     }
-    search_archive_ = decision.search_archive || current_event_.search_archive;
-    archive_query_ = decision.archive_query.empty()
-                         ? current_event_.archive_query
-                         : decision.archive_query;
-    if (archive_query_.empty()) {
-        archive_query_ = current_event_.text;
+    turn.task_id = bound;
+    turn.search_archive = decision.search_archive || turn.event.search_archive;
+    turn.archive_query = decision.archive_query.empty()
+                             ? turn.event.archive_query
+                             : decision.archive_query;
+    if (turn.archive_query.empty()) {
+        turn.archive_query = turn.event.text;
     }
-    return prepare_task_context();
+    return prepare_task_context(index);
 }
 
-TickResult AgentCore::prepare_task_context() noexcept {
-    const TaskSnapshot& task = tasks_.active_task();
-    current_memory_ = MemoryContext{};
-    if (!memory_.recall(task.id, current_event_.text, current_memory_)) {
-        return fail(kMemoryUnavailable);
+TickResult AgentCore::prepare_task_context(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
+    TaskSnapshot task;
+    if (!tasks_.load(turn.task_id, task)) {
+        return fail(index, kTaskSnapshotFailed);
     }
-    current_memory_.summary = task.summary;
+    turn.memory = MemoryContext{};
+    if (!memory_.recall(turn.task_id, turn.event.text, turn.memory)) {
+        return fail(index, kMemoryUnavailable);
+    }
+    turn.memory.summary = task.summary;
 
-    if (search_archive_) {
+    if (turn.search_archive) {
         ArchiveResults results;
-        if (!memory_.search_archive(task.id, archive_query_, results)) {
-            return fail(kArchiveUnavailable);
+        if (!memory_.search_archive(turn.task_id, turn.archive_query, results)) {
+            return fail(index, kArchiveUnavailable);
         }
         for (std::size_t i = 0; i < results.count && i < results.items.size(); ++i) {
-            if (!append_archive_hit(current_memory_.archive, results.items[i])) {
-                return fail(kArchiveUnavailable);
+            if (!append_archive_hit(turn.memory.archive, results.items[i])) {
+                return fail(index, kArchiveUnavailable);
             }
         }
         if (results.count > results.items.size()) {
-            return fail(kArchiveUnavailable);
+            return fail(index, kArchiveUnavailable);
         }
     }
 
-    if (context_budget_.max_tokens == 0 || context_budget_.trigger_percent == 0 ||
-        context_budget_.trigger_percent > 100 ||
-        context_budget_.target_percent == 0 ||
-        context_budget_.target_percent >= context_budget_.trigger_percent ||
-        percent_of(context_budget_.max_tokens, context_budget_.trigger_percent) == 0 ||
-        percent_of(context_budget_.max_tokens, context_budget_.target_percent) == 0) {
-        return fail(kInvalidContextBudget);
+    if (!valid_budget(context_budget_)) {
+        return fail(index, kInvalidContextBudget);
     }
     std::uint32_t tokens = 0;
-    if (!token_counter_.count(task, current_event_, current_memory_, tokens)) {
-        return fail(kTokenCountFailed);
+    if (!token_counter_.count(task, turn.event, turn.memory, tokens)) {
+        return fail(index, kTokenCountFailed);
     }
     const std::uint32_t trigger =
         percent_of(context_budget_.max_tokens, context_budget_.trigger_percent);
     if (tokens >= trigger) {
-        return begin_compression();
+        return begin_compression(index);
     }
-    return submit_inference();
+    return submit_inference(index);
 }
 
-TickResult AgentCore::begin_compression() noexcept {
+TickResult AgentCore::begin_compression(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
     if (compressor_ == nullptr) {
-        return fail(kCompressionUnavailable);
+        return fail(index, kCompressionUnavailable);
     }
-    const TaskId task_id = tasks_.active_task().id;
-    if (!memory_.archive_before_compression(task_id)) {
-        return fail(kArchiveFailed);
+    if (!memory_.archive_before_compression(turn.task_id)) {
+        return fail(index, kArchiveFailed);
     }
-
-    ContextCompressionRequest request;
-    request.task = tasks_.active_task();
-    request.event = current_event_;
-    request.memory = current_memory_;
-    request.target_tokens =
+    // Re-read the task so a concurrent turn on the same task sees the latest
+    // summary rather than a stale snapshot.
+    if (!tasks_.load(turn.task_id, turn.compression_request.task)) {
+        return fail(index, kTaskSnapshotFailed);
+    }
+    turn.compression_request.event = turn.event;
+    turn.compression_request.memory = turn.memory;
+    turn.compression_request.target_tokens =
         percent_of(context_budget_.max_tokens, context_budget_.target_percent);
-    if (!compressor_->submit(request, compression_id_)) {
-        return fail(kCompressionSubmitFailed);
+    if (!compressor_->submit(turn.compression_request, turn.compression_id)) {
+        return fail(index, kCompressionSubmitFailed);
     }
-    return enter_wait(AgentState::waiting_compression);
+    return enter_wait(index, AgentState::waiting_compression);
 }
 
-TickResult AgentCore::submit_inference() noexcept {
+TickResult AgentCore::submit_inference(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
     if (inference_ == nullptr) {
-        return fail(kInferenceUnavailable);
+        return fail(index, kInferenceUnavailable);
     }
-    InferenceRequest request;
-    request.task_id = tasks_.active_task().id;
-    request.task = tasks_.active_task();
-    request.event = current_event_;
-    request.memory = current_memory_;
-    request.steps = steps_;
-    if (steps_.count == 0 && !choose_offered_tools()) {
-        return fail(kToolCatalogFailed);
+    if (!tasks_.load(turn.task_id, turn.inference_request.task)) {
+        return fail(index, kTaskSnapshotFailed);
     }
-    request.tools = offered_;
-    if (!inference_->submit(request, request_id_)) {
-        return fail(kInferenceSubmitFailed);
+    turn.inference_request.task_id = turn.task_id;
+    turn.inference_request.event = turn.event;
+    turn.inference_request.memory = turn.memory;
+    turn.inference_request.steps = turn.steps;
+    if (turn.steps.count == 0 && !choose_offered_tools(turn)) {
+        return fail(index, kToolCatalogFailed);
     }
-    return enter_wait(AgentState::waiting_inference);
+    turn.inference_request.tools = turn.offered;
+    if (!inference_->submit(turn.inference_request, turn.request_id)) {
+        return fail(index, kInferenceSubmitFailed);
+    }
+    return enter_wait(index, AgentState::waiting_inference);
 }
 
-TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
+TickResult AgentCore::dispatch(std::size_t index, const AgentDecision& decision) noexcept {
+    Turn& turn = turns_[index];
     if (decision.kind == DecisionKind::reply) {
-        state_ = AgentState::idle;
-        return finish(decision.text, false);
+        turn.state = AgentState::idle;
+        return finish(index, decision.text, false);
     }
 
     if (decision.kind == DecisionKind::delegate_remote) {
         if (network_ == nullptr) {
-            return fail(kNetworkUnavailable);
+            return fail(index, kNetworkUnavailable);
         }
-        RemoteRequest request;
-        request.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
-        request.event = current_event_;
-        request.memory = current_memory_;
-        request.steps = steps_;
-        if (!network_->submit(request, request_id_)) {
-            return fail(kNetworkSubmitFailed);
+        turn.remote_request.task_id = turn.task_id;
+        turn.remote_request.event = turn.event;
+        turn.remote_request.memory = turn.memory;
+        turn.remote_request.steps = turn.steps;
+        if (!network_->submit(turn.remote_request, turn.request_id)) {
+            return fail(index, kNetworkSubmitFailed);
         }
-        return enter_wait(AgentState::waiting_network);
+        return enter_wait(index, AgentState::waiting_network);
     }
 
     if (decision.kind == DecisionKind::call_tool) {
         if (tools_ == nullptr) {
-            return fail(kToolUnavailable);
+            return fail(index, kToolUnavailable);
         }
-        if (tool_from_model_) {
-            if (steps_.count >= limits_.max_tool_steps) {
-                return fail(kToolStepLimit);
+        if (turn.tool_from_model) {
+            if (turn.steps.count >= limits_.max_tool_steps) {
+                return fail(index, kToolStepLimit);
             }
-            ToolStep& step = steps_.items[steps_.count];
+            ToolStep& step = turn.steps.items[turn.steps.count];
             step = ToolStep{};
             step.name = decision.tool_name;
             step.args = decision.tool_args;
             step.continuation = decision.continuation;
         }
-        pending_tool_ = ToolRequest{};
-        pending_tool_.name = decision.tool_name;
-        pending_tool_.args = decision.tool_args;
-        if (tool_from_model_) {
-            // Built-ins always come through offered_; executor tools are
+        turn.pending_tool = ToolRequest{};
+        turn.pending_tool.name = decision.tool_name;
+        turn.pending_tool.args = decision.tool_args;
+        if (turn.tool_from_model) {
+            // Built-ins always come through offered; executor tools are
             // checked only when the executor declares a catalog.
-            const bool builtin = is_memory_tool(pending_tool_.name);
+            const bool builtin = is_memory_tool(turn.pending_tool.name);
             if (!builtin && !ensure_tool_catalog()) {
-                return fail(kToolCatalogFailed);
+                return fail(index, kToolCatalogFailed);
             }
             if ((builtin || tool_catalog_.count > 0) &&
-                offered_.find(pending_tool_.name) == nullptr) {
+                turn.offered.find(turn.pending_tool.name) == nullptr) {
                 const ToolDescriptor* tool =
-                    builtin ? nullptr : tool_catalog_.find(pending_tool_.name);
+                    builtin ? nullptr : tool_catalog_.find(turn.pending_tool.name);
                 if (tool != nullptr && tool->user_only) {
-                    return reject_tool(kToolUserOnly);
+                    return reject_tool(index, kToolUserOnly);
                 }
-                return reject_tool(builtin || tool != nullptr ? kToolNotOffered
-                                                              : kToolUnknown);
+                return reject_tool(index, builtin || tool != nullptr ? kToolNotOffered
+                                                                     : kToolUnknown);
             }
         }
         const ToolVerdict verdict =
             tool_policy_ == nullptr
                 ? ToolVerdict::allow
-                : tool_policy_->check(pending_tool_, tool_from_model_ ? ToolOrigin::model
-                                                                      : ToolOrigin::rule);
+                : tool_policy_->check(turn.pending_tool,
+                                      turn.tool_from_model ? ToolOrigin::model
+                                                           : ToolOrigin::rule);
         if (verdict == ToolVerdict::allow) {
-            return submit_tool();
+            return submit_tool(index);
         }
         if (verdict == ToolVerdict::ask) {
-            return request_approval();
+            return request_approval(index);
         }
-        return reject_tool(kToolDeniedByPolicy);
+        return reject_tool(index, kToolDeniedByPolicy);
     }
 
-    return fail("invalid agent decision");
+    return fail(index, "invalid agent decision");
 }
 
 bool AgentCore::ensure_tool_catalog() noexcept {
@@ -663,7 +828,7 @@ bool AgentCore::ensure_tool_catalog() noexcept {
 }
 
 bool AgentCore::refresh_tool_catalog() noexcept {
-    if (state_ != AgentState::idle) {
+    if (turn_count_ != 0) {
         return false;
     }
     tool_catalog_loaded_ = false;
@@ -671,15 +836,15 @@ bool AgentCore::refresh_tool_catalog() noexcept {
 }
 
 bool AgentCore::set_tool_selector(IToolSelector* selector) noexcept {
-    if (state_ != AgentState::idle) {
+    if (turn_count_ != 0) {
         return false;
     }
     tool_selector_ = selector;
     return true;
 }
 
-bool AgentCore::choose_offered_tools() noexcept {
-    offered_ = ToolCatalog{};
+bool AgentCore::choose_offered_tools(Turn& turn) noexcept {
+    turn.offered = ToolCatalog{};
     ToolCatalog all;
     if (!model_tool_catalog(all)) {
         return false;
@@ -691,23 +856,23 @@ bool AgentCore::choose_offered_tools() noexcept {
         }
     }
     ToolCatalog chosen;
-    if (tool_selector_ != nullptr && tool_selector_->select(current_event_, available, chosen) &&
+    if (tool_selector_ != nullptr && tool_selector_->select(turn.event, available, chosen) &&
         chosen.count <= chosen.items.size()) {
         // Keep only real, model-callable tools, whatever the selector returned.
         for (std::size_t i = 0; i < chosen.count; ++i) {
             const ToolDescriptor* tool = available.find(chosen.items[i].name);
-            if (tool != nullptr && offered_.find(tool->name) == nullptr) {
-                offered_.items[offered_.count++] = *tool;
+            if (tool != nullptr && turn.offered.find(tool->name) == nullptr) {
+                turn.offered.items[turn.offered.count++] = *tool;
             }
         }
     } else {
-        offered_ = available;
+        turn.offered = available;
     }
     return true;
 }
 
 bool AgentCore::set_memory_tools(bool enabled) noexcept {
-    if (state_ != AgentState::idle) {
+    if (turn_count_ != 0) {
         return false;
     }
     memory_tools_ = enabled;
@@ -764,18 +929,18 @@ bool AgentCore::is_memory_tool(const ToolName& name) const noexcept {
            (name.equals(kRememberFactTool) || name.equals(kInvalidateFactTool));
 }
 
-TickResult AgentCore::run_memory_tool() noexcept {
+TickResult AgentCore::run_memory_tool(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
     Text result;
     PollStatus status = PollStatus::failed;
-    if (!tasks_.has_active_task()) {
+    if (turn.task_id == 0) {
         result.assign(kFactNoTask);
-    } else if (pending_tool_.args.empty()) {
+    } else if (turn.pending_tool.args.empty()) {
         result.assign(kFactEmpty);
-    } else if (pending_tool_.name.equals(kInvalidateFactTool)) {
+    } else if (turn.pending_tool.name.equals(kInvalidateFactTool)) {
         Text match;
-        match.assign(pending_tool_.args.c_str(), pending_tool_.args.size());
-        switch (memory_.invalidate_fact(tasks_.active_task().id, match,
-                                        current_event_.timestamp_ms)) {
+        match.assign(turn.pending_tool.args.c_str(), turn.pending_tool.args.size());
+        switch (memory_.invalidate_fact(turn.task_id, match, turn.event.timestamp_ms)) {
             case FactInvalidation::invalidated:
                 status = PollStatus::ready;
                 result.assign(kFactInvalidated);
@@ -796,142 +961,144 @@ TickResult AgentCore::run_memory_tool() noexcept {
     } else {
         MemoryEntry entry;
         entry.role = MemoryRole::fact;
-        entry.event_id = current_event_.id;
-        entry.timestamp_ms = current_event_.timestamp_ms;
+        entry.event_id = turn.event.id;
+        entry.timestamp_ms = turn.event.timestamp_ms;
         entry.importance = 2;
         // Never wider than what the user granted for this event.
-        entry.retention = current_event_.retention;
-        entry.sync = current_event_.sync;
+        entry.retention = turn.event.retention;
+        entry.sync = turn.event.sync;
         entry.protected_fact = true;
-        entry.text.assign(pending_tool_.args.c_str(), pending_tool_.args.size());
-        if (memory_.remember(tasks_.active_task().id, entry)) {
+        entry.text.assign(turn.pending_tool.args.c_str(), turn.pending_tool.args.size());
+        if (memory_.remember(turn.task_id, entry)) {
             status = PollStatus::ready;
             result.assign(kFactRemembered);
         } else {
             result.assign(kFactWriteFailed);
         }
     }
-    return on_tool_result(status, result);
+    return on_tool_result(index, status, result);
 }
 
-TickResult AgentCore::submit_tool() noexcept {
-    if (tool_from_model_ && is_memory_tool(pending_tool_.name)) {
-        return run_memory_tool();
+TickResult AgentCore::submit_tool(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
+    if (turn.tool_from_model && is_memory_tool(turn.pending_tool.name)) {
+        return run_memory_tool(index);
     }
-    if (!tools_->submit(pending_tool_, request_id_)) {
-        return fail(kToolSubmitFailed);
+    if (!tools_->submit(turn.pending_tool, turn.request_id)) {
+        return fail(index, kToolSubmitFailed);
     }
-    return enter_wait(AgentState::waiting_tool);
+    return enter_wait(index, AgentState::waiting_tool);
 }
 
-TickResult AgentCore::reject_tool(const char* reason) noexcept {
-    if (!tool_from_model_) {
-        return fail(reason);
+TickResult AgentCore::reject_tool(std::size_t index, const char* reason) noexcept {
+    Turn& turn = turns_[index];
+    if (!turn.tool_from_model) {
+        return fail(index, reason);
     }
     Text result;
     result.assign(reason);
-    return on_tool_result(PollStatus::failed, result);
+    return on_tool_result(index, PollStatus::failed, result);
 }
 
-TickResult AgentCore::request_approval() noexcept {
+TickResult AgentCore::request_approval(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
     AgentResponse response;
-    response.event_id = current_event_.id;
-    response.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+    response.event_id = turn.event.id;
+    response.task_id = turn.task_id;
     response.kind = ResponseKind::approval_request;
     // "name: args", or just the name when the pair does not fit Text; the
     // full call stays available through pending_approval().
     Text& text = response.text;
-    if (!text.assign(pending_tool_.name.c_str()) || !text.append(": ") ||
-        !text.append(pending_tool_.args.c_str(), pending_tool_.args.size())) {
-        text.assign(pending_tool_.name.c_str());
+    if (!text.assign(turn.pending_tool.name.c_str()) || !text.append(": ") ||
+        !text.append(turn.pending_tool.args.c_str(), turn.pending_tool.args.size())) {
+        text.assign(turn.pending_tool.name.c_str());
     }
     if (!output_.publish(response)) {
-        return fail(kApprovalPublishFailed);
+        return fail(index, kApprovalPublishFailed);
     }
-    trace(TraceKind::approval_requested, TraceOutcome::none, nullptr, &pending_tool_.name);
-    return enter_wait(AgentState::waiting_approval);
+    trace(index, TraceKind::approval_requested, TraceOutcome::none, nullptr,
+          &turn.pending_tool.name);
+    return enter_wait(index, AgentState::waiting_approval);
 }
 
 bool AgentCore::resolve_approval(bool approved) noexcept {
-    if (state_ != AgentState::waiting_approval) {
-        return false;
+    for (std::size_t i = 0; i < turns_.size(); ++i) {
+        Turn& turn = turns_[i];
+        if (!turn.in_use || turn.state != AgentState::waiting_approval) {
+            continue;
+        }
+        trace(i, TraceKind::approval_resolved, TraceOutcome::none, nullptr,
+              &turn.pending_tool.name, approved);
+        turn.state = AgentState::idle;
+        if (approved) {
+            submit_tool(i);
+        } else {
+            reject_tool(i, kToolDeniedByUser);
+        }
+        return true;
     }
-    trace(TraceKind::approval_resolved, TraceOutcome::none, nullptr, &pending_tool_.name,
-          approved);
-    state_ = AgentState::idle;
-    if (approved) {
-        submit_tool();
-    } else {
-        reject_tool(kToolDeniedByUser);
-    }
-    return true;
+    return false;
 }
 
-TickResult AgentCore::finish(const Text& text, bool is_error) noexcept {
-    const TaskId task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
-    if (!is_error && current_event_.kind == EventKind::user_text && task_id != 0) {
+TickResult AgentCore::finish(std::size_t index, const Text& text, bool is_error) noexcept {
+    Turn& turn = turns_[index];
+    const TaskId task_id = turn.task_id;
+    if (!is_error && turn.event.kind == EventKind::user_text && task_id != 0) {
         MemoryEntry user_entry;
         user_entry.role = MemoryRole::user;
-        user_entry.event_id = current_event_.id;
-        user_entry.timestamp_ms = current_event_.timestamp_ms;
-        user_entry.importance = current_event_.importance;
-        user_entry.retention = current_event_.retention;
-        user_entry.sync = current_event_.sync;
-        user_entry.protected_fact = current_event_.protected_fact;
-        user_entry.text = current_event_.text;
+        user_entry.event_id = turn.event.id;
+        user_entry.timestamp_ms = turn.event.timestamp_ms;
+        user_entry.importance = turn.event.importance;
+        user_entry.retention = turn.event.retention;
+        user_entry.sync = turn.event.sync;
+        user_entry.protected_fact = turn.event.protected_fact;
+        user_entry.text = turn.event.text;
         if (!memory_.remember(task_id, user_entry)) {
-            return fail(kMemoryWriteFailed);
+            return fail(index, kMemoryWriteFailed);
         }
 
         MemoryEntry agent_entry;
         agent_entry.role = MemoryRole::agent;
-        agent_entry.event_id = current_event_.id;
-        agent_entry.timestamp_ms = current_event_.timestamp_ms;
-        agent_entry.importance = current_event_.importance;
-        agent_entry.retention = current_event_.retention;
-        agent_entry.sync = current_event_.sync;
+        agent_entry.event_id = turn.event.id;
+        agent_entry.timestamp_ms = turn.event.timestamp_ms;
+        agent_entry.importance = turn.event.importance;
+        agent_entry.retention = turn.event.retention;
+        agent_entry.sync = turn.event.sync;
         agent_entry.text = text;
         if (!memory_.remember(task_id, agent_entry) ||
-            !tasks_.record_turn(current_event_.timestamp_ms)) {
-            return fail(kMemoryWriteFailed);
+            !tasks_.record_turn(task_id, turn.event.timestamp_ms)) {
+            return fail(index, kMemoryWriteFailed);
         }
     }
 
     AgentResponse response;
-    response.event_id = current_event_.id;
+    response.event_id = turn.event.id;
     response.task_id = task_id;
     response.is_error = is_error;
     response.text = text;
 
-    state_ = AgentState::idle;
+    // Release first so a failed publish is reported once, without a second
+    // attempt from fail().
     const bool published = output_.publish(response);
-    trace(TraceKind::turn_finished);
-    current_memory_ = MemoryContext{};
-    steps_ = ToolSteps{};
-    current_event_ = AgentEvent{};
-    archive_query_.clear();
-    search_archive_ = false;
+    trace(index, TraceKind::turn_finished);
+    release_turn(index);
     return published ? TickResult::progress : TickResult::error;
 }
 
-TickResult AgentCore::fail(const char* message) noexcept {
+TickResult AgentCore::fail(std::size_t index, const char* message) noexcept {
+    Turn& turn = turns_[index];
     Text error;
     if (!error.assign(message)) {
         error.assign("agent error");
     }
     AgentResponse response;
-    response.event_id = current_event_.id;
-    response.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+    response.event_id = turn.event.id;
+    response.task_id = turn.task_id;
     response.is_error = true;
     response.text = error;
-    state_ = AgentState::idle;
     output_.publish(response);
-    trace(TraceKind::turn_failed, TraceOutcome::none, error.c_str());
-    current_memory_ = MemoryContext{};
-    steps_ = ToolSteps{};
-    current_event_ = AgentEvent{};
-    archive_query_.clear();
-    search_archive_ = false;
+    trace(index, TraceKind::turn_failed, TraceOutcome::none, error.c_str());
+    release_turn(index);
     return TickResult::error;
 }
 

@@ -106,7 +106,7 @@ ISR / DMA
 - `FixedText` 是字节数组，不是 Unicode 字符容器；UTF-8 文本截断/长度需由边界层按字节容量校验，禁止在码点中间截断。
 - `noexcept` 不能替代无分配证明。用 map 文件、heap hook、链接符号检查和运行期分配监控确认目标固件没有非预期堆使用。
 - 评估 `uint32_t` 时间回绕、任务 ID 回绕、时钟单调性、掉电写入和 NVM 擦写寿命。
-- 视资源情况裁剪 `TaskStack`、任务快照、归档和 token 计数；若需要编译开关，应保持不同配置下值类型布局与 IPC ABI 明确一致。
+- 视资源情况裁剪 `TaskStack` 活跃任务数与 `AgentCore::kMaxConcurrentTurns`（二者与后端每后端在途请求数应协调一致；每增加一个 turn 就多一份事件/上下文快照和一份后端请求槽）、任务快照、归档和 token 计数；若需要编译开关，应保持不同配置下值类型布局与 IPC ABI 明确一致。多 turn 并发不引入线程，但在途 turn 数直接决定每轮 `tick()` 的 WCET，需按最坏情况评估。
 
 当前没有 FreeRTOS/Zephyr BSP、ISR 队列或 MCU 交叉编译测试。必须在目标硬件上验证栈水位、WCET、延迟、丢包、功耗和掉电恢复。
 

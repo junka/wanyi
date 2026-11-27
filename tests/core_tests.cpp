@@ -314,7 +314,7 @@ bool test_ambiguous_route_requests_clarification() {
     AgentEvent event = text_event(1, "continue where we left off");
     bool ok = expect(events.try_push(event), "queue should accept ambiguous task request") &&
               expect(core.tick() == TickResult::progress &&
-                         core.state() == AgentState::waiting_task_route,
+                         core.turn_state(0) == AgentState::waiting_task_route,
                      "task routing should be an explicit asynchronous state") &&
               expect(core.tick() == TickResult::progress,
                      "router clarification should be published") &&
@@ -1064,41 +1064,56 @@ bool test_realtime_bridge_overflow_and_publisher() {
     return ok;
 }
 
-bool test_single_turn_in_flight() {
+bool test_concurrent_turns_run_in_parallel() {
     using namespace agent;
     using namespace agent::linux_port;
 
-    // Gated inference engine: reports pending until released. Models a slow
-    // backend so we can observe what happens to a second event meanwhile.
+    // A gated engine that holds several requests at once and only resolves them
+    // when released. If the core were still single-turn, the second event could
+    // not even reach the engine while the first is in flight.
     struct GatedEngine final : IInferenceEngine {
-        bool submit(const InferenceRequest&, RequestId& id) noexcept override {
-            if (active_) {
+        bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+            if (count_ == requests_.size()) {
                 return false;
             }
-            id_ = 77;
-            id = id_;
-            active_ = true;
+            requests_[count_].id = next_++;
+            requests_[count_].input = request.event.text;
+            id = requests_[count_].id;
+            ++count_;
             return true;
         }
         PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
-            if (!active_ || id != id_) {
-                return PollStatus::failed;
+            for (std::size_t i = 0; i < count_; ++i) {
+                if (requests_[i].id != id) {
+                    continue;
+                }
+                if (!ready_) {
+                    return PollStatus::pending;
+                }
+                decision = AgentDecision{};
+                decision.kind = DecisionKind::reply;
+                if (!decision.text.append("done:") ||
+                    !decision.text.append(requests_[i].input.c_str(),
+                                          requests_[i].input.size())) {
+                    return PollStatus::failed;
+                }
+                return PollStatus::ready;
             }
-            if (!ready_) {
-                return PollStatus::pending;
-            }
-            decision = AgentDecision{};
-            decision.kind = DecisionKind::reply;
-            if (!decision.text.assign("done")) {
-                return PollStatus::failed;
-            }
-            active_ = false;
-            return PollStatus::ready;
+            return PollStatus::failed;
         }
+        void cancel(RequestId) noexcept override {}
         void release() noexcept { ready_ = true; }
-        bool active_ = false;
+        std::size_t in_flight() const noexcept { return count_; }
+
+    private:
+        struct Req {
+            RequestId id = 0;
+            Text input;
+        };
+        std::array<Req, 4> requests_{};
+        std::size_t count_ = 0;
+        RequestId next_ = 1;
         bool ready_ = false;
-        RequestId id_ = 0;
     };
 
     FixedEventQueue events;
@@ -1114,32 +1129,122 @@ bool test_single_turn_in_flight() {
     AgentCore core(events, store, router, store, counter, &compressor, rules,
                    output, &engine, &network, &tools, ContextBudget{});
 
-    bool ok = expect(events.try_push(text_event(1, "first")),
-                     "first event enqueued");
-    // Advance until the core is blocked on the slow backend.
-    for (int i = 0; i < 8 && core.state() != AgentState::waiting_inference; ++i) {
-        const TickResult r = core.tick();
-        if (r == TickResult::error) {
+    bool ok = expect(events.try_push(text_event(1, "first")) &&
+                         events.try_push(text_event(2, "second")),
+                     "two events enqueued");
+    // Pump until both turns are parked on the slow backend.
+    for (int i = 0; i < 16 && engine.in_flight() < 2; ++i) {
+        if (core.tick() == TickResult::error) {
             break;
         }
     }
-    ok = expect(core.state() == AgentState::waiting_inference &&
-                    core.tick() == TickResult::waiting,
-                "slow backend yields waiting, not a stall") && ok;
+    ok = expect(engine.in_flight() == 2 && core.active_turns() == 2,
+                "both events reach the backend at the same time") && ok;
 
-    // A second event arrives while the first turn is still in flight.
-    ok = expect(events.try_push(text_event(2, "second")),
-                "second event enqueued during the first turn") && ok;
-    ok = expect(events.size() == 1 &&
-                    core.tick() == TickResult::waiting &&
-                    events.size() == 1,
-                "while a turn is in flight, new events wait instead of starting "
-                "a concurrent turn") && ok;
-
-    // Release the backend: the first turn finishes and only then the second runs.
     engine.release();
     ok = expect(run_until_idle(core), "core drains both turns") && ok;
-    ok = expect(output.count() == 2, "both turns completed exactly once") && ok;
+    ok = expect(core.active_turns() == 0 && output.count() == 2,
+                "both concurrent turns completed exactly once") && ok;
+
+    // Turn slots are bounded: extra events stay queued rather than overrunning.
+    for (std::uint32_t id = 3; id < 3 + AgentCore::kMaxConcurrentTurns + 2; ++id) {
+        ok = expect(events.try_push(text_event(id, "more")),
+                    "extra event enqueued") && ok;
+    }
+    // One pass starts at most kMaxConcurrentTurns turns.
+    core.tick();
+    ok = expect(core.active_turns() <= AgentCore::kMaxConcurrentTurns,
+                "in-flight turns never exceed the bounded slot count") && ok;
+    return ok;
+}
+
+bool test_concurrent_tasks_are_isolated() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    // Each task's turns must see only their own memory, even while running at
+    // the same time. The stub engine answers immediately, so this exercises the
+    // task-binding logic rather than backend overlap.
+    Harness harness;
+    AgentEvent a = text_event(1, "search topic alpha");
+    a.task_route_hint = TaskRouteHint::new_task;
+    AgentEvent b = text_event(2, "search topic beta");
+    b.task_route_hint = TaskRouteHint::new_task;
+    bool ok = expect(harness.events.try_push(a) && harness.events.try_push(b),
+                     "two search events enqueued");
+
+    // Let both turns run to completion, interleaved.
+    for (int i = 0; i < 64; ++i) {
+        if (harness.core.tick() == TickResult::idle) {
+            break;
+        }
+    }
+    ok = expect(harness.output.count() == 2, "both searches completed") && ok;
+    ok = expect(harness.output.at(0).task_id != harness.output.at(1).task_id,
+                "concurrent searches bind to distinct tasks") && ok;
+    ok = expect(harness.output.at(0).text.equals("Linux demo: search topic alpha") &&
+                    harness.output.at(1).text.equals("Linux demo: search topic beta"),
+                "each turn keeps its own request") && ok;
+
+    // Task memory must not leak across the two tasks.
+    const TaskId first = harness.output.at(0).task_id;
+    const TaskId second = harness.output.at(1).task_id;
+    MemoryContext c1;
+    MemoryContext c2;
+    ok = expect(harness.store.recall(first, Text{}, c1) &&
+                    contains(c1.recent, "search topic alpha") &&
+                    !contains(c1.recent, "search topic beta"),
+                "first task memory holds only its own turn") && ok;
+    ok = expect(harness.store.recall(second, Text{}, c2) &&
+                    contains(c2.recent, "search topic beta") &&
+                    !contains(c2.recent, "search topic alpha"),
+                "second task memory holds only its own turn") && ok;
+    return ok;
+}
+
+bool test_task_stack_reactivation_keeps_all_active() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+
+    auto make = [](std::uint32_t id, const char* title) {
+        TaskSnapshot s;
+        s.id = id;
+        s.status = TaskStatus::active;
+        s.title.assign(title);
+        return s;
+    };
+    bool ok = expect(store.save(make(1, "one")) && store.save(make(2, "two")) &&
+                         store.save(make(3, "three")),
+                     "three tasks seeded");
+
+    // Activate all three, each time declaring all three as having live turns so
+    // no switch suspends another (this models the core's in-flight turns).
+    TaskId live[3] = {1, 2, 3};
+    AgentEvent event = text_event(1, "go");
+    for (TaskId id = 1; id <= 3; ++id) {
+        TaskRouteDecision d;
+        d.action = TaskRouteAction::resume_task;
+        d.task_id = id;
+        TaskId bound = 0;
+        ok = expect(tasks.apply_route(d, event, live, 3, bound) && bound == id,
+                    "task activated") && ok;
+    }
+    ok = expect(tasks.is_active(1) && tasks.is_active(2) && tasks.is_active(3),
+                "all three tasks are active") && ok;
+
+    // Re-activate the front task while three are active; previously this dropped
+    // one of the others from the active set.
+    TaskRouteDecision again;
+    again.action = TaskRouteAction::resume_task;
+    again.task_id = 1;
+    TaskId bound1 = 0;
+    ok = expect(tasks.apply_route(again, event, live, 3, bound1) && bound1 == 1,
+                "re-activating task 1 succeeds") && ok;
+    ok = expect(tasks.is_active(1) && tasks.is_active(2) && tasks.is_active(3),
+                "re-activation preserves every other active task") && ok;
     return ok;
 }
 
@@ -1548,8 +1653,10 @@ bool test_task_restart_and_erase() {
                 "restore_active re-adopts the stored active task") && ok;
     TaskRouteDecision fresh;
     fresh.action = TaskRouteAction::new_task;
-    ok = expect(restarted.apply_route(fresh, text_event(9, "delta task")) &&
-                    restarted.active_task().id == 4,
+    TaskId fresh_bound = 0;
+    ok = expect(restarted.apply_route(fresh, text_event(9, "delta task"), nullptr, 0,
+                                      fresh_bound) &&
+                    fresh_bound == 4 && restarted.active_task().id == 4,
                 "a new task after restart gets an unused id") && ok;
     LinuxAgentStore empty_store;
     TaskStack nothing(empty_store);
@@ -2745,7 +2852,9 @@ int main() {
     ok = test_realtime_discontinuity_and_failure() && ok;
     ok = test_realtime_bridge_turns_and_memory() && ok;
     ok = test_realtime_bridge_overflow_and_publisher() && ok;
-    ok = test_single_turn_in_flight() && ok;
+    ok = test_concurrent_turns_run_in_parallel() && ok;
+    ok = test_concurrent_tasks_are_isolated() && ok;
+    ok = test_task_stack_reactivation_keeps_all_active() && ok;
     ok = test_backends_host_multiple_requests() && ok;
     ok = test_wait_timeout_cancels_backend() && ok;
     ok = test_cancel_turn_releases_backend() && ok;

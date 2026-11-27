@@ -3,6 +3,9 @@
 #include "agent/platform.hpp"
 #include "agent/task_stack.hpp"
 
+#include <array>
+#include <cstddef>
+
 namespace agent {
 
 enum class AgentState : std::uint8_t {
@@ -99,6 +102,13 @@ struct AgentLimits {
 
 class AgentCore {
 public:
+    // Turns run concurrently: every in-flight event owns its own task binding,
+    // event, MemoryContext, tool steps and backend request objects, so a device
+    // can work on several tasks at once. The count is bounded because each turn
+    // pins a fixed-capacity context and a backend request slot; a new event
+    // stays queued once every slot is busy.
+    static constexpr std::size_t kMaxConcurrentTurns = 4;
+
     AgentCore(IEventQueue& events,
               ITaskSnapshotStore& task_store,
               ITaskRouter& task_router,
@@ -121,16 +131,17 @@ public:
     // stays pending for at least wait_timeout_ms is cancelled on the backend
     // and reported as an error response.
     TickResult tick(std::uint32_t now_ms) noexcept;
-    // Abandon the in-flight turn, if any: cancel the backend request, publish
-    // an error response for the event, and return to idle. Returns false when
-    // the core is already idle. Must not be called concurrently with tick().
+    // Abandon every in-flight turn: cancel each backend request, publish an
+    // error response for each event, and free the slots. Returns false when no
+    // turn is in flight. Must not be called concurrently with tick().
     bool cancel_turn() noexcept;
-    // Answer a pending approval_request. Approved runs the tool; denied
-    // reports it to the model as a failed step (or fails a rule-engine turn).
-    // Returns false when no approval is pending. Same thread as tick().
+    // Answer the pending approval_request (the first turn awaiting approval).
+    // Approved runs the tool; denied reports it to the model as a failed step
+    // (or fails a rule-engine turn). Returns false when no approval is pending.
+    // Same thread as tick().
     bool resolve_approval(bool approved) noexcept;
-    // Offer the model the built-in memory tools (idle only). remember_fact
-    // stores its argument as a protected fact of the active task, with the
+    // Offer the model the built-in memory tools (no turn in flight). remember_fact
+    // stores its argument as a protected fact of the turn's task, with the
     // event's retention and sync scope; invalidate_fact marks a protected
     // fact as no longer true (ITaskMemory::invalidate_fact) rather than
     // deleting it. Both pass the same catalog and policy checks as any tool.
@@ -140,56 +151,104 @@ public:
     // The tools the model may call: the executor's catalog plus enabled
     // built-ins. Inference adapters build their tool declarations from it.
     bool model_tool_catalog(ToolCatalog& catalog) noexcept;
-    // Narrow the tools offered each turn (idle only; nullptr offers all).
+    // Narrow the tools offered each turn (no turn in flight; nullptr offers all).
     bool set_tool_selector(IToolSelector* selector) noexcept;
-    // Re-read the executor's tool catalog (idle only), e.g. after a
+    // Re-read the executor's tool catalog (no turn in flight), e.g. after a
     // peripheral that adds tools is attached. Loaded lazily otherwise.
     bool refresh_tool_catalog() noexcept;
     // The tool call awaiting approval, or nullptr.
-    const ToolRequest* pending_approval() const noexcept {
-        return state_ == AgentState::waiting_approval ? &pending_tool_ : nullptr;
-    }
+    const ToolRequest* pending_approval() const noexcept;
     bool restore_task(TaskId id) noexcept;
     // Re-adopt the task the store marks active (call once at startup).
     bool restore_active_task() noexcept;
-    // Erase a task's memory, archive and snapshot. Only while idle. Memory
-    // goes first so a failure never leaves records without their task.
+    // Erase a task's memory, archive and snapshot. Only with no turn in flight.
+    // Memory goes first so a failure never leaves records without their task.
     bool erase_task(TaskId id) noexcept;
-    // Turn cloud backup on or off for a task (idle only). Records sync only
-    // when both the task and the record are SyncScope::cloud.
+    // Turn cloud backup on or off for a task (no turn in flight). Records sync
+    // only when both the task and the record are SyncScope::cloud.
     bool set_task_sync_scope(TaskId id, SyncScope scope) noexcept;
     // Observe the core (nullptr disables). May be changed at any time from
     // the tick() thread.
     void set_tracer(IAgentTracer* tracer) noexcept { tracer_ = tracer; }
-    AgentState state() const noexcept { return state_; }
+    // Representative state: the state of the first in-flight turn, or idle
+    // when no turn is running. Inspect a specific slot with turn_state().
+    AgentState state() const noexcept;
+    std::size_t active_turns() const noexcept { return turn_count_; }
+    // State of one turn slot; idle when the slot is unused. Useful for tests
+    // and diagnostics, not for driving control flow.
+    AgentState turn_state(std::size_t index) const noexcept {
+        return index < turns_.size() ? turns_[index].state : AgentState::idle;
+    }
+    TaskId turn_task(std::size_t index) const noexcept {
+        return index < turns_.size() && turns_[index].in_use ? turns_[index].task_id : 0;
+    }
     const TaskStack& tasks() const noexcept { return tasks_; }
 
 private:
-    TickResult advance() noexcept;
-    TickResult enter_wait(AgentState state) noexcept;
-    void trace(TraceKind kind, TraceOutcome outcome = TraceOutcome::none,
+    struct Turn {
+        bool in_use = false;
+        AgentState state = AgentState::idle;
+        TaskId task_id = 0;
+        AgentEvent event;
+        MemoryContext memory;
+        ToolSteps steps;
+        // The in-flight tool call came from the model (loop back to inference)
+        // rather than from the rule engine (its result is the reply).
+        bool tool_from_model = false;
+        ToolRequest pending_tool;
+        // Tools offered to the model for this turn (chosen before its first
+        // inference), fixed for the turn.
+        ToolCatalog offered;
+        bool search_archive = false;
+        Text archive_query;
+        RequestId route_id = 0;
+        RequestId compression_id = 0;
+        RequestId request_id = 0;
+        bool wait_started_valid = false;
+        std::uint32_t wait_started_ms = 0;
+
+        // Per-turn backend request objects, kept with the turn so concurrent
+        // turns never share scratch state.
+        InferenceRequest inference_request;
+        RemoteRequest remote_request;
+        ContextCompressionRequest compression_request;
+    };
+
+    std::size_t allocate_turn() noexcept;
+    void release_turn(std::size_t index) noexcept;
+    TickResult advance_all() noexcept;
+    TickResult step_turn(std::size_t index) noexcept;
+    TickResult enter_wait(std::size_t index, AgentState state) noexcept;
+    void trace(std::size_t index, TraceKind kind,
+               TraceOutcome outcome = TraceOutcome::none,
                const char* detail = nullptr, const ToolName* tool = nullptr,
                bool flag = false) noexcept;
-    RequestId current_request_id() const noexcept;
-    bool wait_expired(std::uint32_t limit_ms) noexcept;
+    RequestId current_request_id(const Turn& turn) const noexcept;
+    bool wait_expired(Turn& turn, std::uint32_t limit_ms) noexcept;
     bool ensure_tool_catalog() noexcept;
-    bool choose_offered_tools() noexcept;
+    bool choose_offered_tools(Turn& turn) noexcept;
     bool is_memory_tool(const ToolName& name) const noexcept;
-    TickResult run_memory_tool() noexcept;
-    TickResult submit_tool() noexcept;
-    TickResult reject_tool(const char* reason) noexcept;
-    TickResult request_approval() noexcept;
-    TickResult on_pending(const char* timeout_message) noexcept;
-    TickResult on_tool_result(PollStatus status, const Text& result) noexcept;
-    void cancel_backend() noexcept;
+    TickResult run_memory_tool(std::size_t index) noexcept;
+    TickResult submit_tool(std::size_t index) noexcept;
+    TickResult reject_tool(std::size_t index, const char* reason) noexcept;
+    TickResult request_approval(std::size_t index) noexcept;
+    TickResult on_pending(std::size_t index, const char* timeout_message) noexcept;
+    TickResult on_tool_result(std::size_t index, PollStatus status,
+                              const Text& result) noexcept;
+    void cancel_backend(Turn& turn) noexcept;
     TickResult start_next_event() noexcept;
-    TickResult apply_task_route(const TaskRouteDecision& decision) noexcept;
-    TickResult prepare_task_context() noexcept;
-    TickResult begin_compression() noexcept;
-    TickResult submit_inference() noexcept;
-    TickResult dispatch(const AgentDecision& decision) noexcept;
-    TickResult finish(const Text& text, bool is_error) noexcept;
-    TickResult fail(const char* message) noexcept;
+    TickResult begin_route(std::size_t index) noexcept;
+    TickResult apply_task_route(std::size_t index,
+                                const TaskRouteDecision& decision) noexcept;
+    TickResult prepare_task_context(std::size_t index) noexcept;
+    TickResult begin_compression(std::size_t index) noexcept;
+    TickResult submit_inference(std::size_t index) noexcept;
+    TickResult dispatch(std::size_t index, const AgentDecision& decision) noexcept;
+    TickResult finish(std::size_t index, const Text& text, bool is_error) noexcept;
+    TickResult fail(std::size_t index, const char* message) noexcept;
+    // Task ids with a turn still awaiting a backend result, so a task switch
+    // does not suspend them.
+    std::size_t collect_live_tasks(TaskId* out, std::size_t capacity) const noexcept;
 
     IEventQueue& events_;
     ITaskRouter& task_router_;
@@ -207,30 +266,17 @@ private:
     AgentLimits limits_;
     IToolPolicy* tool_policy_;
 
-    AgentState state_ = AgentState::idle;
-    AgentEvent current_event_;
-    MemoryContext current_memory_;
-    ToolSteps steps_;
-    // The in-flight tool call came from the model (loop back to inference)
-    // rather than from the rule engine (its result is the reply).
-    bool tool_from_model_ = false;
-    ToolRequest pending_tool_;
+    std::array<Turn, kMaxConcurrentTurns> turns_{};
+    std::size_t turn_count_ = 0;
+
     ToolCatalog tool_catalog_;
     bool tool_catalog_loaded_ = false;
     bool memory_tools_ = false;
     IToolSelector* tool_selector_ = nullptr;
     IAgentTracer* tracer_ = nullptr;
-    // Tools offered in the current turn (chosen before its first inference).
-    ToolCatalog offered_;
-    RequestId task_route_id_ = 0;
-    RequestId compression_id_ = 0;
-    RequestId request_id_ = 0;
-    bool search_archive_ = false;
-    Text archive_query_;
+
     std::uint32_t now_ms_ = 0;
     bool clock_valid_ = false;
-    std::uint32_t wait_started_ms_ = 0;
-    bool wait_started_valid_ = false;
 };
 
 }  // namespace agent

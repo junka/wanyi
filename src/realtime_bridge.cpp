@@ -302,11 +302,15 @@ bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision) noexcept {
                               ? TaskRouteAction::continue_active
                               : TaskRouteAction::new_task;
     }
-    if (!tasks_.apply_route(decision, pending_event_)) {
+    // The bridge drives realtime turns; it does not know about the core's text
+    // turns. If an application shares one TaskStack between the two, it must
+    // serialize task mutations - the core exposes no cross-driver transaction.
+    TaskId bound = 0;
+    if (!tasks_.apply_route(decision, pending_event_, nullptr, 0, bound)) {
         last_error_ = true;
         return false;
     }
-    bound_task_ = tasks_.active_task().id;
+    bound_task_ = bound;
 
     // Persist the user transcript now that the target task is known.
     MemoryEntry entry;
@@ -435,7 +439,7 @@ bool RealtimeAgentBridge::record_turn() noexcept {
             return false;
         }
     }
-    if (!tasks_.record_turn(wall_ms_)) {
+    if (!tasks_.record_turn(bound_task_, wall_ms_)) {
         last_error_ = true;
         return false;
     }

@@ -11,13 +11,100 @@ void assign_title(TaskTitle& title, const Text& text) noexcept {
 
 }  // namespace
 
+std::size_t TaskStack::find(TaskId id) const noexcept {
+    for (std::size_t i = 0; i < active_count_; ++i) {
+        if (active_[i].snapshot.id == id) {
+            return i;
+        }
+    }
+    return kMaxActiveTasks;
+}
+
+bool TaskStack::is_live(TaskId id,
+                        const TaskId* live,
+                        std::size_t count) const noexcept {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (live[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TaskStack::load(TaskId id, TaskSnapshot& snapshot) const noexcept {
+    const std::size_t index = find(id);
+    if (index != kMaxActiveTasks) {
+        snapshot = active_[index].snapshot;
+        return true;
+    }
+    return store_.load(id, snapshot);
+}
+
+bool TaskStack::activate(const TaskSnapshot& snapshot) noexcept {
+    const std::size_t existing = find(snapshot.id);
+    const bool is_new = existing == kMaxActiveTasks;
+    if (is_new && active_count_ == active_.size()) {
+        return false;  // every slot is taken by another task
+    }
+
+    // Build the list with any previous copy of this task removed, then shift
+    // right and insert at the front as most recently used. Moving an existing
+    // task to the front keeps the total count the same.
+    std::size_t count = active_count_;
+    if (!is_new) {
+        for (std::size_t i = existing + 1; i < active_count_; ++i) {
+            active_[i - 1] = active_[i];
+        }
+        --count;
+    }
+    for (std::size_t i = count; i > 0; --i) {
+        active_[i] = active_[i - 1];
+    }
+    active_[0].snapshot = snapshot;
+    active_count_ = count + 1;
+    return true;
+}
+
+bool TaskStack::suspend(TaskId id, std::uint64_t timestamp_ms) noexcept {
+    const std::size_t index = find(id);
+    if (index == kMaxActiveTasks) {
+        return true;
+    }
+    TaskSnapshot suspended = active_[index].snapshot;
+    suspended.status = TaskStatus::suspended;
+    suspended.updated_at_ms = timestamp_ms;
+    if (!store_.save(suspended)) {
+        return false;
+    }
+    for (std::size_t i = index + 1; i < active_count_; ++i) {
+        active_[i - 1] = active_[i];
+    }
+    --active_count_;
+    return true;
+}
+
+bool TaskStack::suspend_others(const TaskId* keep,
+                               std::size_t keep_count,
+                               std::uint64_t timestamp_ms) noexcept {
+    for (std::size_t i = active_count_; i > 0; --i) {
+        const TaskId id = active_[i - 1].snapshot.id;
+        if (is_live(id, keep, keep_count)) {
+            continue;
+        }
+        if (!suspend(id, timestamp_ms)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TaskStack::build_route_request(const AgentEvent& event,
-                                   TaskRouteRequest& request) noexcept {
+                                    TaskRouteRequest& request) noexcept {
     request = TaskRouteRequest{};
     request.event = event;
-    request.has_active_task = has_active_;
-    if (has_active_) {
-        request.active_task = active_;
+    request.has_active_task = has_active_task();
+    if (has_active_task()) {
+        request.active_task = active_[0].snapshot;
     }
     TaskSnapshotList suspended;
     if (!store_.list_suspended(suspended) || suspended.count > suspended.items.size()) {
@@ -34,108 +121,116 @@ bool TaskStack::build_route_request(const AgentEvent& event,
 }
 
 bool TaskStack::apply_route(const TaskRouteDecision& decision,
-                            const AgentEvent& event) noexcept {
+                            const AgentEvent& event,
+                            const TaskId* live_tasks,
+                            std::size_t live_count,
+                            TaskId& bound_task) noexcept {
     if (decision.action == TaskRouteAction::continue_active) {
-        if (!has_active_) {
-            return create_task(decision, event);
+        if (has_active_task()) {
+            const std::size_t index = find(active_[0].snapshot.id);
+            active_[index].snapshot.updated_at_ms = event.timestamp_ms;
+            if (!store_.save(active_[index].snapshot)) {
+                return false;
+            }
+            bound_task = active_[index].snapshot.id;
+            return true;
         }
-        active_.updated_at_ms = event.timestamp_ms;
-        return store_.save(active_);
+        TaskSnapshot created;
+        if (!create_task(decision, event, created)) {
+            return false;
+        }
+        // Bind the newly created task and make it the active focus, so its
+        // snapshot is readable and record_turn/update_summary can find it.
+        if (!activate(created)) {
+            return false;
+        }
+        bound_task = created.id;
+        return true;
     }
 
     if (decision.action == TaskRouteAction::new_task) {
-        const bool had_active = has_active_;
-        const TaskSnapshot previous = active_;
-        if (!suspend_active(event.timestamp_ms)) {
+        TaskSnapshot created;
+        if (!create_task(decision, event, created)) {
             return false;
         }
-        if (create_task(decision, event)) {
-            return true;
+        // Suspend the other active tasks, except this one and any task that a
+        // live turn is still using. live_tasks/count comes from the caller
+        // (the core's in-flight turns) and is at most kMaxActiveTasks.
+        TaskId kept[TaskStack::kMaxActiveTasks + 1];
+        kept[0] = created.id;
+        std::size_t kept_count = 1;
+        for (std::size_t i = 0; i < live_count && kept_count < kMaxActiveTasks + 1; ++i) {
+            kept[kept_count++] = live_tasks[i];
         }
-        if (had_active) {
-            TaskSnapshot rollback = previous;
-            rollback.status = TaskStatus::active;
-            if (store_.save(rollback)) {
-                active_ = rollback;
-                has_active_ = true;
-            }
+        if (!suspend_others(kept, kept_count, event.timestamp_ms)) {
+            return false;
         }
-        return false;
+        if (!activate(created)) {
+            return false;
+        }
+        bound_task = created.id;
+        return true;
     }
 
     if (decision.action == TaskRouteAction::resume_task) {
-        if (has_active_ && active_.id == decision.task_id) {
-            active_.updated_at_ms = event.timestamp_ms;
-            return store_.save(active_);
-        }
-
-        TaskSnapshot restored;
-        if (decision.task_id == 0 || !store_.load(decision.task_id, restored) ||
-            restored.status != TaskStatus::suspended) {
+        if (decision.task_id == 0) {
             return false;
         }
-        const bool had_active = has_active_;
-        const TaskSnapshot previous = active_;
-        if (!suspend_active(event.timestamp_ms)) {
+        TaskSnapshot restored;
+        if (!load(decision.task_id, restored)) {
             return false;
         }
         restored.status = TaskStatus::active;
         restored.updated_at_ms = event.timestamp_ms;
         if (!store_.save(restored)) {
-            if (had_active) {
-                TaskSnapshot rollback = previous;
-                rollback.status = TaskStatus::active;
-                if (store_.save(rollback)) {
-                    active_ = rollback;
-                    has_active_ = true;
-                }
-            }
             return false;
         }
-        active_ = restored;
-        has_active_ = true;
+        TaskId kept[TaskStack::kMaxActiveTasks + 1];
+        kept[0] = restored.id;
+        std::size_t kept_count = 1;
+        for (std::size_t i = 0; i < live_count && kept_count < kMaxActiveTasks + 1; ++i) {
+            kept[kept_count++] = live_tasks[i];
+        }
+        if (!suspend_others(kept, kept_count, event.timestamp_ms)) {
+            return false;
+        }
+        if (!activate(restored)) {
+            return false;
+        }
+        bound_task = restored.id;
         return true;
     }
+
     return false;
 }
 
 bool TaskStack::restore(TaskId id) noexcept {
     TaskSnapshot restored;
-    if (id == 0 || !store_.load(id, restored)) {
+    if (id == 0 || !store_.load(id, restored) ||
+        restored.status == TaskStatus::completed) {
         return false;
     }
-    if (restored.status == TaskStatus::completed) {
+    // Restoration is a startup action: exactly one task becomes the active focus.
+    // Any task still marked active in the store (for example from a previous
+    // run) must not stay active alongside the restored one, and the restored
+    // task replaces whatever the stack held before.
+    TaskSnapshot active_snapshot;
+    bool found = false;
+    if (!store_.load_active(active_snapshot, found)) {
         return false;
     }
-    if (has_active_ && active_.id == id) {
-        return true;
-    }
-    if (!suspend_active(restored.updated_at_ms)) {
-        return false;
-    }
-
-    if (!has_active_) {
-        // A stale active task (e.g. from before a restart) must not stay
-        // active alongside the restored one.
-        TaskSnapshot stale;
-        bool found = false;
-        if (!store_.load_active(stale, found)) {
+    if (found && active_snapshot.id != id) {
+        active_snapshot.status = TaskStatus::suspended;
+        if (!store_.save(active_snapshot)) {
             return false;
-        }
-        if (found && stale.id != id) {
-            stale.status = TaskStatus::suspended;
-            if (!store_.save(stale)) {
-                return false;
-            }
         }
     }
     restored.status = TaskStatus::active;
     if (!store_.save(restored)) {
         return false;
     }
-    active_ = restored;
-    has_active_ = true;
-    return true;
+    active_count_ = 0;
+    return activate(restored);
 }
 
 bool TaskStack::restore_active() noexcept {
@@ -145,8 +240,8 @@ bool TaskStack::restore_active() noexcept {
         return false;
     }
     if (found) {
-        active_ = stored;
-        has_active_ = true;
+        active_count_ = 0;
+        return activate(stored);
     }
     return true;
 }
@@ -155,21 +250,25 @@ bool TaskStack::erase(TaskId id) noexcept {
     if (id == 0 || !store_.erase(id)) {
         return false;
     }
-    if (has_active_ && active_.id == id) {
-        active_ = TaskSnapshot{};
-        has_active_ = false;
+    const std::size_t index = find(id);
+    if (index != kMaxActiveTasks) {
+        for (std::size_t i = index + 1; i < active_count_; ++i) {
+            active_[i - 1] = active_[i];
+        }
+        --active_count_;
     }
     return true;
 }
 
 bool TaskStack::set_sync_scope(TaskId id, SyncScope scope) noexcept {
-    if (has_active_ && active_.id == id) {
-        const SyncScope previous = active_.sync;
-        active_.sync = scope;
-        if (store_.save(active_)) {
+    const std::size_t index = find(id);
+    if (index != kMaxActiveTasks) {
+        const SyncScope previous = active_[index].snapshot.sync;
+        active_[index].snapshot.sync = scope;
+        if (store_.save(active_[index].snapshot)) {
             return true;
         }
-        active_.sync = previous;
+        active_[index].snapshot.sync = previous;
         return false;
     }
     TaskSnapshot stored;
@@ -180,57 +279,44 @@ bool TaskStack::set_sync_scope(TaskId id, SyncScope scope) noexcept {
     return store_.save(stored);
 }
 
-bool TaskStack::update_summary(const TaskSummary& summary) noexcept {
-    if (!has_active_) {
+bool TaskStack::update_summary(TaskId id, const TaskSummary& summary) noexcept {
+    const std::size_t index = find(id);
+    if (index == kMaxActiveTasks) {
         return false;
     }
-    const TaskSummary previous = active_.summary;
-    active_.summary = summary;
-    if (store_.save(active_)) {
+    const TaskSummary previous = active_[index].snapshot.summary;
+    active_[index].snapshot.summary = summary;
+    if (store_.save(active_[index].snapshot)) {
         return true;
     }
-    active_.summary = previous;
+    active_[index].snapshot.summary = previous;
     return false;
 }
 
-bool TaskStack::record_turn(std::uint64_t timestamp_ms) noexcept {
-    if (!has_active_) {
+bool TaskStack::record_turn(TaskId id, std::uint64_t timestamp_ms) noexcept {
+    const std::size_t index = find(id);
+    if (index == kMaxActiveTasks) {
         return false;
     }
-    const TaskSnapshot previous = active_;
-    if (active_.turn_count != std::numeric_limits<std::uint32_t>::max()) {
-        ++active_.turn_count;
+    const TaskSnapshot previous = active_[index].snapshot;
+    if (active_[index].snapshot.turn_count != std::numeric_limits<std::uint32_t>::max()) {
+        ++active_[index].snapshot.turn_count;
     }
-    active_.updated_at_ms = timestamp_ms;
-    if (store_.save(active_)) {
+    active_[index].snapshot.updated_at_ms = timestamp_ms;
+    if (store_.save(active_[index].snapshot)) {
         return true;
     }
-    active_ = previous;
+    active_[index].snapshot = previous;
     return false;
-}
-
-bool TaskStack::suspend_active(std::uint64_t timestamp_ms) noexcept {
-    if (!has_active_) {
-        return true;
-    }
-    TaskSnapshot suspended = active_;
-    suspended.status = TaskStatus::suspended;
-    suspended.updated_at_ms = timestamp_ms;
-    if (!store_.save(suspended)) {
-        return false;
-    }
-    active_ = suspended;
-    has_active_ = false;
-    return true;
 }
 
 bool TaskStack::create_task(const TaskRouteDecision& decision,
-                            const AgentEvent& event) noexcept {
+                            const AgentEvent& event,
+                            TaskSnapshot& out) noexcept {
     TaskId id = 0;
     if (!store_.allocate_task_id(id) || id == 0) {
         return false;
     }
-
     TaskSnapshot created;
     created.id = id;
     created.status = TaskStatus::active;
@@ -242,11 +328,11 @@ bool TaskStack::create_task(const TaskRouteDecision& decision,
     } else {
         created.title = decision.new_task_title;
     }
+    // Persist before activating so a store failure leaves no active task behind.
     if (!store_.save(created)) {
         return false;
     }
-    active_ = created;
-    has_active_ = true;
+    out = created;
     return true;
 }
 
