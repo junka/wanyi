@@ -105,7 +105,11 @@ int main() {
             std::cout << "event queue full\n";
             continue;
         }
-        for (std::size_t i = 0; i < 16; ++i) {
+        // Drain until the core is idle. A turn is bounded by a handful of
+        // async steps, so a small cap is enough; the cap only exists so a
+        // misbehaving backend cannot spin this loop forever (there is no
+        // cancellation or timeout in core yet).
+        for (std::size_t i = 0; i < 64; ++i) {
             if (core.tick() == TickResult::idle) {
                 break;
             }

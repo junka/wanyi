@@ -90,6 +90,7 @@ demo 的任务存储只在当前进程内存活，程序退出后不会恢复。
 - 实时会话协商、端点模式拒绝/RTC 回退、turn 生命周期、上传背压、图片/视频分片、下行音频确认（`borrow_media` 借用字节）、文本 delta 与响应打断。
 - 打断后音频 discontinuity 标记、`abort_media_frame` 丢弃计数，以及 `fail_transport()` 触发的 `RealtimePollStatus::failed`。
 - 实时桥接：transcript 异步路由到任务、流式文本投递 sink 并仅在完成时落库、同任务续轮、`new_task` 提示切换任务、本地工具结果按 `call_id` 回传、打断不落库。
+- 单轮在途并发语义：后端 `pending` 时新事件排队等待，不会启动并发 turn；详见 [architecture.md](architecture.md) 的「并发模型」。
 
 运行单测：
 

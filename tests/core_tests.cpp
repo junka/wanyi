@@ -1058,6 +1058,85 @@ bool test_realtime_bridge_overflow_and_publisher() {
     return ok;
 }
 
+bool test_single_turn_in_flight() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    // Gated inference engine: reports pending until released. Models a slow
+    // backend so we can observe what happens to a second event meanwhile.
+    struct GatedEngine final : IInferenceEngine {
+        bool submit(const InferenceRequest&, RequestId& id) noexcept override {
+            if (active_) {
+                return false;
+            }
+            id_ = 77;
+            id = id_;
+            active_ = true;
+            return true;
+        }
+        PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+            if (!active_ || id != id_) {
+                return PollStatus::failed;
+            }
+            if (!ready_) {
+                return PollStatus::pending;
+            }
+            decision = AgentDecision{};
+            decision.kind = DecisionKind::reply;
+            if (!decision.text.assign("done")) {
+                return PollStatus::failed;
+            }
+            active_ = false;
+            return PollStatus::ready;
+        }
+        void release() noexcept { ready_ = true; }
+        bool active_ = false;
+        bool ready_ = false;
+        RequestId id_ = 0;
+    };
+
+    FixedEventQueue events;
+    LinuxAgentStore store;
+    StubTaskRouter router;
+    ApproxTokenCounter counter;
+    BoundedExtractiveCompressor compressor;
+    BasicSensorRules rules;
+    GatedEngine engine;
+    LoopbackNetworkClient network;
+    DemoToolExecutor tools;
+    CapturingOutput output;
+    AgentCore core(events, store, router, store, counter, &compressor, rules,
+                   output, &engine, &network, &tools, ContextBudget{});
+
+    bool ok = expect(events.try_push(text_event(1, "first")),
+                     "first event enqueued");
+    // Advance until the core is blocked on the slow backend.
+    for (int i = 0; i < 8 && core.state() != AgentState::waiting_inference; ++i) {
+        const TickResult r = core.tick();
+        if (r == TickResult::error) {
+            break;
+        }
+    }
+    ok = expect(core.state() == AgentState::waiting_inference &&
+                    core.tick() == TickResult::waiting,
+                "slow backend yields waiting, not a stall") && ok;
+
+    // A second event arrives while the first turn is still in flight.
+    ok = expect(events.try_push(text_event(2, "second")),
+                "second event enqueued during the first turn") && ok;
+    ok = expect(events.size() == 1 &&
+                    core.tick() == TickResult::waiting &&
+                    events.size() == 1,
+                "while a turn is in flight, new events wait instead of starting "
+                "a concurrent turn") && ok;
+
+    // Release the backend: the first turn finishes and only then the second runs.
+    engine.release();
+    ok = expect(run_until_idle(core), "core drains both turns") && ok;
+    ok = expect(output.count() == 2, "both turns completed exactly once") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1074,6 +1153,7 @@ int main() {
     ok = test_realtime_discontinuity_and_failure() && ok;
     ok = test_realtime_bridge_turns_and_memory() && ok;
     ok = test_realtime_bridge_overflow_and_publisher() && ok;
+    ok = test_single_turn_in_flight() && ok;
     if (!ok) {
         return 1;
     }
