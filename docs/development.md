@@ -89,6 +89,7 @@ demo 的任务存储只在当前进程内存活，程序退出后不会恢复。
 - 固定容量事件队列满载时拒绝新事件。
 - 实时会话协商、端点模式拒绝/RTC 回退、turn 生命周期、上传背压、图片/视频分片、下行音频确认（`borrow_media` 借用字节）、文本 delta 与响应打断。
 - 打断后音频 discontinuity 标记、`abort_media_frame` 丢弃计数，以及 `fail_transport()` 触发的 `RealtimePollStatus::failed`。
+- 实时桥接：transcript 异步路由到任务、流式文本投递 sink 并仅在完成时落库、同任务续轮、`new_task` 提示切换任务、本地工具结果按 `call_id` 回传、打断不落库。
 
 运行单测：
 
@@ -121,6 +122,7 @@ ctest --test-dir build-ubsan --output-on-failure
 | `include/agent/types.hpp` | 固定容量领域对象、事件、路由决策和上下文 |
 | `include/agent/platform.hpp` | 平台接口及异步调用约定 |
 | `include/agent/realtime.hpp` | 实时多模态 session/turn/packet/event API |
+| `include/agent/realtime_bridge.hpp`、`src/realtime_bridge.cpp` | 实时 session 到任务路由、记忆与本地工具的应用层桥 |
 | `include/agent/agent_core.hpp`、`src/agent_core.cpp` | 编排主循环与异步状态机 |
 | `include/agent/task_stack.hpp`、`src/task_stack.cpp` | 活跃任务管理、快照与恢复 |
 | `include/agent/fixed_text.hpp` | 不动态分配的固定容量文本类型 |

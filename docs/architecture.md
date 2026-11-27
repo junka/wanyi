@@ -37,6 +37,8 @@ src/basic_rules.cpp               不依赖模型的传感器规则
 include/agent/types.hpp           事件、任务、记忆、请求/响应值类型
 include/agent/platform.hpp        核心依赖的接口契约
 include/agent/realtime.hpp        双向实时会话与多模态分片契约
+include/agent/realtime_bridge.hpp 实时 session 到任务/记忆域的应用层桥
+src/realtime_bridge.cpp           实时 turn 路由、记忆写入与工具回传
 include/agent/fixed_text.hpp      固定容量文本类型
 tests/core_tests.cpp              Linux 验证适配器上的行为测试
 ```
@@ -53,7 +55,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 `agent_core` 是可单独构建的目标。`agent_linux` 仅为 Linux demo 和测试提供验证实现，不是核心依赖。
 
-实时音视频会话与 `AgentCore` request/response 流程并列。普通文字问答和后台任务继续使用 `IInferenceEngine`/`INetworkClient`；连续语音、图像帧、视频和流式语音回复使用 `IRealtimeSession`。两者共享领域层的任务/记忆概念，但实时通道目前尚未自动接入 `TaskStack` 或 `ITaskMemory`。
+实时音视频会话与 `AgentCore` request/response 流程并列。普通文字问答和后台任务继续使用 `IInferenceEngine`/`INetworkClient`；连续语音、图像帧、视频和流式语音回复使用 `IRealtimeSession`。`RealtimeAgentBridge` 把实时 session 接入 `TaskStack` 和 `ITaskMemory`，但不经过 `AgentCore::tick()`：实时 provider 自己的回复就是最终输出，再走本地推理会重复作答。bridge 只借任务栈做路由、借记忆写入文本，是 `SessionId` 与 `TaskId` 的唯一翻译边界。
 
 ## 3. 运行时流程与状态机
 
@@ -163,6 +165,6 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - Linux tokenizer 是字节近似；压缩器是抽取式截断，不是模型摘要。
 - 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索、统一工具授权或自动 PII 识别。
 - 当前单活跃任务加暂停目录，不支持多个并行 Agent 执行，也无持久化事件队列和自动重试机制。
-- 多模态实时 API 已定义固定容量 session/turn/packet/event 契约并有 Linux loopback 验证；媒体字节不内嵌于公共事件类型。目前没有生产 WebSocket/WebRTC adapter，也没有把最终转写/回复自动提交到任务记忆的 bridge。
+- 多模态实时 API 已定义固定容量 session/turn/packet/event 契约并有 Linux loopback 验证；媒体字节不内嵌于公共事件类型。`RealtimeAgentBridge` 已实现实时 turn 到任务路由/记忆/本地工具的回传，但仍是验证级实现，且没有生产 WebSocket/WebRTC adapter。
 
 新接入的生产功能应通过平台接口实现，或先评估后扩展核心值类型和接口；不要在 `agent_core` 中直接引入某个平台 SDK。

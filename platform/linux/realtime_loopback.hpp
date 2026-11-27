@@ -27,6 +27,10 @@ public:
                              RealtimeTurnId turn_id) noexcept override;
     RealtimeResult request_response(RealtimeSessionId session_id,
                                     RealtimeTurnId turn_id) noexcept override;
+    RealtimeResult submit_tool_result(RealtimeSessionId session_id,
+                                      RealtimeTurnId turn_id,
+                                      RealtimeCallId call_id,
+                                      const Text& result) noexcept override;
     RealtimeResult abort_media_frame(RealtimeSessionId session_id,
                                      RealtimeTurnId turn_id,
                                      std::uint32_t frame_id) noexcept override;
@@ -52,6 +56,9 @@ public:
     RealtimeResult inject_server_event(RealtimeEvent event) noexcept;
     RealtimeResult inject_server_event(RealtimeEvent event,
                                        RealtimeMediaView media) noexcept;
+
+    // Report the locally executed result of an injected tool_call.
+    bool take_tool_result(RealtimeCallId& call_id, Text& result) noexcept;
 
     // Fault injection: models an unrecoverable transport failure so poll()
     // reports RealtimePollStatus::failed instead of empty/closed.
@@ -112,6 +119,20 @@ private:
     std::array<RealtimeEventId, kRealtimeMaxReceiveWindow> delivered_unacknowledged_{};
     std::size_t delivered_unacknowledged_count_ = 0;
     std::array<MediaSlot, kRealtimeMaxReceiveWindow> media_slots_{};
+
+    struct ToolCallSlot {
+        RealtimeCallId call_id = 0;
+        RealtimeTurnId turn_id = 0;
+        bool has_result = false;
+        Text result;
+    };
+    static constexpr std::size_t kToolCallCapacity = 4;
+    std::array<ToolCallSlot, kToolCallCapacity> tool_calls_{};
+    std::size_t tool_call_count_ = 0;
+    // Completed results waiting for the transport to pick them up.
+    std::array<ToolCallSlot, kToolCallCapacity> tool_results_{};
+    std::size_t tool_result_count_ = 0;
+    RealtimeCallId next_call_id_ = 1;
 };
 
 }  // namespace agent::linux_port

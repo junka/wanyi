@@ -1,0 +1,399 @@
+#include "agent/realtime_bridge.hpp"
+
+namespace agent {
+namespace {
+
+bool append_text(Text& destination, const char* source, std::size_t size) noexcept {
+    return destination.append(source, size);
+}
+
+bool assign_truncated(Text& destination,
+                      const char* source,
+                      std::size_t size) noexcept {
+    // Titles/events are bounded; truncate at a byte boundary rather than fail.
+    const std::size_t limit =
+        size < destination.capacity() ? size : destination.capacity();
+    return destination.assign(source, limit);
+}
+
+}  // namespace
+
+RealtimeAgentBridge::RealtimeAgentBridge(IRealtimeSession& session,
+                                         TaskStack& tasks,
+                                         ITaskRouter& router,
+                                         ITaskMemory& memory,
+                                         ISystemToolExecutor* tools,
+                                         IAgentOutput* publisher) noexcept
+    : session_(session),
+      tasks_(tasks),
+      router_(router),
+      memory_(memory),
+      tools_(tools),
+      sink_(nullptr),
+      publisher_(publisher) {}
+
+bool RealtimeAgentBridge::pump(RealtimeSessionId session_id,
+                               RealtimeTurnId turn_id,
+                               std::uint32_t now_ms) noexcept {
+    last_error_ = false;
+
+    // Finish any local tool call first so its result re-enters the same turn.
+    if (tool_pending_) {
+        if (!poll_tool_result()) {
+            return false;
+        }
+    }
+
+    // Reroute a buffered transcript once the router is free.
+    if (!route_pending_ && transcript_buffered_) {
+        transcript_buffered_ = false;
+        pending_event_ = buffered_event_;
+        pending_session_ = buffered_session_;
+        pending_turn_ = buffered_turn_;
+        if (!begin_route(pending_event_, now_ms)) {
+            return false;
+        }
+    }
+    if (route_pending_) {
+        if (!apply_route(now_ms)) {
+            return false;
+        }
+    }
+
+    RealtimeEvent event;
+    for (;;) {
+        const RealtimePollStatus status = session_.poll(event);
+        if (status == RealtimePollStatus::empty) {
+            break;
+        }
+        if (status == RealtimePollStatus::failed) {
+            last_error_ = true;
+            return false;
+        }
+        if (status == RealtimePollStatus::closed) {
+            break;
+        }
+        if (!handle_event(event, session_id, turn_id, now_ms)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
+                                       RealtimeSessionId session_id,
+                                       RealtimeTurnId turn_id,
+                                       std::uint32_t now_ms) noexcept {
+    // Ignore events from another session or an older turn. Session-level events
+    // carry turn_id 0 and pass through.
+    if (event.session_id != 0 && event.session_id != session_id) {
+        return true;
+    }
+    if (event.turn_id != 0 && event.turn_id != turn_id) {
+        return true;
+    }
+
+    switch (event.kind) {
+        case RealtimeEventKind::input_transcript_final: {
+            AgentEvent translated;
+            translated.id = next_event_id_++;
+            if (next_event_id_ == 0) {
+                next_event_id_ = 1;
+            }
+            translated.timestamp_ms = now_ms;
+            translated.kind = EventKind::user_text;
+            translated.retention = retention_;
+            translated.protected_fact = protected_fact_;
+            translated.task_route_hint = event.task_route_hint;
+            translated.requested_task_id = event.requested_task_id;
+            if (!assign_truncated(translated.text, event.message.c_str(),
+                                  event.message.size())) {
+                last_error_ = true;
+                return false;
+            }
+            if (transcript_buffered_ || route_pending_) {
+                // Keep only the newest transcript; the older one is superseded
+                // by continued speech and would create a duplicate turn.
+                buffered_event_ = translated;
+                buffered_session_ = session_id;
+                buffered_turn_ = event.turn_id;
+                transcript_buffered_ = true;
+                return true;
+            }
+            pending_event_ = translated;
+            pending_session_ = session_id;
+            pending_turn_ = event.turn_id;
+            return begin_route(pending_event_, now_ms);
+        }
+
+        case RealtimeEventKind::output_text_delta:
+            ++text_deltas_forwarded_;
+            if (sink_ != nullptr && !sink_->on_text_delta(event.payload.text)) {
+                last_error_ = true;
+                return false;
+            }
+            // Accumulate for the final memory record, bounded in length.
+            if (!reply_active_ || reply_session_ != session_id ||
+                reply_turn_ != event.turn_id) {
+                reply_.clear();
+                reply_overflow_ = false;
+                reply_session_ = session_id;
+                reply_turn_ = event.turn_id;
+                reply_active_ = true;
+            }
+            if (!reply_overflow_ &&
+                !append_text(reply_, event.payload.text.c_str(),
+                             event.payload.text.size())) {
+                reply_overflow_ = true;
+            }
+            return true;
+
+        case RealtimeEventKind::output_audio:
+            if (sink_ != nullptr) {
+                if (!sink_->on_audio(event)) {
+                    last_error_ = true;
+                    return false;
+                }
+            }
+            if (event.requires_ack) {
+                // Acknowledge only after the sink accepted the bytes. If there
+                // is no sink, drop the credit so the window is not silently
+                // overrun by a consumer that never plays anything.
+                if (sink_ != nullptr) {
+                    const RealtimeResult ack = session_.acknowledge(
+                        session_id, event.event_id);
+                    if (ack != RealtimeResult::accepted) {
+                        last_error_ = true;
+                        return false;
+                    }
+                }
+            }
+            return true;
+
+        case RealtimeEventKind::tool_call:
+            return submit_tool_call(event);
+
+        case RealtimeEventKind::response_completed: {
+            if (tool_pending_) {
+                // A response must not complete while a tool result is owed.
+                last_error_ = true;
+                return false;
+            }
+            if (route_pending_ || transcript_buffered_) {
+                // The transcript is still being routed; defer so the reply is
+                // attached to the right task instead of being lost.
+                deferred_completion_ = true;
+                deferred_turn_ = event.turn_id;
+                deferred_session_ = session_id;
+                return true;
+            }
+            return finalize_turn(session_id, event.turn_id, now_ms);
+        }
+
+        case RealtimeEventKind::response_interrupted:
+            // Partial reply is discarded; nothing is persisted for it.
+            reply_active_ = false;
+            reply_.clear();
+            reply_overflow_ = false;
+            return true;
+
+        case RealtimeEventKind::error:
+            last_error_ = true;
+            return false;
+
+        default:
+            return true;
+    }
+}
+
+bool RealtimeAgentBridge::begin_route(const AgentEvent& event,
+                                      std::uint32_t now_ms) noexcept {
+    (void)now_ms;
+    TaskRouteRequest request;
+    if (!tasks_.build_route_request(event, request)) {
+        last_error_ = true;
+        return false;
+    }
+    if (!router_.submit(request, route_id_)) {
+        last_error_ = true;
+        return false;
+    }
+    route_pending_ = true;
+    return true;
+}
+
+bool RealtimeAgentBridge::apply_route(std::uint32_t now_ms) noexcept {
+    TaskRouteDecision decision;
+    const PollStatus status = router_.poll(route_id_, decision);
+    if (status == PollStatus::pending) {
+        return true;
+    }
+    if (status == PollStatus::failed) {
+        route_pending_ = false;
+        last_error_ = true;
+        return false;
+    }
+    route_pending_ = false;
+
+    if (decision.action == TaskRouteAction::clarify) {
+        // Voice flow has no modal prompt; treat as continuation so the turn is
+        // never lost. A product can instead speak the clarification.
+        decision.action = tasks_.has_active_task()
+                              ? TaskRouteAction::continue_active
+                              : TaskRouteAction::new_task;
+    }
+    if (!tasks_.apply_route(decision, pending_event_)) {
+        last_error_ = true;
+        return false;
+    }
+    bound_task_ = tasks_.active_task().id;
+
+    // Persist the user transcript now that the target task is known.
+    MemoryEntry entry;
+    entry.role = MemoryRole::user;
+    // One id per routed turn, shared by the user and agent entries (they differ
+    // by role). This lets an idempotent store dedupe a retried turn.
+    turn_memory_id_ = next_memory_id_;
+    ++next_memory_id_;
+    if (next_memory_id_ == 0) {
+        next_memory_id_ = 1;
+    }
+    entry.event_id = turn_memory_id_;
+    entry.timestamp_ms = now_ms;
+    entry.importance = pending_event_.importance;
+    entry.retention = pending_event_.retention;
+    entry.protected_fact = pending_event_.protected_fact;
+    if (!assign_truncated(entry.text, pending_event_.text.c_str(),
+                          pending_event_.text.size())) {
+        last_error_ = true;
+        return false;
+    }
+    if (!memory_.remember(bound_task_, entry)) {
+        last_error_ = true;
+        return false;
+    }
+    ++transcripts_recorded_;
+
+    // Start accumulating the assistant reply for this turn.
+    reply_.clear();
+    reply_overflow_ = false;
+    reply_session_ = pending_session_;
+    reply_turn_ = pending_turn_;
+    reply_active_ = true;
+
+    // A completion that arrived early can now be committed to this task.
+    if (deferred_completion_ && deferred_session_ == pending_session_ &&
+        deferred_turn_ == pending_turn_) {
+        return finalize_turn(pending_session_, pending_turn_, now_ms);
+    }
+    return true;
+}
+
+bool RealtimeAgentBridge::finalize_turn(RealtimeSessionId session_id,
+                                        RealtimeTurnId turn_id,
+                                        std::uint32_t now_ms) noexcept {
+    const bool same_turn = reply_active_ && reply_session_ == session_id &&
+                           reply_turn_ == turn_id;
+    if (same_turn) {
+        if (!record_turn(now_ms)) {
+            return false;
+        }
+    }
+    reply_active_ = false;
+    reply_.clear();
+    reply_overflow_ = false;
+    deferred_completion_ = false;
+    return true;
+}
+
+bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
+    if (bound_task_ == 0) {
+        return true;
+    }
+    if (!reply_.empty()) {
+        MemoryEntry entry;
+        entry.role = MemoryRole::agent;
+        // Shares the user entry's turn id; stores dedupe on (task, turn, role).
+        entry.event_id = turn_memory_id_;
+        entry.timestamp_ms = now_ms;
+        entry.retention = retention_;
+        if (!assign_truncated(entry.text, reply_.c_str(), reply_.size())) {
+            last_error_ = true;
+            return false;
+        }
+        // Agent text is never a protected fact even if the user turn was.
+        entry.protected_fact = false;
+        if (!memory_.remember(bound_task_, entry)) {
+            last_error_ = true;
+            return false;
+        }
+        ++replies_recorded_;
+    }
+    if (publisher_ != nullptr && reply_active_ && !reply_.empty()) {
+        AgentResponse response;
+        response.task_id = bound_task_;
+        response.event_id = turn_memory_id_;
+        if (!assign_truncated(response.text, reply_.c_str(), reply_.size())) {
+            last_error_ = true;
+            return false;
+        }
+        if (!publisher_->publish(response)) {
+            last_error_ = true;
+            return false;
+        }
+    }
+    if (!tasks_.record_turn(now_ms)) {
+        last_error_ = true;
+        return false;
+    }
+    return true;
+}
+
+bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event) noexcept {
+    if (tools_ == nullptr) {
+        last_error_ = true;
+        return false;
+    }
+    if (tool_pending_) {
+        // Cannot run two tools concurrently; surface the backpressure rather
+        // than dropping the second call.
+        last_error_ = true;
+        return false;
+    }
+    ToolRequest request;
+    request.name = event.tool_name;
+    request.args = event.tool_args;
+    if (!tools_->submit(request, tool_request_)) {
+        last_error_ = true;
+        return false;
+    }
+    tool_pending_ = true;
+    tool_session_ = event.session_id;
+    tool_turn_ = event.turn_id;
+    tool_call_ = event.call_id;
+    ++tool_calls_forwarded_;
+    return true;
+}
+
+bool RealtimeAgentBridge::poll_tool_result() noexcept {
+    Text result;
+    const PollStatus status = tools_->poll(tool_request_, result);
+    if (status == PollStatus::pending) {
+        return true;
+    }
+    if (status == PollStatus::failed) {
+        tool_pending_ = false;
+        last_error_ = true;
+        return false;
+    }
+    tool_pending_ = false;
+    const RealtimeResult submitted = session_.submit_tool_result(
+        tool_session_, tool_turn_, tool_call_, result);
+    if (submitted != RealtimeResult::accepted) {
+        last_error_ = true;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace agent

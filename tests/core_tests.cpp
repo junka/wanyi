@@ -1,5 +1,6 @@
 #include "agent/agent_core.hpp"
 #include "agent/basic_rules.hpp"
+#include "agent/realtime_bridge.hpp"
 #include "linux_adapters.hpp"
 #include "realtime_loopback.hpp"
 
@@ -770,6 +771,191 @@ bool test_realtime_discontinuity_and_failure() {
     return ok;
 }
 
+bool test_realtime_bridge_turns_and_memory() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+    StubTaskRouter router;
+    DemoToolExecutor tools;
+    LoopbackRealtimeSession session;
+    RealtimeAgentBridge bridge(session, tasks, router, store, &tools, nullptr);
+
+    RealtimeSessionConfig config;
+    config.model.assign("loopback-realtime");
+    config.endpoint_mode = RealtimeEndpointMode::manual;
+    bool ok = expect(session.open(90, config) == RealtimeResult::accepted,
+                     "bridge session should open");
+
+    struct Sink final : RealtimeAgentBridge::IOutputSink {
+        std::array<std::uint32_t, 8> audio_events{};
+        std::size_t audio_count = 0;
+        Text text;
+        bool on_text_delta(const Text& delta) noexcept override {
+            return text.append(delta.c_str(), delta.size());
+        }
+        bool on_audio(const RealtimeEvent& event) noexcept override {
+            if (audio_count == audio_events.size()) {
+                return false;
+            }
+            audio_events[audio_count++] = event.event_id;
+            return true;
+        }
+    } sink;
+    bridge.set_output_sink(&sink);
+
+    RealtimeEvent e;
+    while (session.poll(e) == RealtimePollStatus::ready) {
+    }
+
+    // The stub router and tool executor each resolve after one extra poll, so
+    // pump until quiescent. pump() itself never blocks.
+    auto settle = [&bridge](RealtimeSessionId s, RealtimeTurnId t,
+                            std::uint32_t now) {
+        for (int i = 0; i < 6; ++i) {
+            if (!bridge.pump(s, t, now)) {
+                return false;
+            }
+            if (!bridge.routing_pending()) {
+                return true;
+            }
+        }
+        return !bridge.routing_pending();
+    };
+
+    // Turn 1: transcript -> new task, text deltas -> sink, completed -> memory.
+    ok = expect(session.begin_turn(90, 1, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted,
+                "turn 1 begins") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::input_transcript_final;
+    e.turn_id = 1;
+    e.message.assign("book a table");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted,
+                "transcript injected") && ok;
+    ok = expect(bridge.pump(90, 1, 1000) && bridge.routing_pending(),
+                "routing is asynchronous") && ok;
+    ok = expect(settle(90, 1, 1000) && !bridge.routing_pending() &&
+                    bridge.bound_task() == 1 &&
+                    bridge.transcripts_recorded() == 1,
+                "later pumps resolve the route and record the transcript") && ok;
+
+    for (const char* piece : {"Sure", ", ", "table for two"}) {
+        e = RealtimeEvent{};
+        e.kind = RealtimeEventKind::output_text_delta;
+        e.turn_id = 1;
+        e.payload.text.assign(piece);
+        ok = expect(session.inject_server_event(e) == RealtimeResult::accepted,
+                    "text delta injected") && ok;
+    }
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::response_completed;
+    e.turn_id = 1;
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted,
+                "completion injected") && ok;
+    ok = expect(settle(90, 1, 2000) &&
+                    bridge.text_deltas_forwarded() == 3 &&
+                    bridge.replies_recorded() == 1 &&
+                    sink.text.equals("Sure, table for two"),
+                "deltas stream to the sink and the reply is recorded on completion") && ok;
+
+    MemoryContext context;
+    ok = expect(store.recall(1, Text{}, context) &&
+                    contains(context.recent, "book a table") &&
+                    contains(context.recent, "Sure, table for two"),
+                "user transcript and agent reply share one task") && ok;
+
+    // Tool call within a second turn on the same task.
+    ok = expect(session.begin_turn(90, 2, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted,
+                "turn 2 begins") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::input_transcript_final;
+    e.turn_id = 2;
+    e.message.assign("echo the address");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted,
+                "turn 2 transcript injected") && ok;
+    ok = expect(settle(90, 2, 3000) && bridge.bound_task() == 1,
+                "turn 2 continues the active task") && ok;
+
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::tool_call;
+    e.turn_id = 2;
+    e.tool_name.assign("echo");
+    e.tool_args.assign("42 Main St");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted,
+                "tool call injected") && ok;
+    ok = expect(bridge.pump(90, 2, 4000) && bridge.tool_calls_forwarded() == 1,
+                "tool call is forwarded to the local executor") && ok;
+    // Pump until the async tool executor yields its result.
+    RealtimeCallId call_id = 0;
+    Text tool_result;
+    bool got_result = false;
+    for (int i = 0; i < 6 && !got_result; ++i) {
+        ok = expect(bridge.pump(90, 2, 4000), "tool result pump succeeds") && ok;
+        got_result = session.take_tool_result(call_id, tool_result);
+    }
+    ok = expect(got_result && call_id != 0 &&
+                    tool_result.equals("tool: 42 Main St"),
+                "local tool result returns to the same realtime turn") && ok;
+    // A response may only complete after its tool result has been returned.
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::response_completed;
+    e.turn_id = 2;
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(90, 2, 4000),
+                "turn 2 completes after the tool round-trip") && ok;
+
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::input_transcript_final;
+    e.turn_id = 3;
+    e.message.assign("now plan the trip");
+    e.task_route_hint = TaskRouteHint::new_task;
+    ok = expect(session.begin_turn(90, 3, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted &&
+                    session.inject_server_event(e) == RealtimeResult::accepted,
+                "turn 3 requests a new task") && ok;
+    ok = expect(settle(90, 3, 5000) && bridge.bound_task() == 2,
+                "a new-task hint switches the bridge to a fresh task") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::response_completed;
+    e.turn_id = 3;
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(90, 3, 5000),
+                "turn 3 completes") && ok;
+
+    // Interruption must not persist a partial reply.
+    ok = expect(session.begin_turn(90, 4, RealtimeTurnOptions{}) ==
+                    RealtimeResult::accepted,
+                "turn 4 begins") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::input_transcript_final;
+    e.turn_id = 4;
+    e.message.assign("tell me a story");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(90, 4, 6000),
+                "turn 4 transcript routed") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::output_text_delta;
+    e.turn_id = 4;
+    e.payload.text.assign("Once upon a time");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    bridge.pump(90, 4, 6000),
+                "partial reply delta forwarded") && ok;
+    e = RealtimeEvent{};
+    e.kind = RealtimeEventKind::response_interrupted;
+    e.turn_id = 4;
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    settle(90, 4, 6000),
+                "interruption is handled") && ok;
+    MemoryContext after;
+    ok = expect(store.recall(2, Text{}, after) &&
+                    !contains(after.recent, "Once upon a time"),
+                "an interrupted reply is not persisted") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -784,6 +970,7 @@ int main() {
     ok = test_fixed_queue_capacity() && ok;
     ok = test_realtime_session_contract() && ok;
     ok = test_realtime_discontinuity_and_failure() && ok;
+    ok = test_realtime_bridge_turns_and_memory() && ok;
     if (!ok) {
         return 1;
     }

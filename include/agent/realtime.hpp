@@ -11,6 +11,9 @@ using RealtimeSessionId = std::uint64_t;
 using RealtimeTurnId = std::uint32_t;
 using RealtimeResponseId = std::uint32_t;
 using RealtimeEventId = std::uint32_t;
+// Stable identifier for one tool invocation; models sometimes stream the same
+// call twice, so results are keyed by this and must be deduplicated.
+using RealtimeCallId = std::uint32_t;
 
 constexpr std::size_t kRealtimePayloadCapacity = 1024;
 constexpr std::uint8_t kRealtimeMaxReceiveWindow = 8;
@@ -228,6 +231,8 @@ struct RealtimeEvent {
     RealtimeSessionId session_id = 0;
     RealtimeTurnId turn_id = 0;
     RealtimeResponseId response_id = 0;
+    // Set for tool_call events; echoed back with the result.
+    RealtimeCallId call_id = 0;
     std::uint32_t sequence = 0;
     RealtimeEventKind kind = RealtimeEventKind::error;
     RealtimeSessionNegotiation negotiation;
@@ -237,6 +242,10 @@ struct RealtimeEvent {
     ToolName tool_name;
     ToolArgs tool_args;
     Text message;
+    // Optional routing intent supplied by the app on input_transcript_final so
+    // the bridge can force/forbid a task switch; automatic otherwise.
+    TaskRouteHint task_route_hint = TaskRouteHint::automatic;
+    TaskId requested_task_id = 0;
     bool requires_ack = false;
 };
 
@@ -265,6 +274,14 @@ public:
                                      RealtimeTurnId turn_id) noexcept = 0;
     virtual RealtimeResult request_response(RealtimeSessionId session_id,
                                             RealtimeTurnId turn_id) noexcept = 0;
+    // Return the result of a tool the app executed locally for a tool_call
+    // event. The call_id must match an outstanding tool_call for this turn.
+    // Results are deduplicated by call_id, so retrying after would_block is
+    // safe; submitting the same call_id twice is a no-op.
+    virtual RealtimeResult submit_tool_result(RealtimeSessionId session_id,
+                                              RealtimeTurnId turn_id,
+                                              RealtimeCallId call_id,
+                                              const Text& result) noexcept = 0;
     virtual RealtimeResult abort_media_frame(RealtimeSessionId session_id,
                                              RealtimeTurnId turn_id,
                                              std::uint32_t frame_id) noexcept = 0;

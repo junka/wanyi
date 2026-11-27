@@ -7,6 +7,7 @@ option(AGENT_BUILD_TESTS "Build the core tests" ON)
 add_library(agent_core
     src/agent_core.cpp
     src/basic_rules.cpp
+    src/realtime_bridge.cpp
     src/task_stack.cpp
 )
 target_include_directories(agent_core PUBLIC include)

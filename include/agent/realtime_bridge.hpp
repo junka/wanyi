@@ -1,0 +1,148 @@
+#pragma once
+
+#include "agent/platform.hpp"
+#include "agent/realtime.hpp"
+#include "agent/task_stack.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace agent {
+
+// Bridges an IRealtimeSession into the task/memory domain.
+//
+// The realtime provider produces the reply, so this bridge deliberately does
+// not submit events to AgentCore's inference path; that would answer twice.
+// Instead it owns the small amount of logic the realtime flow actually needs:
+//
+//   * route a finalized input transcript to continue/new/resume a task
+//     (asynchronously, reusing ITaskRouter and TaskStack),
+//   * record the user transcript and the assistant's final text into that task
+//     (idempotently, keyed by turn), skipping raw media entirely,
+//   * forward streaming text deltas to the app immediately,
+//   * run tool_call events through the local allow-listed executor and return
+//     the result to the same realtime turn keyed by call_id.
+//
+// SessionId/TurnId and TaskId are distinct types and are never interchanged;
+// translation happens only at this boundary.
+class RealtimeAgentBridge {
+public:
+    RealtimeAgentBridge(IRealtimeSession& session,
+                        TaskStack& tasks,
+                        ITaskRouter& router,
+                        ITaskMemory& memory,
+                        ISystemToolExecutor* tools,
+                        IAgentOutput* publisher) noexcept;
+
+    // Poll the session once and advance any work in flight. Safe to call in a
+    // loop; does nothing that blocks. Returns false only on an unrecoverable
+    // session/backend failure (the app should rebuild the session).
+    bool pump(RealtimeSessionId session_id,
+              RealtimeTurnId turn_id,
+              std::uint32_t now_ms) noexcept;
+
+    // Streaming output (text delta / audio) is pushed to the UI via the
+    // injected callback; see IRealtimeOutputSink.
+    class IOutputSink {
+    public:
+        virtual ~IOutputSink() = default;
+        virtual bool on_text_delta(const Text& delta) noexcept = 0;
+        virtual bool on_audio(const RealtimeEvent& event) noexcept = 0;
+    };
+
+    // Optional; when null, deltas and audio are dropped after acknowledgement
+    // rules are applied.
+    void set_output_sink(IOutputSink* sink) noexcept { sink_ = sink; }
+
+    // How finalized text is retained. Defaults to task_only: realtime text is
+    // not archived and is not treated as a protected fact. The application must
+    // opt in explicitly, mirroring AgentEvent's policy fields.
+    void set_transcript_policy(RetentionPolicy retention,
+                               bool protected_fact) noexcept {
+        retention_ = retention;
+        protected_fact_ = protected_fact;
+    }
+
+    // Diagnostics for tests and metrics.
+    std::size_t transcripts_recorded() const noexcept { return transcripts_recorded_; }
+    std::size_t replies_recorded() const noexcept { return replies_recorded_; }
+    std::size_t tool_calls_forwarded() const noexcept { return tool_calls_forwarded_; }
+    std::size_t text_deltas_forwarded() const noexcept { return text_deltas_forwarded_; }
+    bool routing_pending() const noexcept { return route_pending_; }
+    TaskId bound_task() const noexcept { return bound_task_; }
+    bool last_error() const noexcept { return last_error_; }
+
+private:
+    bool handle_event(const RealtimeEvent& event,
+                      RealtimeSessionId session_id,
+                      RealtimeTurnId turn_id,
+                      std::uint32_t now_ms) noexcept;
+    bool begin_route(const AgentEvent& event, std::uint32_t now_ms) noexcept;
+    bool apply_route(std::uint32_t now_ms) noexcept;
+    bool record_turn(std::uint32_t now_ms) noexcept;
+    bool finalize_turn(RealtimeSessionId session_id,
+                       RealtimeTurnId turn_id,
+                       std::uint32_t now_ms) noexcept;
+    bool submit_tool_call(const RealtimeEvent& event) noexcept;
+    bool poll_tool_result() noexcept;
+    bool effective_task(TaskId& task_id) noexcept;
+
+    IRealtimeSession& session_;
+    TaskStack& tasks_;
+    ITaskRouter& router_;
+    ITaskMemory& memory_;
+    ISystemToolExecutor* tools_;
+    IOutputSink* sink_;
+    IAgentOutput* publisher_;
+
+    // Pending transcript awaiting an async routing decision.
+    RequestId route_id_ = 0;
+    bool route_pending_ = false;
+    AgentEvent pending_event_;
+    RealtimeSessionId pending_session_ = 0;
+    RealtimeTurnId pending_turn_ = 0;
+    // A transcript arrived while a route was still in flight.
+    bool transcript_buffered_ = false;
+    AgentEvent buffered_event_;
+    RealtimeSessionId buffered_session_ = 0;
+    RealtimeTurnId buffered_turn_ = 0;
+
+    // Accumulated assistant output for the turn; only committed on completion.
+    static constexpr std::size_t kReplyCapacity = 512;
+    Text reply_;
+    bool reply_overflow_ = false;
+    RealtimeSessionId reply_session_ = 0;
+    RealtimeTurnId reply_turn_ = 0;
+    bool reply_active_ = false;
+
+    // response_completed arrived before its transcript finished routing.
+    bool deferred_completion_ = false;
+    RealtimeSessionId deferred_session_ = 0;
+    RealtimeTurnId deferred_turn_ = 0;
+
+    // One local tool call in flight at a time.
+    RealtimeSessionId tool_session_ = 0;
+    RealtimeTurnId tool_turn_ = 0;
+    RealtimeCallId tool_call_ = 0;
+    RequestId tool_request_ = 0;
+    bool tool_pending_ = false;
+
+    TaskId bound_task_ = 0;
+    std::uint32_t next_event_id_ = 1;
+    // Monotonic id for memory entries; realtime turn ids restart per session
+    // and are not unique across sessions, so they are not used as store keys.
+    std::uint32_t next_memory_id_ = 1;
+    // Id shared by the user and agent entries of the current routed turn.
+    std::uint32_t turn_memory_id_ = 0;
+    RetentionPolicy retention_ = RetentionPolicy::task_only;
+    bool protected_fact_ = false;
+
+    std::size_t transcripts_recorded_ = 0;
+    std::size_t replies_recorded_ = 0;
+    std::size_t tool_calls_forwarded_ = 0;
+    std::size_t text_deltas_forwarded_ = 0;
+    bool last_error_ = false;
+};
+
+}  // namespace agent

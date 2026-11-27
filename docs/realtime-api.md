@@ -29,8 +29,9 @@ API 借鉴实时媒体系统的 session/track/event/flow-control 思路，但不
 - `RealtimeTurnId`：一次用户发言/交互的 ID；长连接可包含多个 turn，也可跨 Agent task。
 - `RealtimePayload`：单个有界文本片段或媒体分片的**元数据**（序号、媒体时间戳、帧 ID、分片 offset 和总帧长）。1 KiB 的媒体字节不在结构体内，见下。
 - `RealtimeMediaView`：非拥有字节视图；`send()` 期间仅读取调用者内存，事件侧通过 `borrow_media()` 借用 adapter 自有存储。
-- `RealtimeEvent`：异步会话事件、转写 delta、文本 delta、音频输出、工具调用、错误和打断结果。
-- `IRealtimeSession`：open、begin-turn、send、end-input、create-response、interrupt、borrow-media、acknowledge、reconnect、close 和 poll。
+- `RealtimeCallId`：单次工具调用的稳定 ID；模型可能重复流式输出同一调用，结果按此去重。
+- `RealtimeEvent`：异步会话事件、转写 delta、文本 delta、音频输出、工具调用、错误和打断结果；工具调用事件带 `call_id`。
+- `IRealtimeSession`：open、begin-turn、send、end-input、create-response、submit-tool-result、interrupt、borrow-media、acknowledge、reconnect、close 和 poll。
 
 示意调用：
 
@@ -188,9 +189,10 @@ RTC 解决设备到媒体边缘节点的低延迟媒体传输，不等同于模�
 {"v":1,"type":"response.create","session_id":"42","turn_id":7}
 {"v":1,"type":"response.cancel","session_id":"42","turn_id":7,"response_id":12}
 {"v":1,"type":"flow.ack","session_id":"42","event_id":105}
+{"v":1,"type":"tool.result","session_id":"42","turn_id":7,"call_id":31,"result":"42 Main St"}
 ```
 
-`automatic_response=true` 时，`input.commit` 可触发服务端生成；设为 `false` 时，客户端必须显式发送 `response.create`。服务端控制事件示例：`session.ready`、`speech.started`、`speech.stopped`、`transcript.delta`、`transcript.final`、`response.started`、`text.delta`、`tool.call`、`response.done`、`response.interrupted`、`session.resumed` 和 `error`。`session.ready` 携带协商后的模态、端点模式、VAD 位置和媒体传输。其他事件都含版本、session、turn、server sequence；要求去重的 tool call 还应含稳定 `call_id`。
+`automatic_response=true` 时，`input.commit` 可触发服务端生成；设为 `false` 时，客户端必须显式发送 `response.create`。服务端控制事件示例：`session.ready`、`speech.started`、`speech.stopped`、`transcript.delta`、`transcript.final`、`response.started`、`text.delta`、`tool.call`、`response.done`、`response.interrupted`、`session.resumed` 和 `error`。`session.ready` 携带协商后的模态、端点模式、VAD 位置和媒体传输。其他事件都含版本、session、turn、server sequence；`tool.call` 含稳定 `call_id`，客户端以 `tool.result` 携带同一 `call_id` 回传本地执行结果，服务端按 `call_id` 去重。
 
 二进制媒体 frame 固定使用 network byte order，不可直接 `memcpy` C++ struct 到 socket：
 
@@ -229,14 +231,16 @@ RTC 模式使用控制连接协商 ICE/DTLS-SRTP 与媒体能力；音频和视�
 
 ## 6. 与 AgentCore 的集成边界
 
-当前 `IRealtimeSession` 和 `LoopbackRealtimeSession` 验证通信语义，尚未把实时 provider session 接进 `AgentCore` 的任务路由、短期记忆和工具权限流程。二者不能把 session ID 当成 task ID。
+`IRealtimeSession` 是通信层；`RealtimeAgentBridge`（`include/agent/realtime_bridge.hpp`、`src/realtime_bridge.cpp`）是二者之间的应用层桥。核心设计是**不把实时事件灌进 `AgentCore::tick()`**：实时是 provider 生成回复的连续事件流，而 `AgentCore` 是本地推理的单消费者状态机；若把 transcript 变成 `AgentEvent` 再推理，会重复作答。因此 bridge 自己拥有实时流程需要的少量逻辑：
 
-后续应增加应用层 `RealtimeAgentBridge`，负责：
+1. **路由**：把 `input_transcript_final` 翻译成内部 `AgentEvent`，复用 `ITaskRouter` + `TaskStack` 异步判定 continue/new/resume。可透传 `RealtimeEvent::task_route_hint` / `requested_task_id` 强制或禁止切换。路由是异步的，`pump()` 每次推进一点；路由期间到达的新 transcript 只保留最新一条（避免重复 turn）。
+2. **记忆**：用户 transcript 在路由确定目标 task 后写入；assistant 文本按 `output_text_delta` 累积，仅在 `response_completed` 时提交。分配 bridge 本地单调 id（不直接用 turn id，因它按 session 重启），user/agent 两条共享同一 id、以 role 区分，便于幂等 store 去重。`response_interrupted` 丢弃未完成回复，不写入。
+3. **流式输出**：`output_text_delta` / `output_audio` 直接投递 `IOutputSink`，不等待整轮；音频仅在 sink 接受后才 `acknowledge()`，sink 为空时归还窗口的责任明确交回调用方。
+4. **工具**：`tool_call` 交给 `ISystemToolExecutor`（本地 allowlist/授权），完成后调用 `submit_tool_result(session, turn, call_id, result)` 送回同一 turn。`call_id` 由 adapter 保证稳定且去重，重试安全。`response_completed` 在工具结果未返回前到达视为错误。
+5. **竞态**：完成事件早于路由完成时暂存（`deferred`），路由落地后再提交；打断立即丢弃累积回复。
 
-1. 在新语音 turn 上做任务延续/切换判定，并为 provider turn 装配对应 task summary、必要的 protected facts 和工具权限。
-2. 把 input transcript final、明确获准归档的文本事实及 response final 幂等写入同一个 task；原始媒体默认不留存。
-3. 将流式文本/音频直接投递 UI/播放队列，不等待整轮结束；在 turn 完成后再提交持久化状态。
-4. 将工具调用交给本地 allowlist/授权层，并把结果作为同一 realtime turn 的 tool result 返回。
-5. 处理用户插话、task switch、响应取消、网络断开和 session 重建之间的竞态。
+`SessionId`/`TurnId`/`TaskId` 是不同类型，bridge 是唯一的翻译边界，绝不混用。
 
-`platform/linux/realtime_loopback.*` 是确定性 API 验证适配器：固定 4 个上传 packet 槽、固定 8 个事件槽，媒体字节存于 adapter 自有池（上传 4 + 下行 8 槽），可注入模拟服务端事件（`inject_server_event(event, media)`），并可通过 `fail_transport()` 模拟不可恢复传输失败以验证 `RealtimePollStatus::failed`。它只接受手动端点模式，RTC 优先时明确回退到 WebSocket，要求 RTC 或未实现的语义/全双工端点时返回 `unsupported`。它不访问网络、不做编解码或 VAD，也不代表生产持久化或弱网行为。
+`platform/linux/realtime_loopback.*` 是确定性 API 验证适配器：固定 4 个上传 packet 槽、固定 8 个事件槽，媒体字节存于 adapter 自有池（上传 4 + 下行 8 槽），可注入模拟服务端事件（`inject_server_event(event, media)`），可通过 `fail_transport()` 模拟不可恢复传输失败以验证 `RealtimePollStatus::failed`，并以 `take_tool_result()` 取出 bridge 回传的本地工具结果。它只接受手动端点模式，RTC 优先时明确回退到 WebSocket，要求 RTC 或未实现的语义/全双工端点时返回 `unsupported`。它不访问网络、不做编解码或 VAD，也不代表生产持久化或弱网行为。
+
+`RealtimeAgentBridge` 本身也是验证级实现：路由复用 `StubTaskRouter` 的 hint 逻辑，未接语义路由；不接 `IInferenceEngine`（provider 自带回复）；未处理 session 重建后的 resume 语义。

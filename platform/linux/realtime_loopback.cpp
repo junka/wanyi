@@ -179,6 +179,52 @@ RealtimeResult LoopbackRealtimeSession::request_response(
     return RealtimeResult::accepted;
 }
 
+RealtimeResult LoopbackRealtimeSession::submit_tool_result(
+    RealtimeSessionId session_id,
+    RealtimeTurnId turn_id,
+    RealtimeCallId call_id,
+    const Text& result) noexcept {
+    if (!opened_ || session_id != session_id_ || turn_id != active_turn_id_ ||
+        call_id == 0) {
+        return RealtimeResult::invalid_state;
+    }
+
+    std::size_t index = tool_calls_.size();
+    for (std::size_t i = 0; i < tool_call_count_; ++i) {
+        if (tool_calls_[i].call_id == call_id) {
+            index = i;
+            break;
+        }
+    }
+    if (index == tool_calls_.size()) {
+        return RealtimeResult::invalid_argument;
+    }
+    if (tool_calls_[index].has_result) {
+        return RealtimeResult::accepted;  // idempotent replay
+    }
+    if (tool_result_count_ == tool_results_.size()) {
+        return RealtimeResult::would_block;
+    }
+    tool_calls_[index].has_result = true;
+    tool_calls_[index].result = result;
+    tool_results_[tool_result_count_++] = tool_calls_[index];
+    return RealtimeResult::accepted;
+}
+
+bool LoopbackRealtimeSession::take_tool_result(RealtimeCallId& call_id,
+                                               Text& result) noexcept {
+    if (tool_result_count_ == 0) {
+        return false;
+    }
+    call_id = tool_results_[0].call_id;
+    result = tool_results_[0].result;
+    for (std::size_t i = 1; i < tool_result_count_; ++i) {
+        tool_results_[i - 1] = tool_results_[i];
+    }
+    --tool_result_count_;
+    return true;
+}
+
 RealtimeResult LoopbackRealtimeSession::abort_media_frame(
     RealtimeSessionId session_id,
     RealtimeTurnId turn_id,
@@ -239,6 +285,8 @@ RealtimeResult LoopbackRealtimeSession::interrupt(
     response_requested_ = false;
     automatic_response_ = true;
     upload_count_ = 0;
+    tool_call_count_ = 0;
+    tool_result_count_ = 0;
     return RealtimeResult::accepted;
 }
 
@@ -528,8 +576,36 @@ RealtimeResult LoopbackRealtimeSession::inject_server_event(
         event.payload.text.empty()) {
         return RealtimeResult::invalid_argument;
     }
+    if (event.kind == RealtimeEventKind::tool_call) {
+        if (event.tool_name.empty()) {
+            return RealtimeResult::invalid_argument;
+        }
+        // The adapter owns call identity; assign one if the caller omitted it.
+        if (event.call_id == 0) {
+            event.call_id = next_call_id_;
+            ++next_call_id_;
+            if (next_call_id_ == 0) {
+                next_call_id_ = 1;
+            }
+        }
+        // Deduplicate: a provider may stream the same call twice.
+        for (std::size_t i = 0; i < tool_call_count_; ++i) {
+            if (tool_calls_[i].call_id == event.call_id) {
+                return RealtimeResult::accepted;
+            }
+        }
+        if (tool_call_count_ == tool_calls_.size()) {
+            return RealtimeResult::would_block;
+        }
+    }
     if (!push_event(event, media)) {
         return RealtimeResult::would_block;
+    }
+    if (event.kind == RealtimeEventKind::tool_call) {
+        ToolCallSlot& slot = tool_calls_[tool_call_count_++];
+        slot.call_id = event.call_id;
+        slot.turn_id = event.turn_id;
+        slot.has_result = false;
     }
     if (event.kind == RealtimeEventKind::response_completed) {
         active_turn_id_ = 0;
