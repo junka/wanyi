@@ -10,6 +10,31 @@ RequestId next_id(RequestId current) noexcept {
     return current == 0 ? 1 : current;
 }
 
+// Locate an active slot by id, or (when allocate) reserve a free one with the
+// given id and a one-poll latency. Returns nullptr when the id is unknown or
+// every slot is busy. Works for any slot exposing {id, active, polls_remaining}.
+template <std::size_t N, typename Slot>
+Slot* take_slot(std::array<Slot, N>& slots, RequestId id, bool allocate) noexcept {
+    for (Slot& slot : slots) {
+        if (slot.active && slot.id == id) {
+            return &slot;
+        }
+    }
+    if (!allocate) {
+        return nullptr;
+    }
+    for (Slot& slot : slots) {
+        if (!slot.active) {
+            slot = Slot{};
+            slot.id = id;
+            slot.active = true;
+            slot.polls_remaining = 1;
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
 bool append_entry(MemoryText& destination, const MemoryEntry& entry) noexcept {
     MemoryText line;
     const char* role = entry.role == MemoryRole::user ? "user" : "agent";
@@ -303,53 +328,55 @@ std::size_t LinuxAgentStore::archive_size(TaskId task_id) const noexcept {
 }
 
 bool StubTaskRouter::submit(const TaskRouteRequest& request, RequestId& id) noexcept {
-    if (active_) {
+    const RequestId candidate = next_id(next_id_);
+    Pending* slot = take_slot(pending_, candidate, true);
+    if (slot == nullptr) {
         return false;
     }
-    request_ = request;
-    id_ = next_id(id_);
-    id = id_;
-    active_ = true;
-    polls_remaining_ = 1;
+    next_id_ = candidate;
+    id = candidate;
+    slot->request = request;
+    last_request_ = request;
     return true;
 }
 
 PollStatus StubTaskRouter::poll(RequestId id, TaskRouteDecision& decision) noexcept {
-    if (!active_ || id != id_) {
+    Pending* slot = take_slot(pending_, id, false);
+    if (slot == nullptr) {
         return PollStatus::failed;
     }
-    if (polls_remaining_ > 0) {
-        --polls_remaining_;
+    if (slot->polls_remaining > 0) {
+        --slot->polls_remaining;
         return PollStatus::pending;
     }
 
     decision = TaskRouteDecision{};
-    decision.search_archive = request_.event.search_archive;
-    decision.archive_query = request_.event.archive_query.empty()
-                                 ? request_.event.text
-                                 : request_.event.archive_query;
-    switch (request_.event.task_route_hint) {
+    decision.search_archive = slot->request.event.search_archive;
+    decision.archive_query = slot->request.event.archive_query.empty()
+                                 ? slot->request.event.text
+                                 : slot->request.event.archive_query;
+    switch (slot->request.event.task_route_hint) {
         case TaskRouteHint::new_task:
             decision.action = TaskRouteAction::new_task;
             break;
         case TaskRouteHint::resume_task:
             decision.action = TaskRouteAction::resume_task;
-            decision.task_id = request_.event.requested_task_id;
+            decision.task_id = slot->request.event.requested_task_id;
             break;
         case TaskRouteHint::automatic:
-            decision.action = request_.has_active_task
+            decision.action = slot->request.has_active_task
                                   ? TaskRouteAction::continue_active
                                   : TaskRouteAction::new_task;
             break;
     }
     if (decision.action == TaskRouteAction::new_task) {
         const std::size_t title_size =
-            request_.event.text.size() < decision.new_task_title.capacity()
-                ? request_.event.text.size()
+            slot->request.event.text.size() < decision.new_task_title.capacity()
+                ? slot->request.event.text.size()
                 : decision.new_task_title.capacity();
-        decision.new_task_title.assign(request_.event.text.c_str(), title_size);
+        decision.new_task_title.assign(slot->request.event.text.c_str(), title_size);
     }
-    active_ = false;
+    slot->active = false;
     return PollStatus::ready;
 }
 
@@ -367,14 +394,14 @@ bool ApproxTokenCounter::count(const TaskSnapshot& task,
 bool BoundedExtractiveCompressor::submit(
     const ContextCompressionRequest& request,
     RequestId& id) noexcept {
-    if (active_) {
+    const RequestId candidate = next_id(next_id_);
+    Pending* slot = take_slot(pending_, candidate, true);
+    if (slot == nullptr) {
         return false;
     }
-    request_ = request;
-    id_ = next_id(id_);
-    id = id_;
-    active_ = true;
-    polls_remaining_ = 1;
+    next_id_ = candidate;
+    id = candidate;
+    slot->request = request;
     last_target_tokens_ = request.target_tokens;
     ++submission_count_;
     return true;
@@ -383,33 +410,35 @@ bool BoundedExtractiveCompressor::submit(
 PollStatus BoundedExtractiveCompressor::poll(
     RequestId id,
     ContextCompressionResult& result) noexcept {
-    if (!active_ || id != id_) {
+    Pending* slot = take_slot(pending_, id, false);
+    if (slot == nullptr) {
         return PollStatus::failed;
     }
-    if (polls_remaining_ > 0) {
-        --polls_remaining_;
+    if (slot->polls_remaining > 0) {
+        --slot->polls_remaining;
         return PollStatus::pending;
     }
 
+    const ContextCompressionRequest& request = slot->request;
     result = ContextCompressionResult{};
     const std::uint64_t target_bytes =
-        static_cast<std::uint64_t>(request_.target_tokens) * 4U;
+        static_cast<std::uint64_t>(request.target_tokens) * 4U;
     const std::uint64_t fixed_bytes =
-        request_.event.text.size() + request_.task.title.size() +
-        request_.memory.protected_facts.size() + request_.memory.archive.size();
+        request.event.text.size() + request.task.title.size() +
+        request.memory.protected_facts.size() + request.memory.archive.size();
     const std::size_t variable_budget = fixed_bytes < target_bytes
         ? static_cast<std::size_t>(target_bytes - fixed_bytes)
         : 0;
     const std::size_t retained_recent = select_head_lines(
         result.recent,
-        request_.memory.recent.c_str(),
-        request_.memory.recent.size(),
+        request.memory.recent.c_str(),
+        request.memory.recent.size(),
         variable_budget);
     const std::size_t summary_budget =
         variable_budget > retained_recent ? variable_budget - retained_recent : 0;
     select_head_lines(result.summary,
-                      request_.memory.summary.c_str(),
-                      request_.memory.summary.size(),
+                      request.memory.summary.c_str(),
+                      request.memory.summary.size(),
                       summary_budget);
 
     if (result.summary.empty() && !result.recent.empty() &&
@@ -417,40 +446,42 @@ PollStatus BoundedExtractiveCompressor::poll(
         result.summary.assign(result.recent.c_str(), result.recent.size());
         result.recent.clear();
     }
-    active_ = false;
+    slot->active = false;
     return PollStatus::ready;
 }
 
 bool StubInferenceEngine::submit(const InferenceRequest& request,
                                  RequestId& id) noexcept {
-    if (active_) {
+    const RequestId candidate = next_id(next_id_);
+    Pending* slot = take_slot(pending_, candidate, true);
+    if (slot == nullptr) {
         return false;
     }
-    request_ = request;
-    id_ = next_id(id_);
-    id = id_;
-    active_ = true;
-    polls_remaining_ = 1;
+    next_id_ = candidate;
+    id = candidate;
+    slot->request = request;
+    last_request_ = request;
     return true;
 }
 
 PollStatus StubInferenceEngine::poll(RequestId id,
                                      AgentDecision& decision) noexcept {
-    if (!active_ || id != id_) {
+    Pending* slot = take_slot(pending_, id, false);
+    if (slot == nullptr) {
         return PollStatus::failed;
     }
-    if (polls_remaining_ > 0) {
-        --polls_remaining_;
+    if (slot->polls_remaining > 0) {
+        --slot->polls_remaining;
         return PollStatus::pending;
     }
 
     decision = AgentDecision{};
-    const Text& input = request_.event.text;
+    const Text& input = slot->request.event.text;
     if (input.starts_with("tool:")) {
         decision.kind = DecisionKind::call_tool;
         if (!decision.tool_name.assign("echo") ||
             !decision.tool_args.assign(input.c_str() + 5, input.size() - 5)) {
-            active_ = false;
+            slot->active = false;
             return PollStatus::failed;
         }
     } else if (input.starts_with("remote:")) {
@@ -459,74 +490,80 @@ PollStatus StubInferenceEngine::poll(RequestId id,
         decision.kind = DecisionKind::reply;
         if (!decision.text.append("Linux demo: ") ||
             !decision.text.append(input.c_str(), input.size())) {
-            active_ = false;
+            slot->active = false;
             return PollStatus::failed;
         }
     }
-    active_ = false;
+    slot->active = false;
     return PollStatus::ready;
 }
 
 bool LoopbackNetworkClient::submit(const RemoteRequest& request,
                                    RequestId& id) noexcept {
-    if (active_) {
+    const RequestId candidate = next_id(next_id_);
+    Pending* slot = take_slot(pending_, candidate, true);
+    if (slot == nullptr) {
         return false;
     }
-    request_ = request;
-    id_ = next_id(id_);
-    id = id_;
-    active_ = true;
-    polls_remaining_ = 1;
+    next_id_ = candidate;
+    id = candidate;
+    slot->request = request;
     return true;
 }
 
 PollStatus LoopbackNetworkClient::poll(RequestId id, Text& response) noexcept {
-    if (!active_ || id != id_) {
+    Pending* slot = take_slot(pending_, id, false);
+    if (slot == nullptr) {
         return PollStatus::failed;
     }
-    if (polls_remaining_ > 0) {
-        --polls_remaining_;
+    if (slot->polls_remaining > 0) {
+        --slot->polls_remaining;
         return PollStatus::pending;
     }
     response.clear();
     if (!response.append("Linux remote stub: ") ||
-        !response.append(request_.event.text.c_str(), request_.event.text.size())) {
-        active_ = false;
+        !response.append(slot->request.event.text.c_str(),
+                         slot->request.event.text.size())) {
+        slot->active = false;
         return PollStatus::failed;
     }
-    active_ = false;
+    slot->active = false;
     return PollStatus::ready;
 }
 
 bool DemoToolExecutor::submit(const ToolRequest& request, RequestId& id) noexcept {
-    if (active_ ||
-        (!request.name.equals("echo") && !request.name.equals("sensor_alert"))) {
+    if (!request.name.equals("echo") && !request.name.equals("sensor_alert")) {
         return false;
     }
-    request_ = request;
-    id_ = next_id(id_);
-    id = id_;
-    active_ = true;
-    polls_remaining_ = 1;
+    const RequestId candidate = next_id(next_id_);
+    Pending* slot = take_slot(pending_, candidate, true);
+    if (slot == nullptr) {
+        return false;
+    }
+    next_id_ = candidate;
+    id = candidate;
+    slot->request = request;
     return true;
 }
 
 PollStatus DemoToolExecutor::poll(RequestId id, Text& result) noexcept {
-    if (!active_ || id != id_) {
+    Pending* slot = take_slot(pending_, id, false);
+    if (slot == nullptr) {
         return PollStatus::failed;
     }
-    if (polls_remaining_ > 0) {
-        --polls_remaining_;
+    if (slot->polls_remaining > 0) {
+        --slot->polls_remaining;
         return PollStatus::pending;
     }
     result.clear();
-    const char* prefix = request_.name.equals("sensor_alert") ? "alert: " : "tool: ";
+    const char* prefix =
+        slot->request.name.equals("sensor_alert") ? "alert: " : "tool: ";
     if (!result.append(prefix) ||
-        !result.append(request_.args.c_str(), request_.args.size())) {
-        active_ = false;
+        !result.append(slot->request.args.c_str(), slot->request.args.size())) {
+        slot->active = false;
         return PollStatus::failed;
     }
-    active_ = false;
+    slot->active = false;
     return PollStatus::ready;
 }
 

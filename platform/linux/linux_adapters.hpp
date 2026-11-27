@@ -75,17 +75,30 @@ private:
     ArchiveId next_archive_id_ = 1;
 };
 
+// Deterministic verification backends host several in-flight requests so the
+// core can run concurrent turns. Production ports should size this to their own
+// worker/queue capacity and honor the same contract: a request id identifies one
+// in-flight job and poll() must never fabricate a result for an unknown id.
+constexpr std::size_t kMaxInFlightRequests = 4;
+
 class StubTaskRouter final : public ITaskRouter {
 public:
     bool submit(const TaskRouteRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, TaskRouteDecision& decision) noexcept override;
-    const TaskRouteRequest& last_request() const noexcept { return request_; }
+    // Most recently submitted request (kept for diagnostics/tests).
+    const TaskRouteRequest& last_request() const noexcept { return last_request_; }
 
 private:
-    TaskRouteRequest request_;
-    RequestId id_ = 0;
-    bool active_ = false;
-    std::uint8_t polls_remaining_ = 0;
+    struct Pending {
+        RequestId id = 0;
+        TaskRouteRequest request;
+        bool active = false;
+        std::uint8_t polls_remaining = 0;
+    };
+
+    std::array<Pending, kMaxInFlightRequests> pending_{};
+    TaskRouteRequest last_request_;
+    RequestId next_id_ = 0;
 };
 
 class ApproxTokenCounter final : public ITokenCounter {
@@ -105,10 +118,15 @@ public:
     std::size_t submission_count() const noexcept { return submission_count_; }
 
 private:
-    ContextCompressionRequest request_;
-    RequestId id_ = 0;
-    bool active_ = false;
-    std::uint8_t polls_remaining_ = 0;
+    struct Pending {
+        RequestId id = 0;
+        ContextCompressionRequest request;
+        bool active = false;
+        std::uint8_t polls_remaining = 0;
+    };
+
+    std::array<Pending, kMaxInFlightRequests> pending_{};
+    RequestId next_id_ = 0;
     std::uint32_t last_target_tokens_ = 0;
     std::size_t submission_count_ = 0;
 };
@@ -117,13 +135,19 @@ class StubInferenceEngine final : public IInferenceEngine {
 public:
     bool submit(const InferenceRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, AgentDecision& decision) noexcept override;
-    const InferenceRequest& last_request() const noexcept { return request_; }
+    const InferenceRequest& last_request() const noexcept { return last_request_; }
 
 private:
-    InferenceRequest request_;
-    RequestId id_ = 0;
-    bool active_ = false;
-    std::uint8_t polls_remaining_ = 0;
+    struct Pending {
+        RequestId id = 0;
+        InferenceRequest request;
+        bool active = false;
+        std::uint8_t polls_remaining = 0;
+    };
+
+    std::array<Pending, kMaxInFlightRequests> pending_{};
+    InferenceRequest last_request_;
+    RequestId next_id_ = 0;
 };
 
 class LoopbackNetworkClient final : public INetworkClient {
@@ -132,10 +156,15 @@ public:
     PollStatus poll(RequestId id, Text& response) noexcept override;
 
 private:
-    RemoteRequest request_;
-    RequestId id_ = 0;
-    bool active_ = false;
-    std::uint8_t polls_remaining_ = 0;
+    struct Pending {
+        RequestId id = 0;
+        RemoteRequest request;
+        bool active = false;
+        std::uint8_t polls_remaining = 0;
+    };
+
+    std::array<Pending, kMaxInFlightRequests> pending_{};
+    RequestId next_id_ = 0;
 };
 
 class DemoToolExecutor final : public ISystemToolExecutor {
@@ -144,10 +173,15 @@ public:
     PollStatus poll(RequestId id, Text& result) noexcept override;
 
 private:
-    ToolRequest request_;
-    RequestId id_ = 0;
-    bool active_ = false;
-    std::uint8_t polls_remaining_ = 0;
+    struct Pending {
+        RequestId id = 0;
+        ToolRequest request;
+        bool active = false;
+        std::uint8_t polls_remaining = 0;
+    };
+
+    std::array<Pending, kMaxInFlightRequests> pending_{};
+    RequestId next_id_ = 0;
 };
 
 class StreamOutput final : public IAgentOutput {

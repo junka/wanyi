@@ -1137,6 +1137,57 @@ bool test_single_turn_in_flight() {
     return ok;
 }
 
+bool test_backends_host_multiple_requests() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    // The Linux backends must keep more than one request in flight, otherwise no
+    // amount of core-side work could run turns concurrently on the same backend.
+    StubInferenceEngine engine;
+    InferenceRequest a;
+    a.event = text_event(1, "alpha");
+    InferenceRequest b;
+    b.event = text_event(2, "beta");
+    RequestId id_a = 0;
+    RequestId id_b = 0;
+    bool ok = expect(engine.submit(a, id_a) && engine.submit(b, id_b) &&
+                         id_a != id_b,
+                     "inference engine accepts two concurrent submissions");
+
+    // Resolve both by id; each returns its own result, independent of order.
+    AgentDecision da;
+    AgentDecision db;
+    ok = expect(engine.poll(id_a, da) == PollStatus::pending,
+                "first poll is pending") && ok;
+    ok = expect(engine.poll(id_b, db) == PollStatus::pending,
+                "second request also pending independently") && ok;
+    ok = expect(engine.poll(id_b, db) == PollStatus::ready &&
+                    db.text.equals("Linux demo: beta"),
+                "second request resolves to its own input") && ok;
+    ok = expect(engine.poll(id_a, da) == PollStatus::ready &&
+                    da.text.equals("Linux demo: alpha"),
+                "first request still resolves correctly after the second") && ok;
+    ok = expect(engine.poll(id_a, da) == PollStatus::failed,
+                "a resolved id is no longer known") && ok;
+
+    // Exhaustion is reported, not silently queued.
+    DemoToolExecutor tools;
+    std::array<RequestId, kMaxInFlightRequests> ids{};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        ToolRequest r;
+        r.name.assign("echo");
+        r.args.assign("x");
+        ok = expect(tools.submit(r, ids[i]), "tool slot within capacity accepted") && ok;
+    }
+    ToolRequest extra;
+    extra.name.assign("echo");
+    extra.args.assign("x");
+    RequestId overflow = 0;
+    ok = expect(!tools.submit(extra, overflow),
+                "once all request slots are busy, submit fails explicitly") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1154,6 +1205,7 @@ int main() {
     ok = test_realtime_bridge_turns_and_memory() && ok;
     ok = test_realtime_bridge_overflow_and_publisher() && ok;
     ok = test_single_turn_in_flight() && ok;
+    ok = test_backends_host_multiple_requests() && ok;
     if (!ok) {
         return 1;
     }
