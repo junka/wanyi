@@ -89,11 +89,11 @@ int main() {
             } else if (line.compare(0, 8, "/recall ") == 0) {
                 event.search_archive = true;
                 line.erase(0, 8);
-            } else if (line.compare(0, 10, "/important ") == 0) {
+            } else if (line.compare(0, 11, "/important ") == 0) {
                 event.importance = 2;
                 event.protected_fact = true;
                 event.retention = RetentionPolicy::archive_allowed;
-                line.erase(0, 10);
+                line.erase(0, 11);
             }
             if (!event.text.assign(line.c_str())) {
                 std::cout << "input exceeds fixed text capacity\n";
