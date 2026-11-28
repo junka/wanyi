@@ -4,6 +4,9 @@
 #if defined(AGENT_HAVE_CLAUDE)
 #include "claude_inference.hpp"
 #endif
+#if defined(AGENT_HAVE_SQLITE)
+#include "sqlite_store.hpp"
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -18,8 +21,43 @@ int main(int argc, char** argv) {
     using namespace agent;
     using namespace agent::linux_port;
 
+    bool use_claude = false;
+    const char* db_path = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc &&
+            std::strcmp(argv[i + 1], "claude") == 0) {
+            use_claude = true;
+            ++i;
+        } else if (std::strcmp(argv[i], "--db") == 0 && i + 1 < argc) {
+            db_path = argv[++i];
+        } else {
+            std::cerr << "usage: " << argv[0] << " [--backend claude] [--db <path>]\n";
+            return 2;
+        }
+    }
+
     FixedEventQueue events;
-    LinuxAgentStore memory;
+    LinuxAgentStore memory_store;
+    ITaskSnapshotStore* snapshots = &memory_store;
+    ITaskMemory* memory = &memory_store;
+#if defined(AGENT_HAVE_SQLITE)
+    sqlite::SqliteAgentStore sqlite_store;
+    if (db_path != nullptr) {
+        if (!sqlite_store.open(db_path)) {
+            std::cerr << "cannot open " << db_path << ": " << sqlite_store.last_error()
+                      << "\n";
+            return 2;
+        }
+        snapshots = &sqlite_store;
+        memory = &sqlite_store;
+        std::cout << "Using SQLite store (" << db_path << ")\n";
+    }
+#else
+    if (db_path != nullptr) {
+        std::cerr << "built without the SQLite store (SQLite3 not found)\n";
+        return 2;
+    }
+#endif
     StubTaskRouter task_router;
     ApproxTokenCounter token_counter;
     BoundedExtractiveCompressor compressor;
@@ -27,13 +65,6 @@ int main(int argc, char** argv) {
     StubInferenceEngine stub_inference;
     IInferenceEngine* inference = &stub_inference;
     std::uint32_t wait_timeout_ms = 2000;
-    const bool use_claude =
-        argc == 3 && std::strcmp(argv[1], "--backend") == 0 &&
-        std::strcmp(argv[2], "claude") == 0;
-    if (argc != 1 && !use_claude) {
-        std::cerr << "usage: " << argv[0] << " [--backend claude]\n";
-        return 2;
-    }
 #if defined(AGENT_HAVE_CLAUDE)
     std::unique_ptr<claude::ClaudeInferenceEngine> claude_inference;
     if (use_claude) {
@@ -68,9 +99,9 @@ int main(int argc, char** argv) {
     ContextBudget budget;
     budget.max_tokens = 192;
     AgentCore core(events,
-                   memory,
+                   *snapshots,
                    task_router,
-                   memory,
+                   *memory,
                    token_counter,
                    &compressor,
                    rules,
@@ -88,6 +119,14 @@ int main(int argc, char** argv) {
                 .count());
     };
 
+    if (!core.restore_active_task()) {
+        std::cerr << "cannot restore the active task\n";
+        return 2;
+    }
+    if (core.tasks().has_active_task()) {
+        std::cout << "Resumed task " << core.tasks().active_task().id << " ("
+                  << core.tasks().active_task().title.c_str() << ")\n";
+    }
     std::cout << "Portable Agent Linux demo. Commands: /wake, /gesture, "
                  "/threshold <value>, /new <task>, /resume <id> <text>, "
                  "/archive <text>, /recall <phrase>, /quit\n";
@@ -100,7 +139,11 @@ int main(int argc, char** argv) {
 
         AgentEvent event;
         event.id = event_id++;
-        event.timestamp_ms = event.id * 1000U;
+        // Wall-clock Unix ms: persisted tasks are ordered by it across runs.
+        event.timestamp_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
         if (line == "/wake") {
             event.kind = EventKind::sensor;
             event.sensor = SensorCode::wake_word;

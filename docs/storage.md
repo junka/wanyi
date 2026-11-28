@@ -1,0 +1,196 @@
+# 存储机制设计（SQLite）
+
+状态：**已实现**（`platform/sqlite/`，测试 `tests/sqlite_store_tests.cpp`）。本文定义任务快照与任务记忆的持久化方案，以及为此做的核心接口调整。实现相对初稿的调整见 §13；写入延迟预算仍待定（§7）。
+
+## 1. 目标与非目标
+
+目标：
+
+- 任务快照、近期记忆、受保护事实、归档在进程重启/掉电后保留，启动可恢复到上次的活跃任务。
+- 保持现有契约：`archive_allowed` 记录在 `remember()` 返回前可靠提交；受保护事实不因环形覆盖丢失；容量不足时**失败而不静默淘汰**。
+- `agent_core` 仍零依赖：SQLite 只出现在 `platform/sqlite/` adapter 中，与 `platform/claude/` 一样可选构建。
+- 主机平台（macOS/Linux/SoC Linux/Android/iOS）共用一份实现。
+
+非目标（本期不做）：
+
+- MCU/RTOS 上的持久化。那里不用 SQLite，按 [porting.md](porting.md) 用 flash KV 自行实现接口，或把记忆委托给手机/网关。
+- 语义/向量检索、跨任务检索、全局长期用户记忆。
+- 多进程共享同一数据库。
+
+## 2. 现状中会被持久化放大的问题
+
+内存版 `LinuxAgentStore` 最多 8 个任务，以下问题被这个上限掩盖；换成持久存储后任务会持续累积，它们会直接变成故障：
+
+| # | 问题 | 位置 | 持久化后的后果 |
+| --- | --- | --- | --- |
+| P1 | `list_snapshots()` 返回**全部**任务，超过 `kTaskCatalogCapacity`(8) 即失败；`build_route_request()` 随之失败 | `src/task_stack.cpp:24` | 第 9 个任务产生后，**每一轮**文本 turn 都报 `task snapshot operation failed` |
+| P2 | `allocate_id()` 从 `active+1`（无活跃任务时从 1）起最多试 9 个 id | `src/task_stack.cpp:214` | 重启后 id 1..9 已被占用即无法新建任务 |
+| P3 | 启动时不知道哪个任务是活跃的；`TaskStack` 只提供 `restore(id)` | `TaskStack` | 重启后丢失活跃任务，下一轮新建任务 |
+| P4 | `AgentEvent::id`、bridge 的 `next_memory_id_` 每次进程启动从 1 开始 | demo、`RealtimeAgentBridge` | 不能用 `(task, event_id, role)` 做跨重启去重键，否则新记录被误判为重复 |
+| P5 | `ITaskMemory` 要求 tick 期间操作有界、非阻塞，同时要求 `archive_allowed` 落盘后才返回 | `platform.hpp` | 持久写必然有 fsync；需要明确延迟预算或改为异步写接口 |
+| P6 | 无删除/擦除接口；`TaskStatus::completed` 没有任何代码设置 | 接口 | 数据只增不减，也无法响应“删除我的数据” |
+
+## 3. 分层
+
+```text
+agent_core（零依赖） ── ITaskSnapshotStore / ITaskMemory ──┬─ LinuxAgentStore   内存验证实现（保留，测试用）
+                                                          ├─ SqliteAgentStore  platform/sqlite，主机平台
+                                                          └─ MCU 自行实现       flash KV 或远端委托
+```
+
+`SqliteAgentStore` 同时实现两个接口（与 `LinuxAgentStore` 相同），持有**一个**连接，只在驱动 `AgentCore::tick()` 的那个线程上使用。`RealtimeAgentBridge` 必须在同一线程上 `pump()`，或由应用层串行化。
+
+## 4. Schema（v1）
+
+```sql
+PRAGMA journal_mode = WAL;        -- 读写不互斥，提交只追加 WAL
+PRAGMA synchronous = FULL;        -- 每次提交 fsync WAL，满足“返回前落盘”
+PRAGMA fullfsync = ON;            -- Apple 平台 fsync 不刷盘缓存，需 F_FULLFSYNC；其他平台忽略
+PRAGMA checkpoint_fullfsync = ON;
+PRAGMA secure_delete = ON;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 0;          -- 单连接，不应出现 BUSY；出现即失败，不在 tick 中等待
+PRAGMA user_version = 1;          -- schema 版本，迁移按版本号顺序执行
+
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);                                 -- next_task_id：单调递增，永不复用
+
+CREATE TABLE tasks (
+  id               INTEGER PRIMARY KEY,   -- TaskId
+  status           INTEGER NOT NULL,      -- 0 active / 1 suspended / 2 completed
+  title            TEXT    NOT NULL,
+  summary          TEXT    NOT NULL,
+  updated_at_ms    INTEGER NOT NULL,
+  turn_count       INTEGER NOT NULL,
+  compacted_recent TEXT                   -- apply_compression() 的结果；NULL 表示无
+);
+CREATE UNIQUE INDEX tasks_one_active ON tasks(status) WHERE status = 0;  -- 至多一个活跃任务
+CREATE INDEX tasks_by_status ON tasks(status, updated_at_ms DESC);
+
+CREATE TABLE memory (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,  -- 全局顺序，永不复用（解决 P4）
+  task_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  role         INTEGER NOT NULL,
+  event_id     INTEGER NOT NULL,                   -- 仅作诊断，不作唯一键
+  timestamp_ms INTEGER NOT NULL,
+  importance   INTEGER NOT NULL,
+  retention    INTEGER NOT NULL,                   -- 0 task_only / 1 archive_allowed
+  protected    INTEGER NOT NULL,
+  text         TEXT    NOT NULL,
+  in_recent    INTEGER NOT NULL DEFAULT 1          -- 压缩后置 0（已并入 compacted_recent）
+);
+CREATE INDEX memory_recent    ON memory(task_id, in_recent, seq DESC);
+CREATE INDEX memory_protected ON memory(task_id, seq) WHERE protected = 1;
+
+CREATE TABLE archive (
+  id           INTEGER PRIMARY KEY,                -- ArchiveId
+  task_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  memory_seq   INTEGER UNIQUE REFERENCES memory(seq) ON DELETE SET NULL,  -- 同一记录只归档一次
+  role         INTEGER NOT NULL,
+  event_id     INTEGER NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  text         TEXT    NOT NULL
+);
+CREATE INDEX archive_by_task ON archive(task_id, id);
+
+-- 子串检索：trigram 分词支持中文任意 3 字符以上子串（本机 SQLite 3.51 已验证）
+CREATE VIRTUAL TABLE archive_fts USING fts5(
+  text, content = 'archive', content_rowid = 'id',
+  tokenize = 'trigram case_sensitive 1');   -- 与内存版一致：精确、区分大小写
+-- 由 INSERT/DELETE 触发器同步 archive_fts（external content 表的标准写法）
+```
+
+只存文本与元数据，**不存原始音视频**，与 bridge 的现有规则一致。
+
+## 5. 接口语义映射
+
+每个写方法是一个事务；失败即回滚并返回 `false`，内存中不留半状态。
+
+| 方法 | 实现 |
+| --- | --- |
+| `save(snapshot)` | `INSERT ... ON CONFLICT(id) DO UPDATE`（upsert 全字段） |
+| `load(id, out)` | 按主键读 |
+| `list_suspended(out)`（新，见 §6 C1） | `WHERE status=1 ORDER BY updated_at_ms DESC LIMIT 8`，多余时置 `truncated` |
+| `allocate_task_id(id)`（新，C2） | 事务内读并递增 `meta.next_task_id` |
+| `load_active(out)`（新，C3） | `WHERE status=0 LIMIT 1` |
+| `remember(task, entry)` | 插入 `memory`；`archive_allowed` 同事务插入 `archive`；受保护事实超过配额→失败；然后裁剪该任务 `in_recent=1 AND protected=0` 中超出近期窗口的最旧行（与现有环形缓冲语义一致）。一次提交，`synchronous=FULL` 下返回即落盘 |
+| `recall(task, query, ctx)` | 近期：`compacted_recent` + 最新 N 条 `in_recent=1`（`LIMIT N+1` 判断 `recent_truncated`）；受保护事实全部取出，放不下 `MemoryText` 则**失败**（现有契约）。行格式复用 Linux store 的 `user: ...\n`，抽成共享函数 |
+| `archive_before_compression(task)` | `INSERT OR IGNORE INTO archive ... SELECT` 该任务 `archive_allowed` 的近期与受保护记录；`memory_seq UNIQUE` 保证重复调用幂等 |
+| `apply_compression(task, recent)` | 同一事务：写 `tasks.compacted_recent`，把该任务 `in_recent=1` 的行置 0 |
+| `search_archive(task, query, results)` | 查询 ≥3 个字符走 `archive_fts MATCH`（按 `task_id` 过滤，`ORDER BY id DESC LIMIT 4`）；更短的查询用 `instr(text, ?)` 在该任务归档内扫描。结果数超过 4 时如实报告 `count`，与现有约定一致。检索失败返回 `false`，绝不编造结果 |
+
+## 6. 需要先做的核心调整
+
+按依赖顺序；每项单独提交、单独测试，并同步修改 `LinuxAgentStore`：
+
+- **C1 有界任务目录（修 P1）**：`list_snapshots()` 改为 `list_suspended(TaskSnapshotList&)`，契约为“最近更新的至多 8 个暂停任务，按时间倒序”，`TaskSnapshotList` 增加 `truncated` 标志。`build_route_request()` 不再因任务多而失败。路由器看不到的更早任务，后续通过任务检索接口找回（不在本期）。
+- **C2 存储分配任务 id（修 P2）**：`ITaskSnapshotStore` 增加 `allocate_task_id(TaskId&)`，由存储持久化单调计数器；`TaskStack::allocate_id()` 改为调用它。
+- **C3 启动恢复活跃任务（修 P3）**：增加 `load_active(TaskSnapshot&)`；`TaskStack` 提供 `restore_active()`，应用启动时调用。
+- **C4 去重键（修 P4）**：v1 不按 `event_id` 去重，记录以 `seq` 为身份。bridge 注释里“store 按 (task, turn, role) 去重”的说法改为“需要调用方提供跨重启唯一 id 才能去重”，跨重启幂等列为后续工作。
+- **C5 擦除（P6 的最小部分）**：`ITaskMemory` 增加 `erase_task(TaskId)`（级联删除快照、记忆、归档，并 `VACUUM`/`secure_delete` 视平台而定），供应用实现“删除数据”。
+
+不改的部分：`TaskStack::apply_route()` 的“先暂停旧任务再建新任务”是两次独立 `save()`，已有手工回滚；部分唯一索引 `tasks_one_active` 与这个顺序相容，本期不引入跨方法事务接口。
+
+## 7. 持久性与 tick 延迟（P5）
+
+v1 采用**同步写**：`remember()` 在 tick 中完成一次 WAL 提交（一次 fsync）。理由：契约是“返回前落盘”，同步写是唯一不改核心语义的做法；单条记录很小，WAL 只追加。
+
+- 实测（Apple M5 Max 内置 SSD，WAL + `synchronous=FULL` + `fullfsync`，200 次 `remember()`）：平均约 0.5 ms，最大约 3 ms。不开 `fullfsync` 时平均约 0.24 ms，但在 Apple 平台上掉电不保证落盘。
+- SD 卡/eMMC 低端 SoC 可能到数十毫秒，需在目标设备上跑 `sqlite_store_tests` 读取同一行输出。`SqliteAgentStore::write_stats()` 提供运行期统计。
+- 若实测超出预算，v2 再引入异步写：`remember` 改为 submit/poll，“落盘”从“返回前”移到“`ready` 前”，`AgentCore` 在发布响应前等待写入完成。这是核心契约变更，届时单独设计。
+
+读操作都带 `LIMIT`，在索引上有界。
+
+## 8. 容量与保留
+
+内存上限变为可配置配额，超限仍**失败而不淘汰**：
+
+| 配额 | 默认 | 超限行为 |
+| --- | --- | --- |
+| 每任务近期窗口 | 12 行 | 裁剪最旧的非受保护行（现有环形语义） |
+| 每任务受保护事实 | 8 条 | `remember()` 失败 |
+| 归档总量 | 10 000 条 | `remember()`/归档失败 |
+| 任务总数 | 1 000 | `allocate_task_id()` 失败 |
+
+`task_only` 记录只在近期窗口内存在、从不进归档，裁剪即删除。完成态任务的清理策略（例如保留 N 天）需要先有设置 `completed` 的产品逻辑，列为后续。
+
+## 9. 安全与隐私
+
+- 数据库文件权限 0600，放在应用私有目录（iOS 应用沙盒并设 Data Protection，Android 内部存储）。
+- 静态加密依赖平台文件加密；需要库级加密时换用 SQLCipher（同一 API，构建期替换），不在本期默认启用。
+- 不存 API key 等凭据；不写日志正文。
+- `PRAGMA secure_delete = ON`，使擦除不在页中残留明文。
+
+## 10. 构建与平台
+
+- `AGENT_WITH_SQLITE` 选项，默认 ON；macOS/iOS/Linux 用系统 `libsqlite3`（`find_package(SQLite3)`），找不到时跳过，不影响核心构建。
+- Android NDK 不提供公开稳定的 `libsqlite` C 接口，需 vendor SQLite amalgamation（单个 `sqlite3.c`）编译进 adapter；同一选项可在任何平台强制使用 amalgamation，以统一版本与编译开关（需 FTS5）。
+- 需要 SQLite ≥ 3.34（trigram 分词）；启动时检查 `sqlite_version()` 与 FTS5 可用性，不满足则打开失败并给出明确错误。
+
+## 11. 测试计划
+
+- **契约测试**：把现有针对 `LinuxAgentStore` 的行为测试参数化，对两种实现跑同一套用例（归档 opt-in、受保护事实不丢、压缩、检索、容量失败）。
+- **重启测试**：写入 → 关闭连接 → 重新打开 → `restore_active()` → 记忆、归档、任务 id 计数器均延续；新建任务 id 不与旧任务冲突。
+- **规模测试**：创建 >8、>1000 个任务，验证 C1 不再失败、配额按预期失败。
+- **崩溃一致性**：子进程在 `remember()` 返回后立即 `_exit`，父进程重开数据库确认记录存在；在事务中途杀进程确认无半状态。
+- **中文检索**：trigram 子串命中、1–2 字查询走 `instr` 回退。
+- **迁移**：从 `user_version=1` 的库升级的框架测试（v1 时为空迁移）。
+
+## 12. 待决事项
+
+1. 同步写的延迟预算（目标设备上单次 `remember()` 可接受的上限）。
+2. `task_only` 记录是否允许在近期窗口之外保留更久（当前设计：不保留）。
+3. 本期是否包含 C5 擦除接口，还是只做 C1–C4。
+
+## 13. 实现记录（相对初稿的调整）
+
+- **时间戳放宽为 64 位**：`AgentEvent`/`MemoryEntry`/`ArchiveHit::timestamp_ms` 与 `TaskSnapshot::updated_at_ms` 由 `uint32_t` 改为 `uint64_t`，语义定为 Unix 纪元毫秒，由平台提供且须跨重启递增。原因：持久存储按 `updated_at_ms` 排序暂停任务，32 位毫秒约 49.7 天回绕，且 demo 原先用 `event.id * 1000` 作时间戳，重启后新任务会排在旧任务之前。`AgentCore::tick(now_ms)` 的超时时钟不变。`RealtimeAgentBridge::pump()` 增加带 `wall_ms` 的重载，原 3 参数版本以 `now_ms` 兼作墙钟。
+- **Apple 平台真正落盘**：开启 `fullfsync`/`checkpoint_fullfsync`（见 §4）。
+- **擦除不残留**：`erase_task()`/`erase()` 提交后执行 FTS5 `optimize`（合并段，去掉墓碑化的旧索引数据）和 `wal_checkpoint(TRUNCATE)`（清空 WAL 中的旧页）。测试直接扫描数据库与 WAL 文件字节确认明文消失。
+- **检索语义对齐**：trigram 设为区分大小写，并以 `instr()` 复核，结果与内存版逐字节一致；超过 4 条时按内存版行为只返回最新 4 条。
+- **一致性测试**：同一操作序列分别跑内存版与 SQLite 版，要求输出完全相同；另有重启、20 个任务、配额、中文检索、子进程崩溃持久性、文件权限、schema 版本与延迟测试。
+- **demo**：`agent_linux_demo --db <路径>` 使用 SQLite 存储并在启动时恢复活跃任务，可与 `--backend claude` 组合。
+- 待决事项 1（延迟预算）保留；2 按初稿（`task_only` 不在近期窗口外保留）；3 已包含 C5。
+

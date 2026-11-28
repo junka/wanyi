@@ -1,0 +1,864 @@
+#include "sqlite_store.hpp"
+
+#include <sqlite3.h>
+
+#include <sys/stat.h>
+
+#include <chrono>
+#include <cstring>
+
+namespace agent::sqlite {
+namespace {
+
+// Same line format as LinuxAgentStore so prompts do not depend on the store.
+bool append_entry(MemoryText& destination, MemoryRole role, bool protected_fact,
+                  const char* text, std::size_t size) noexcept {
+    MemoryText line;
+    if (!line.append(protected_fact ? "[protected] " : "[recent] ") ||
+        !line.append(role == MemoryRole::user ? "user" : "agent") ||
+        !line.append(": ") || !line.append(text, size) || !line.append("\n")) {
+        return false;
+    }
+    return destination.append(line.c_str(), line.size());
+}
+
+std::size_t utf8_length(const char* text, std::size_t size) noexcept {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < size; ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+template <std::size_t N>
+bool column_text(sqlite3_stmt* stmt, int column, FixedText<N>& out) noexcept {
+    const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, column));
+    const int size = sqlite3_column_bytes(stmt, column);
+    if (text == nullptr) {
+        out.clear();
+        return true;
+    }
+    return out.assign(text, static_cast<std::size_t>(size));
+}
+
+std::uint32_t column_u32(sqlite3_stmt* stmt, int column) noexcept {
+    return static_cast<std::uint32_t>(sqlite3_column_int64(stmt, column));
+}
+
+std::uint64_t column_u64(sqlite3_stmt* stmt, int column) noexcept {
+    return static_cast<std::uint64_t>(sqlite3_column_int64(stmt, column));
+}
+
+// Unix-epoch milliseconds fit comfortably in SQLite's signed 64-bit integer.
+sqlite3_int64 as_int64(std::uint64_t value) noexcept {
+    return static_cast<sqlite3_int64>(value);
+}
+
+constexpr const char* kSchemaV1 = R"sql(
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);
+INSERT INTO meta(key, value) VALUES ('next_task_id', 1);
+
+CREATE TABLE tasks (
+  id               INTEGER PRIMARY KEY,
+  status           INTEGER NOT NULL,
+  title            TEXT    NOT NULL,
+  summary          TEXT    NOT NULL,
+  updated_at_ms    INTEGER NOT NULL,
+  turn_count       INTEGER NOT NULL,
+  compacted_recent TEXT
+);
+CREATE UNIQUE INDEX tasks_one_active ON tasks(status) WHERE status = 0;
+CREATE INDEX tasks_by_status ON tasks(status, updated_at_ms DESC);
+
+CREATE TABLE memory (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  role         INTEGER NOT NULL,
+  event_id     INTEGER NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  importance   INTEGER NOT NULL,
+  retention    INTEGER NOT NULL,
+  protected    INTEGER NOT NULL,
+  text         TEXT    NOT NULL,
+  in_recent    INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX memory_recent ON memory(task_id, in_recent, seq DESC);
+CREATE INDEX memory_protected ON memory(task_id, seq) WHERE protected = 1;
+
+CREATE TABLE archive (
+  id           INTEGER PRIMARY KEY,
+  task_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  memory_seq   INTEGER UNIQUE REFERENCES memory(seq) ON DELETE SET NULL,
+  role         INTEGER NOT NULL,
+  event_id     INTEGER NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  text         TEXT    NOT NULL
+);
+CREATE INDEX archive_by_task ON archive(task_id, id);
+
+CREATE VIRTUAL TABLE archive_fts USING fts5(
+  text, content = 'archive', content_rowid = 'id',
+  tokenize = 'trigram case_sensitive 1');
+CREATE TRIGGER archive_ai AFTER INSERT ON archive BEGIN
+  INSERT INTO archive_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER archive_ad AFTER DELETE ON archive BEGIN
+  INSERT INTO archive_fts(archive_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+)sql";
+
+// Statements (cached by pointer identity).
+constexpr const char* kTaskExists = "SELECT 1 FROM tasks WHERE id = ?1";
+constexpr const char* kSaveTask =
+    "INSERT INTO tasks(id, status, title, summary, updated_at_ms, turn_count) "
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET "
+    "status = excluded.status, title = excluded.title, summary = excluded.summary, "
+    "updated_at_ms = excluded.updated_at_ms, turn_count = excluded.turn_count";
+constexpr const char* kCountTasks = "SELECT COUNT(*) FROM tasks WHERE ?1 >= 0";
+constexpr const char* kLoadTask =
+    "SELECT id, status, title, summary, updated_at_ms, turn_count FROM tasks WHERE id = ?1";
+constexpr const char* kListSuspended =
+    "SELECT id, status, title, summary, updated_at_ms, turn_count FROM tasks "
+    "WHERE status = 1 ORDER BY updated_at_ms DESC, id DESC LIMIT ?1";
+constexpr const char* kLoadActive =
+    "SELECT id, status, title, summary, updated_at_ms, turn_count FROM tasks "
+    "WHERE status = 0 LIMIT 1";
+constexpr const char* kNextTaskId =
+    "SELECT MAX((SELECT value FROM meta WHERE key = 'next_task_id'), "
+    "(SELECT IFNULL(MAX(id), 0) + 1 FROM tasks))";
+constexpr const char* kSetNextTaskId =
+    "UPDATE meta SET value = ?1 WHERE key = 'next_task_id'";
+constexpr const char* kEraseTask = "DELETE FROM tasks WHERE id = ?1";
+constexpr const char* kRecent =
+    "SELECT role, protected, text FROM memory WHERE task_id = ?1 AND in_recent = 1 "
+    "ORDER BY seq DESC LIMIT ?2";
+constexpr const char* kCompacted = "SELECT compacted_recent FROM tasks WHERE id = ?1";
+constexpr const char* kProtected =
+    "SELECT role, protected, text FROM memory WHERE task_id = ?1 AND protected = 1 "
+    "ORDER BY seq";
+constexpr const char* kCountProtected =
+    "SELECT COUNT(*) FROM memory WHERE task_id = ?1 AND protected = 1";
+constexpr const char* kCountArchive = "SELECT COUNT(*) FROM archive WHERE ?1 >= 0";
+constexpr const char* kCountTaskArchive = "SELECT COUNT(*) FROM archive WHERE task_id = ?1";
+constexpr const char* kInsertMemory =
+    "INSERT INTO memory(task_id, role, event_id, timestamp_ms, importance, retention, "
+    "protected, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+constexpr const char* kArchiveMemory =
+    "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text) "
+    "SELECT task_id, seq, role, event_id, timestamp_ms, text FROM memory "
+    "WHERE seq = ?1 AND retention = 1";
+constexpr const char* kArchiveTask =
+    "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text) "
+    "SELECT task_id, seq, role, event_id, timestamp_ms, text FROM memory "
+    "WHERE task_id = ?1 AND retention = 1 ORDER BY seq";
+constexpr const char* kLeaveWindow =
+    "UPDATE memory SET in_recent = 0 WHERE task_id = ?1 AND in_recent = 1 AND seq NOT IN "
+    "(SELECT seq FROM memory WHERE task_id = ?1 AND in_recent = 1 ORDER BY seq DESC "
+    "LIMIT ?2)";
+constexpr const char* kDropOutside =
+    "DELETE FROM memory WHERE task_id = ?1 AND in_recent = 0 AND protected = 0";
+constexpr const char* kSetCompacted = "UPDATE tasks SET compacted_recent = ?2 WHERE id = ?1";
+constexpr const char* kClearWindow =
+    "UPDATE memory SET in_recent = 0 WHERE task_id = ?1 AND in_recent = 1";
+constexpr const char* kSearchFts =
+    "SELECT a.id, a.role, a.event_id, a.timestamp_ms, a.text FROM archive_fts "
+    "JOIN archive a ON a.id = archive_fts.rowid "
+    "WHERE archive_fts MATCH ?1 AND a.task_id = ?2 AND instr(a.text, ?3) > 0 "
+    "ORDER BY a.id DESC LIMIT ?4";
+constexpr const char* kSearchScan =
+    "SELECT id, role, event_id, timestamp_ms, text FROM archive "
+    "WHERE task_id = ?1 AND instr(text, ?2) > 0 ORDER BY id DESC LIMIT ?3";
+constexpr const char* kEraseMemory = "DELETE FROM memory WHERE task_id = ?1";
+constexpr const char* kEraseArchive = "DELETE FROM archive WHERE task_id = ?1";
+constexpr const char* kClearCompacted =
+    "UPDATE tasks SET compacted_recent = NULL WHERE id = ?1";
+
+}  // namespace
+
+class SqliteAgentStore::ResetGuard {
+public:
+    explicit ResetGuard(SqliteAgentStore& store) noexcept : store_(store) {}
+    ~ResetGuard() { store_.reset_all(); }
+
+private:
+    SqliteAgentStore& store_;
+};
+
+// BEGIN IMMEDIATE ... COMMIT; rolls back unless commit() succeeded.
+class SqliteAgentStore::Transaction {
+public:
+    explicit Transaction(SqliteAgentStore& store) noexcept
+        : store_(store), start_(std::chrono::steady_clock::now()) {
+        began_ = store_.exec("BEGIN IMMEDIATE");
+    }
+    ~Transaction() {
+        store_.reset_all();
+        if (began_ && !committed_) {
+            sqlite3_exec(store_.db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        }
+    }
+    bool began() const noexcept { return began_; }
+    bool commit() noexcept {
+        store_.reset_all();
+        if (!began_ || !store_.exec("COMMIT")) {
+            return false;
+        }
+        committed_ = true;
+        const auto elapsed = std::chrono::steady_clock::now() - start_;
+        store_.record_commit(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
+        return true;
+    }
+
+private:
+    SqliteAgentStore& store_;
+    std::chrono::steady_clock::time_point start_;
+    bool began_ = false;
+    bool committed_ = false;
+};
+
+SqliteAgentStore::SqliteAgentStore(SqliteStoreLimits limits) noexcept
+    : limits_(limits) {}
+
+SqliteAgentStore::~SqliteAgentStore() { close(); }
+
+void SqliteAgentStore::close() noexcept {
+    for (CachedStatement& cached : statements_) {
+        if (cached.stmt != nullptr) {
+            sqlite3_finalize(cached.stmt);
+        }
+        cached = CachedStatement{};
+    }
+    if (db_ != nullptr) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
+}
+
+bool SqliteAgentStore::fail(const char* context) noexcept {
+    last_error_ = context;
+    if (db_ != nullptr) {
+        last_error_ += ": ";
+        last_error_ += sqlite3_errmsg(db_);
+    }
+    return false;
+}
+
+bool SqliteAgentStore::exec(const char* sql) noexcept {
+    char* message = nullptr;
+    if (sqlite3_exec(db_, sql, nullptr, nullptr, &message) != SQLITE_OK) {
+        last_error_ = message != nullptr ? message : "sqlite3_exec failed";
+        sqlite3_free(message);
+        return false;
+    }
+    return true;
+}
+
+sqlite3_stmt* SqliteAgentStore::prepare(const char* sql) noexcept {
+    for (CachedStatement& cached : statements_) {
+        if (cached.sql == sql) {
+            sqlite3_reset(cached.stmt);
+            sqlite3_clear_bindings(cached.stmt);
+            return cached.stmt;
+        }
+    }
+    for (CachedStatement& cached : statements_) {
+        if (cached.sql == nullptr) {
+            if (sqlite3_prepare_v3(db_, sql, -1, SQLITE_PREPARE_PERSISTENT, &cached.stmt,
+                                   nullptr) != SQLITE_OK) {
+                fail("prepare");
+                cached = CachedStatement{};
+                return nullptr;
+            }
+            cached.sql = sql;
+            return cached.stmt;
+        }
+    }
+    last_error_ = "statement cache full";
+    return nullptr;
+}
+
+void SqliteAgentStore::reset_all() noexcept {
+    for (CachedStatement& cached : statements_) {
+        if (cached.stmt != nullptr) {
+            sqlite3_reset(cached.stmt);
+        }
+    }
+}
+
+void SqliteAgentStore::record_commit(std::uint64_t elapsed_us) noexcept {
+    ++stats_.commits;
+    stats_.total_us += elapsed_us;
+    if (elapsed_us > stats_.max_us) {
+        stats_.max_us = elapsed_us;
+    }
+}
+
+bool SqliteAgentStore::open(const char* path) noexcept {
+    close();
+    if (sqlite3_libversion_number() < 3034000) {
+        last_error_ = "SQLite 3.34 or newer is required (trigram tokenizer)";
+        return false;
+    }
+    if (sqlite3_open_v2(path, &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                        nullptr) != SQLITE_OK) {
+        fail("open");
+        close();
+        return false;
+    }
+    // Restrict the file before WAL/SHM files exist; they inherit its mode.
+    if (std::strcmp(path, ":memory:") != 0 && ::chmod(path, S_IRUSR | S_IWUSR) != 0) {
+        last_error_ = "chmod 0600 failed";
+        close();
+        return false;
+    }
+    const bool configured = exec("PRAGMA journal_mode = WAL") &&
+                            exec("PRAGMA synchronous = FULL") &&
+                            // On Apple platforms fsync() does not flush the
+                            // drive cache; F_FULLFSYNC does. Ignored elsewhere.
+                            exec("PRAGMA fullfsync = ON") &&
+                            exec("PRAGMA checkpoint_fullfsync = ON") &&
+                            exec("PRAGMA foreign_keys = ON") &&
+                            exec("PRAGMA secure_delete = ON") &&
+                            exec("PRAGMA busy_timeout = 0");
+    if (!configured || !migrate()) {
+        close();
+        return false;
+    }
+    return true;
+}
+
+bool SqliteAgentStore::migrate() noexcept {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "PRAGMA user_version", -1, &stmt, nullptr) != SQLITE_OK) {
+        return fail("read schema version");
+    }
+    int version = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        version = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+
+    if (version > kSchemaVersion) {
+        last_error_ = "database schema is newer than this build";
+        return false;
+    }
+    if (version == kSchemaVersion) {
+        return true;
+    }
+    // version 0: fresh database. Later versions add steps here in order.
+    Transaction txn(*this);
+    if (!txn.began() || !exec(kSchemaV1) || !exec("PRAGMA user_version = 1")) {
+        if (last_error_.find("fts5") != std::string::npos ||
+            last_error_.find("tokenizer") != std::string::npos) {
+            last_error_ = "SQLite FTS5 with the trigram tokenizer is required";
+        }
+        return false;
+    }
+    return txn.commit();
+}
+
+bool SqliteAgentStore::task_exists(TaskId id, bool& exists) noexcept {
+    sqlite3_stmt* stmt = prepare(kTaskExists);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, id);
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        return fail("task lookup");
+    }
+    exists = rc == SQLITE_ROW;
+    return true;
+}
+
+bool SqliteAgentStore::count(const char* sql, TaskId task_id, std::int64_t& value) noexcept {
+    sqlite3_stmt* stmt = prepare(sql);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        return fail("count");
+    }
+    value = sqlite3_column_int64(stmt, 0);
+    return true;
+}
+
+bool SqliteAgentStore::read_snapshot(sqlite3_stmt* stmt, TaskSnapshot& snapshot) noexcept {
+    snapshot = TaskSnapshot{};
+    snapshot.id = column_u32(stmt, 0);
+    snapshot.status = static_cast<TaskStatus>(sqlite3_column_int(stmt, 1));
+    snapshot.updated_at_ms = column_u64(stmt, 4);
+    snapshot.turn_count = column_u32(stmt, 5);
+    if (!column_text(stmt, 2, snapshot.title) || !column_text(stmt, 3, snapshot.summary)) {
+        last_error_ = "stored task text exceeds capacity";
+        return false;
+    }
+    return true;
+}
+
+bool SqliteAgentStore::save(const TaskSnapshot& snapshot) noexcept {
+    if (db_ == nullptr || snapshot.id == 0) {
+        return false;
+    }
+    Transaction txn(*this);
+    if (!txn.began()) {
+        return false;
+    }
+    bool exists = false;
+    if (!task_exists(snapshot.id, exists)) {
+        return false;
+    }
+    if (!exists) {
+        std::int64_t tasks = 0;
+        if (!count(kCountTasks, 0, tasks)) {
+            return false;
+        }
+        if (static_cast<std::size_t>(tasks) >= limits_.tasks_total) {
+            last_error_ = "task quota exhausted";
+            return false;
+        }
+    }
+    sqlite3_stmt* stmt = prepare(kSaveTask);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, snapshot.id);
+    sqlite3_bind_int(stmt, 2, static_cast<int>(snapshot.status));
+    sqlite3_bind_text(stmt, 3, snapshot.title.c_str(), static_cast<int>(snapshot.title.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 4, snapshot.summary.c_str(),
+                      static_cast<int>(snapshot.summary.size()), SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 5, as_int64(snapshot.updated_at_ms));
+    sqlite3_bind_int64(stmt, 6, snapshot.turn_count);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("save task");
+    }
+    return txn.commit();
+}
+
+bool SqliteAgentStore::load(TaskId id, TaskSnapshot& snapshot) noexcept {
+    ResetGuard reset(*this);
+    if (db_ == nullptr) {
+        return false;
+    }
+    sqlite3_stmt* stmt = prepare(kLoadTask);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, id);
+    return sqlite3_step(stmt) == SQLITE_ROW && read_snapshot(stmt, snapshot);
+}
+
+bool SqliteAgentStore::list_suspended(TaskSnapshotList& snapshots) noexcept {
+    ResetGuard reset(*this);
+    snapshots = TaskSnapshotList{};
+    if (db_ == nullptr) {
+        return false;
+    }
+    sqlite3_stmt* stmt = prepare(kListSuspended);
+    if (stmt == nullptr) {
+        return false;
+    }
+    // One extra row reveals truncation.
+    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(snapshots.items.size() + 1));
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (snapshots.count == snapshots.items.size()) {
+            snapshots.truncated = true;
+            break;
+        }
+        if (!read_snapshot(stmt, snapshots.items[snapshots.count])) {
+            return false;
+        }
+        ++snapshots.count;
+    }
+    return rc == SQLITE_ROW || rc == SQLITE_DONE ? true : fail("list suspended");
+}
+
+bool SqliteAgentStore::allocate_task_id(TaskId& id) noexcept {
+    if (db_ == nullptr) {
+        return false;
+    }
+    Transaction txn(*this);
+    if (!txn.began()) {
+        return false;
+    }
+    sqlite3_stmt* stmt = prepare(kNextTaskId);
+    if (stmt == nullptr || sqlite3_step(stmt) != SQLITE_ROW) {
+        return fail("next task id");
+    }
+    const sqlite3_int64 next = sqlite3_column_int64(stmt, 0);
+    if (next <= 0 || next >= static_cast<sqlite3_int64>(UINT32_MAX)) {
+        last_error_ = "task id space exhausted";
+        return false;
+    }
+    sqlite3_stmt* update = prepare(kSetNextTaskId);
+    if (update == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(update, 1, next + 1);
+    if (sqlite3_step(update) != SQLITE_DONE || !txn.commit()) {
+        return fail("advance task id");
+    }
+    id = static_cast<TaskId>(next);
+    return true;
+}
+
+bool SqliteAgentStore::load_active(TaskSnapshot& snapshot, bool& found) noexcept {
+    ResetGuard reset(*this);
+    found = false;
+    if (db_ == nullptr) {
+        return false;
+    }
+    sqlite3_stmt* stmt = prepare(kLoadActive);
+    if (stmt == nullptr) {
+        return false;
+    }
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) {
+        return true;
+    }
+    if (rc != SQLITE_ROW || !read_snapshot(stmt, snapshot)) {
+        return fail("load active");
+    }
+    found = true;
+    return true;
+}
+
+bool SqliteAgentStore::erase(TaskId id) noexcept {
+    if (db_ == nullptr) {
+        return false;
+    }
+    Transaction txn(*this);
+    sqlite3_stmt* stmt = txn.began() ? prepare(kEraseTask) : nullptr;
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("erase task");
+    }
+    return txn.commit() && purge_deleted();
+}
+
+bool SqliteAgentStore::purge_deleted() noexcept {
+    reset_all();
+    return exec("INSERT INTO archive_fts(archive_fts) VALUES ('optimize')") &&
+           exec("PRAGMA wal_checkpoint(TRUNCATE)");
+}
+
+bool SqliteAgentStore::recall(TaskId task_id,
+                              const Text& query,
+                              MemoryContext& context) noexcept {
+    ResetGuard reset(*this);
+    (void)query;
+    bool exists = false;
+    if (db_ == nullptr || !task_exists(task_id, exists) || !exists) {
+        return false;
+    }
+    context.recent.clear();
+    context.protected_facts.clear();
+    context.archive.clear();
+    context.recent_truncated = false;
+
+    sqlite3_stmt* stmt = prepare(kRecent);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(limits_.recent_window));
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        if (!append_entry(context.recent, static_cast<MemoryRole>(sqlite3_column_int(stmt, 0)),
+                          sqlite3_column_int(stmt, 1) != 0, text,
+                          static_cast<std::size_t>(sqlite3_column_bytes(stmt, 2)))) {
+            context.recent_truncated = true;
+            break;
+        }
+    }
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        return fail("recall recent");
+    }
+
+    stmt = prepare(kCompacted);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
+        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        if (!context.recent.append(text,
+                                   static_cast<std::size_t>(sqlite3_column_bytes(stmt, 0)))) {
+            context.recent_truncated = true;
+        }
+    }
+
+    stmt = prepare(kProtected);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        // A protected fact that does not fit fails recall; never drop one.
+        if (!append_entry(context.protected_facts,
+                          static_cast<MemoryRole>(sqlite3_column_int(stmt, 0)), true, text,
+                          static_cast<std::size_t>(sqlite3_column_bytes(stmt, 2)))) {
+            last_error_ = "protected facts exceed MemoryText capacity";
+            return false;
+        }
+    }
+    return rc == SQLITE_DONE ? true : fail("recall protected");
+}
+
+bool SqliteAgentStore::prune_recent(TaskId task_id) noexcept {
+    sqlite3_stmt* stmt = prepare(kLeaveWindow);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(limits_.recent_window));
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("prune window");
+    }
+    stmt = prepare(kDropOutside);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    return sqlite3_step(stmt) == SQLITE_DONE ? true : fail("drop old rows");
+}
+
+bool SqliteAgentStore::remember(TaskId task_id, const MemoryEntry& entry) noexcept {
+    if (db_ == nullptr) {
+        return false;
+    }
+    Transaction txn(*this);
+    bool exists = false;
+    if (!txn.began() || !task_exists(task_id, exists) || !exists) {
+        return false;
+    }
+    std::int64_t value = 0;
+    if (entry.protected_fact) {
+        if (!count(kCountProtected, task_id, value)) {
+            return false;
+        }
+        if (static_cast<std::size_t>(value) >= limits_.protected_per_task) {
+            last_error_ = "protected fact quota exhausted";
+            return false;
+        }
+    }
+    const bool archive = entry.retention == RetentionPolicy::archive_allowed;
+    if (archive) {
+        if (!count(kCountArchive, 0, value)) {
+            return false;
+        }
+        if (static_cast<std::size_t>(value) >= limits_.archive_total) {
+            last_error_ = "archive quota exhausted";
+            return false;
+        }
+    }
+
+    sqlite3_stmt* stmt = prepare(kInsertMemory);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    sqlite3_bind_int(stmt, 2, static_cast<int>(entry.role));
+    sqlite3_bind_int64(stmt, 3, entry.event_id);
+    sqlite3_bind_int64(stmt, 4, as_int64(entry.timestamp_ms));
+    sqlite3_bind_int(stmt, 5, entry.importance);
+    sqlite3_bind_int(stmt, 6, archive ? 1 : 0);
+    sqlite3_bind_int(stmt, 7, entry.protected_fact ? 1 : 0);
+    sqlite3_bind_text(stmt, 8, entry.text.c_str(), static_cast<int>(entry.text.size()),
+                      SQLITE_STATIC);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("insert memory");
+    }
+    const sqlite3_int64 seq = sqlite3_last_insert_rowid(db_);
+
+    if (archive) {
+        stmt = prepare(kArchiveMemory);
+        if (stmt == nullptr) {
+            return false;
+        }
+        sqlite3_bind_int64(stmt, 1, seq);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            return fail("archive memory");
+        }
+    }
+    return prune_recent(task_id) && txn.commit();
+}
+
+bool SqliteAgentStore::archive_before_compression(TaskId task_id) noexcept {
+    if (db_ == nullptr) {
+        return false;
+    }
+    Transaction txn(*this);
+    bool exists = false;
+    if (!txn.began() || !task_exists(task_id, exists) || !exists) {
+        return false;
+    }
+    // archive_allowed rows are archived when remembered; this is the
+    // idempotent catch-up (memory_seq is UNIQUE).
+    sqlite3_stmt* stmt = prepare(kArchiveTask);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("archive task");
+    }
+    std::int64_t total = 0;
+    if (!count(kCountArchive, 0, total)) {
+        return false;
+    }
+    if (static_cast<std::size_t>(total) > limits_.archive_total) {
+        last_error_ = "archive quota exhausted";
+        return false;
+    }
+    return txn.commit();
+}
+
+bool SqliteAgentStore::search_archive(TaskId task_id,
+                                      const Text& query,
+                                      ArchiveResults& results) noexcept {
+    ResetGuard reset(*this);
+    results = ArchiveResults{};
+    bool exists = false;
+    if (db_ == nullptr || !task_exists(task_id, exists) || !exists) {
+        return false;
+    }
+    if (query.empty()) {
+        return true;
+    }
+    const int size = static_cast<int>(query.size());
+    const auto limit = static_cast<sqlite3_int64>(results.items.size());
+    sqlite3_stmt* stmt = nullptr;
+    std::string phrase;
+    // Trigram indexes need at least three characters; shorter queries scan
+    // this task's archive, which the archive quota bounds.
+    if (utf8_length(query.c_str(), query.size()) >= 3) {
+        phrase = "\"";
+        for (std::size_t i = 0; i < query.size(); ++i) {
+            phrase += query.c_str()[i];
+            if (query.c_str()[i] == '"') {
+                phrase += '"';
+            }
+        }
+        phrase += '"';
+        stmt = prepare(kSearchFts);
+        if (stmt == nullptr) {
+            return false;
+        }
+        sqlite3_bind_text(stmt, 1, phrase.c_str(), static_cast<int>(phrase.size()),
+                          SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, task_id);
+        sqlite3_bind_text(stmt, 3, query.c_str(), size, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 4, limit);
+    } else {
+        stmt = prepare(kSearchScan);
+        if (stmt == nullptr) {
+            return false;
+        }
+        sqlite3_bind_int64(stmt, 1, task_id);
+        sqlite3_bind_text(stmt, 2, query.c_str(), size, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 3, limit);
+    }
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        ArchiveHit& hit = results.items[results.count];
+        hit.id = column_u32(stmt, 0);
+        hit.role = static_cast<MemoryRole>(sqlite3_column_int(stmt, 1));
+        hit.event_id = column_u32(stmt, 2);
+        hit.timestamp_ms = column_u64(stmt, 3);
+        if (!column_text(stmt, 4, hit.text)) {
+            last_error_ = "archived text exceeds capacity";
+            return false;
+        }
+        ++results.count;
+    }
+    return rc == SQLITE_DONE ? true : fail("search archive");
+}
+
+bool SqliteAgentStore::apply_compression(TaskId task_id,
+                                         const MemoryText& recent) noexcept {
+    if (db_ == nullptr) {
+        return false;
+    }
+    Transaction txn(*this);
+    bool exists = false;
+    if (!txn.began() || !task_exists(task_id, exists) || !exists) {
+        return false;
+    }
+    sqlite3_stmt* stmt = prepare(kSetCompacted);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    if (recent.empty()) {
+        sqlite3_bind_null(stmt, 2);
+    } else {
+        sqlite3_bind_text(stmt, 2, recent.c_str(), static_cast<int>(recent.size()),
+                          SQLITE_STATIC);
+    }
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("store compacted context");
+    }
+    stmt = prepare(kClearWindow);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("clear window");
+    }
+    stmt = prepare(kDropOutside);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("drop compacted rows");
+    }
+    return txn.commit();
+}
+
+bool SqliteAgentStore::erase_task(TaskId task_id) noexcept {
+    if (db_ == nullptr) {
+        return false;
+    }
+    Transaction txn(*this);
+    if (!txn.began()) {
+        return false;
+    }
+    for (const char* sql : {kEraseArchive, kEraseMemory, kClearCompacted}) {
+        sqlite3_stmt* stmt = prepare(sql);
+        if (stmt == nullptr) {
+            return false;
+        }
+        sqlite3_bind_int64(stmt, 1, task_id);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            return fail("erase task memory");
+        }
+    }
+    return txn.commit() && purge_deleted();
+}
+
+std::size_t SqliteAgentStore::archive_size(TaskId task_id) noexcept {
+    ResetGuard reset(*this);
+    std::int64_t value = 0;
+    return db_ != nullptr && count(kCountTaskArchive, task_id, value)
+               ? static_cast<std::size_t>(value)
+               : 0;
+}
+
+}  // namespace agent::sqlite

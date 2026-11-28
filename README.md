@@ -11,6 +11,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [Development, build, and test guide](docs/development.md)
 - [Realtime multimodal API and wire protocol](docs/realtime-api.md)
 - [Platform porting guide](docs/porting.md)
+- [Storage design (SQLite)](docs/storage.md)
 
 ## Runtime flow
 
@@ -102,6 +103,22 @@ The in-memory Linux store is bounded: at most eight task snapshots, twelve
 recent records and eight protected facts per task, and 32 archive records in
 total. It fails rather than silently evict protected facts or authorized
 archive records when those capacities are exhausted.
+
+## Durable storage (SQLite)
+
+`platform/sqlite/` implements `ITaskSnapshotStore` and `ITaskMemory` on
+SQLite (>= 3.34, FTS5 trigram for Chinese substring search). Every write is
+one transaction committed with WAL, `synchronous=FULL` and `fullfsync`, so a
+`remember()` that returns has reached stable storage; quotas fail instead of
+evicting; erasure purges the FTS index and WAL. It builds when CMake finds
+SQLite3. Event timestamps are wall-clock Unix milliseconds (64-bit) so
+persisted tasks stay ordered across restarts. Design and measurements:
+[docs/storage.md](docs/storage.md).
+
+```sh
+./build/agent_linux_demo --db agent.db                    # persistent memory
+./build/agent_linux_demo --db agent.db --backend claude   # real model + durable store
+```
 
 ## End-to-end with the Claude API
 

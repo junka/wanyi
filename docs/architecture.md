@@ -176,7 +176,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 ## 8. 当前未实现的生产能力
 
 - Linux router 不做语义意图分类；Linux inference、network 和 tool 都是确定性桩。`platform/claude/` 提供真实的 Claude Messages API 推理 adapter（libcurl，可选构建），用于主机平台端到端验证；路由、计数与压缩仍为桩。
-- Linux store 不落盘、不加密、不跨进程保留；archive 只做精确子串搜索。
+- Linux store 不落盘、不加密、不跨进程保留；archive 只做精确子串搜索。持久化由 `platform/sqlite/` 的 SQLite store 提供（见 [storage.md](storage.md)），尚无语义检索与跨任务检索。
 - Linux tokenizer 是字节近似；压缩器是抽取式截断，不是模型摘要。
 - 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索、统一工具授权或自动 PII 识别。
 - 当前单活跃任务加暂停目录，不支持多个并行 Agent 执行，也无持久化事件队列和自动重试机制。核心是单轮在途状态机，支持按等待计时的超时与显式取消，但没有自动重试（见第 3 节）。
