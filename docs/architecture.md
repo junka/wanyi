@@ -149,6 +149,20 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 实时多模态通道（`IRealtimeSession` + `RealtimeAgentBridge`）与上述模型并列且互不阻塞：实时 session 由自己的 owner 驱动 `pump()`，bridge 借用 `TaskStack`/`ITaskMemory` 但不进入 `tick()` 的状态机。bridge 有自己的等待上限（`set_wait_timeout_ms`）和 `reset()`，语义见 [realtime-api.md](realtime-api.md) 第 6 点。若同一任务既有实时 turn 又有文本 turn，二者对任务快照/记忆的写入需要应用层串行化——核心不提供跨两者的事务。
 
+### 观测（trace）
+
+`AgentCore::set_tracer(IAgentTracer*)` 注入可选的观测钩子，参考各 agent SDK 给每一步记一个 span 的做法，但写到哪里由平台决定，不会默认上报到第三方。事件同步回调，必须有界、不阻塞，且不能回调 `AgentCore`；事件中的指针只在回调期间有效。
+
+| 事件 | 时机与字段 |
+| --- | --- |
+| `turn_started` | 从队列取出事件 |
+| `wait_started` / `wait_ended` | 每次后端请求（`state` 指明是路由、压缩、推理、网络还是工具；同一请求的 `request_id` 一致）；结束时 `outcome` 为 `ready`/`failed`/`timed_out`/`cancelled` |
+| `tool_step` | 一次模型工具调用完成（`tool`、`failed`，失败时 `detail` 为原因） |
+| `approval_requested` / `approval_resolved` | 工具审批；`approved`，超时或取消时带 `outcome` 与 `detail`。审批不算后端等待 |
+| `turn_finished` / `turn_failed` | 发布回复（含澄清）或错误（`detail` 为错误文本） |
+
+事件带 `tick(now_ms)` 的时钟（`clock_valid`），平台据此计算每段耗时。Linux 的 `StreamTracer` 每个事件打印一行，demo 加 `--trace` 后输出到 stderr。
+
 规则引擎在任务路由之前运行。当前 `BasicSensorRules` 可对唤醒词、手势直接回复，并把阈值事件转成工具调用；它不创建任务，也不经过推理。没有规则处理的非文本传感器事件会产生错误。
 
 ## 4. 任务栈与快照

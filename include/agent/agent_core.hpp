@@ -23,6 +23,56 @@ enum class TickResult : std::uint8_t {
     error,
 };
 
+enum class TraceKind : std::uint8_t {
+    turn_started,       // an event was taken from the queue
+    wait_started,       // a backend request was submitted (state says which)
+    wait_ended,         // that wait resolved; outcome says how
+    tool_step,          // a model tool call finished (tool, failed)
+    approval_requested, // tool awaits a person (tool)
+    approval_resolved,  // approved says the answer; detail is set on expiry
+    turn_finished,      // a reply or clarification was published
+    turn_failed,        // an error response was published (detail)
+};
+
+enum class TraceOutcome : std::uint8_t {
+    none,
+    ready,
+    failed,
+    timed_out,
+    cancelled,
+};
+
+// One observation. Pointers and references are valid only during the call.
+struct TraceEvent {
+    TraceKind kind = TraceKind::turn_started;
+    AgentState state = AgentState::idle;
+    TraceOutcome outcome = TraceOutcome::none;
+    std::uint32_t event_id = 0;
+    TaskId task_id = 0;
+    RequestId request_id = 0;
+    // The tick(now_ms) clock, when the current tick has one.
+    std::uint32_t now_ms = 0;
+    bool clock_valid = false;
+    bool failed = false;
+    bool approved = false;
+    const ToolName* tool = nullptr;
+    const char* detail = nullptr;
+};
+
+const char* to_string(AgentState state) noexcept;
+const char* to_string(TraceKind kind) noexcept;
+const char* to_string(TraceOutcome outcome) noexcept;
+
+// Observability hook (spans/metrics/logs are the platform's choice, after
+// the per-step spans of agent SDK tracers). Called synchronously from tick()
+// and friends: must be bounded, must not block and must not call back into
+// AgentCore.
+class IAgentTracer {
+public:
+    virtual ~IAgentTracer() = default;
+    virtual void on_trace(const TraceEvent& event) noexcept = 0;
+};
+
 // Bound how long one backend wait (route, compression, inference, network or
 // tool) may stay pending. Measured with the caller-supplied monotonic clock of
 // tick(now_ms); 0 disables the limit. The legacy tick() overload never times
@@ -108,12 +158,19 @@ public:
     // Turn cloud backup on or off for a task (idle only). Records sync only
     // when both the task and the record are SyncScope::cloud.
     bool set_task_sync_scope(TaskId id, SyncScope scope) noexcept;
+    // Observe the core (nullptr disables). May be changed at any time from
+    // the tick() thread.
+    void set_tracer(IAgentTracer* tracer) noexcept { tracer_ = tracer; }
     AgentState state() const noexcept { return state_; }
     const TaskStack& tasks() const noexcept { return tasks_; }
 
 private:
     TickResult advance() noexcept;
     TickResult enter_wait(AgentState state) noexcept;
+    void trace(TraceKind kind, TraceOutcome outcome = TraceOutcome::none,
+               const char* detail = nullptr, const ToolName* tool = nullptr,
+               bool flag = false) noexcept;
+    RequestId current_request_id() const noexcept;
     bool wait_expired(std::uint32_t limit_ms) noexcept;
     bool ensure_tool_catalog() noexcept;
     bool choose_offered_tools() noexcept;
@@ -162,6 +219,7 @@ private:
     bool tool_catalog_loaded_ = false;
     bool memory_tools_ = false;
     IToolSelector* tool_selector_ = nullptr;
+    IAgentTracer* tracer_ = nullptr;
     // Tools offered in the current turn (chosen before its first inference).
     ToolCatalog offered_;
     RequestId task_route_id_ = 0;

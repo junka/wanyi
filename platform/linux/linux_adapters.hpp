@@ -221,6 +221,16 @@ private:
     ToolVerdict fallback_;
 };
 
+// One line per trace event, e.g. for the demo's --trace.
+class StreamTracer final : public IAgentTracer {
+public:
+    explicit StreamTracer(std::ostream& stream) noexcept : stream_(stream) {}
+    void on_trace(const TraceEvent& event) noexcept override;
+
+private:
+    std::ostream& stream_;
+};
+
 class StreamOutput final : public IAgentOutput {
 public:
     explicit StreamOutput(std::ostream& stream) noexcept : stream_(stream) {}

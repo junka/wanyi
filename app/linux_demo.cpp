@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
 
     bool use_claude = false;
     bool confirm_tools = false;
+    bool trace = false;
     const char* db_path = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc &&
@@ -33,9 +34,11 @@ int main(int argc, char** argv) {
             db_path = argv[++i];
         } else if (std::strcmp(argv[i], "--confirm-tools") == 0) {
             confirm_tools = true;
+        } else if (std::strcmp(argv[i], "--trace") == 0) {
+            trace = true;
         } else {
             std::cerr << "usage: " << argv[0]
-                      << " [--backend claude] [--db <path>] [--confirm-tools]\n";
+                      << " [--backend claude] [--db <path>] [--confirm-tools] [--trace]\n";
             return 2;
         }
     }
@@ -129,6 +132,10 @@ int main(int argc, char** argv) {
     // The model may keep facts it judges durable (remember_fact). Claude is
     // offered exactly the tools the core accepts, minus user_only ones.
     core.set_memory_tools(true);
+    StreamTracer tracer(std::cerr);
+    if (trace) {
+        core.set_tracer(&tracer);
+    }
 #if defined(AGENT_HAVE_CLAUDE)
     if (claude_inference) {
         ToolCatalog catalog;

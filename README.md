@@ -104,7 +104,8 @@ Commands:
 - `fact:<text>` makes the stub model call the built-in `remember_fact` tool,
   which stores the text as a protected `fact:` record.
 - `tool:<text>` and `remote:<text>` exercise tool and network routes. Start
-  with `--confirm-tools` to be asked `approve? [y/N]` before the tool runs.
+  with `--confirm-tools` to be asked `approve? [y/N]` before the tool runs,
+  and `--trace` to print every state wait, tool step and turn to stderr.
 - `/wake`, `/gesture`, and `/threshold <value>` exercise inference-free rules.
 
 The in-memory Linux store is bounded: at most eight task snapshots, twelve

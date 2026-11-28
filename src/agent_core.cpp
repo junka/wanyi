@@ -88,6 +88,44 @@ bool append_archive_hit(MemoryText& archive, const ArchiveHit& hit) noexcept {
 
 }  // namespace
 
+const char* to_string(AgentState state) noexcept {
+    switch (state) {
+        case AgentState::idle: return "idle";
+        case AgentState::waiting_task_route: return "task_route";
+        case AgentState::waiting_compression: return "compression";
+        case AgentState::waiting_inference: return "inference";
+        case AgentState::waiting_network: return "network";
+        case AgentState::waiting_tool: return "tool";
+        case AgentState::waiting_approval: return "approval";
+    }
+    return "unknown";
+}
+
+const char* to_string(TraceKind kind) noexcept {
+    switch (kind) {
+        case TraceKind::turn_started: return "turn_started";
+        case TraceKind::wait_started: return "wait_started";
+        case TraceKind::wait_ended: return "wait_ended";
+        case TraceKind::tool_step: return "tool_step";
+        case TraceKind::approval_requested: return "approval_requested";
+        case TraceKind::approval_resolved: return "approval_resolved";
+        case TraceKind::turn_finished: return "turn_finished";
+        case TraceKind::turn_failed: return "turn_failed";
+    }
+    return "unknown";
+}
+
+const char* to_string(TraceOutcome outcome) noexcept {
+    switch (outcome) {
+        case TraceOutcome::none: return "none";
+        case TraceOutcome::ready: return "ready";
+        case TraceOutcome::failed: return "failed";
+        case TraceOutcome::timed_out: return "timed_out";
+        case TraceOutcome::cancelled: return "cancelled";
+    }
+    return "unknown";
+}
+
 AgentCore::AgentCore(IEventQueue& events,
                      ITaskSnapshotStore& task_store,
                      ITaskRouter& task_router,
@@ -155,6 +193,12 @@ bool AgentCore::cancel_turn() noexcept {
     if (state_ == AgentState::idle) {
         return false;
     }
+    if (state_ == AgentState::waiting_approval) {
+        trace(TraceKind::approval_resolved, TraceOutcome::cancelled, kTurnCancelled,
+              &pending_tool_.name, false);
+    } else {
+        trace(TraceKind::wait_ended, TraceOutcome::cancelled);
+    }
     cancel_backend();
     fail(kTurnCancelled);
     return true;
@@ -164,7 +208,48 @@ TickResult AgentCore::enter_wait(AgentState state) noexcept {
     state_ = state;
     wait_started_ms_ = now_ms_;
     wait_started_valid_ = clock_valid_;
+    if (state != AgentState::waiting_approval) {
+        trace(TraceKind::wait_started);
+    }
     return TickResult::progress;
+}
+
+RequestId AgentCore::current_request_id() const noexcept {
+    switch (state_) {
+        case AgentState::waiting_task_route:
+            return task_route_id_;
+        case AgentState::waiting_compression:
+            return compression_id_;
+        case AgentState::waiting_inference:
+        case AgentState::waiting_network:
+        case AgentState::waiting_tool:
+            return request_id_;
+        case AgentState::waiting_approval:
+        case AgentState::idle:
+            break;
+    }
+    return 0;
+}
+
+void AgentCore::trace(TraceKind kind, TraceOutcome outcome, const char* detail,
+                      const ToolName* tool, bool flag) noexcept {
+    if (tracer_ == nullptr) {
+        return;
+    }
+    TraceEvent event;
+    event.kind = kind;
+    event.state = state_;
+    event.outcome = outcome;
+    event.event_id = current_event_.id;
+    event.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+    event.request_id = current_request_id();
+    event.now_ms = now_ms_;
+    event.clock_valid = clock_valid_;
+    event.failed = kind == TraceKind::tool_step && flag;
+    event.approved = kind == TraceKind::approval_resolved && flag;
+    event.tool = tool;
+    event.detail = detail;
+    tracer_->on_trace(event);
 }
 
 bool AgentCore::wait_expired(std::uint32_t limit_ms) noexcept {
@@ -185,6 +270,7 @@ TickResult AgentCore::on_pending(const char* timeout_message) noexcept {
     if (!wait_expired(timeouts_.wait_timeout_ms)) {
         return TickResult::waiting;
     }
+    trace(TraceKind::wait_ended, TraceOutcome::timed_out);
     cancel_backend();
     return fail(timeout_message);
 }
@@ -223,6 +309,8 @@ TickResult AgentCore::advance() noexcept {
         if (status == PollStatus::pending) {
             return on_pending(kTaskRouteTimedOut);
         }
+        trace(TraceKind::wait_ended,
+              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
         if (status == PollStatus::failed) {
             return fail(kTaskRouteFailed);
         }
@@ -236,6 +324,8 @@ TickResult AgentCore::advance() noexcept {
         if (status == PollStatus::pending) {
             return on_pending(kCompressionTimedOut);
         }
+        trace(TraceKind::wait_ended,
+              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
         if (status == PollStatus::failed) {
             return fail(kCompressionFailed);
         }
@@ -268,6 +358,8 @@ TickResult AgentCore::advance() noexcept {
         if (status == PollStatus::pending) {
             return on_pending(kInferenceTimedOut);
         }
+        trace(TraceKind::wait_ended,
+              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
         if (status == PollStatus::failed) {
             return fail(kInferenceFailed);
         }
@@ -280,6 +372,8 @@ TickResult AgentCore::advance() noexcept {
         if (!wait_expired(timeouts_.approval_timeout_ms)) {
             return TickResult::waiting;
         }
+        trace(TraceKind::approval_resolved, TraceOutcome::timed_out, kApprovalTimedOut,
+              &pending_tool_.name, false);
         state_ = AgentState::idle;
         return reject_tool(kApprovalTimedOut);
     }
@@ -290,6 +384,8 @@ TickResult AgentCore::advance() noexcept {
         if (status == PollStatus::pending) {
             return on_pending(kNetworkTimedOut);
         }
+        trace(TraceKind::wait_ended,
+              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
         if (status == PollStatus::failed) {
             return fail(kNetworkFailed);
         }
@@ -307,11 +403,16 @@ TickResult AgentCore::advance() noexcept {
             return TickResult::waiting;
         }
         // The model gets an explicit failed result and may try something else.
+        trace(TraceKind::wait_ended, TraceOutcome::timed_out);
         tools_->cancel(request_id_);
         result.assign(kToolResultTimedOut);
         status = PollStatus::failed;
-    } else if (status == PollStatus::failed) {
-        result.assign(kToolResultFailed);
+    } else {
+        trace(TraceKind::wait_ended,
+              status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
+        if (status == PollStatus::failed) {
+            result.assign(kToolResultFailed);
+        }
     }
     return on_tool_result(status, result);
 }
@@ -325,6 +426,8 @@ TickResult AgentCore::on_tool_result(PollStatus status, const Text& result) noex
     step.failed = status != PollStatus::ready;
     step.result = result;
     ++steps_.count;
+    trace(TraceKind::tool_step, TraceOutcome::none, step.failed ? step.result.c_str() : nullptr,
+          &step.name, step.failed);
     return submit_inference();
 }
 
@@ -332,6 +435,7 @@ TickResult AgentCore::start_next_event() noexcept {
     if (!events_.try_pop(current_event_)) {
         return TickResult::idle;
     }
+    trace(TraceKind::turn_started);
 
     current_memory_ = MemoryContext{};
     steps_ = ToolSteps{};
@@ -368,6 +472,7 @@ TickResult AgentCore::apply_task_route(const TaskRouteDecision& decision) noexce
         response.text = decision.clarification;
         state_ = AgentState::idle;
         const bool published = output_.publish(response);
+        trace(TraceKind::turn_finished);
         current_event_ = AgentEvent{};
         archive_query_.clear();
         search_archive_ = false;
@@ -743,6 +848,7 @@ TickResult AgentCore::request_approval() noexcept {
     if (!output_.publish(response)) {
         return fail(kApprovalPublishFailed);
     }
+    trace(TraceKind::approval_requested, TraceOutcome::none, nullptr, &pending_tool_.name);
     return enter_wait(AgentState::waiting_approval);
 }
 
@@ -750,6 +856,8 @@ bool AgentCore::resolve_approval(bool approved) noexcept {
     if (state_ != AgentState::waiting_approval) {
         return false;
     }
+    trace(TraceKind::approval_resolved, TraceOutcome::none, nullptr, &pending_tool_.name,
+          approved);
     state_ = AgentState::idle;
     if (approved) {
         submit_tool();
@@ -797,6 +905,7 @@ TickResult AgentCore::finish(const Text& text, bool is_error) noexcept {
 
     state_ = AgentState::idle;
     const bool published = output_.publish(response);
+    trace(TraceKind::turn_finished);
     current_memory_ = MemoryContext{};
     steps_ = ToolSteps{};
     current_event_ = AgentEvent{};
@@ -817,6 +926,7 @@ TickResult AgentCore::fail(const char* message) noexcept {
     response.text = error;
     state_ = AgentState::idle;
     output_.publish(response);
+    trace(TraceKind::turn_failed, TraceOutcome::none, error.c_str());
     current_memory_ = MemoryContext{};
     steps_ = ToolSteps{};
     current_event_ = AgentEvent{};

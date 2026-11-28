@@ -2550,6 +2550,99 @@ bool test_tool_selection_in_core() {
     return ok;
 }
 
+
+struct RecordingTracer final : agent::IAgentTracer {
+    void on_trace(const agent::TraceEvent& event) noexcept override {
+        if (count < events.size()) {
+            events[count] = event;
+            if (event.detail != nullptr) {
+                details[count].assign(event.detail);
+            }
+            if (event.tool != nullptr) {
+                tools[count] = *event.tool;
+            }
+            ++count;
+        }
+    }
+    std::string sequence() const {
+        std::string out;
+        for (std::size_t i = 0; i < count; ++i) {
+            out += agent::to_string(events[i].kind);
+            if (events[i].kind == agent::TraceKind::wait_started ||
+                events[i].kind == agent::TraceKind::wait_ended) {
+                out += std::string(":") + agent::to_string(events[i].state);
+            }
+            if (events[i].outcome != agent::TraceOutcome::none) {
+                out += std::string("=") + agent::to_string(events[i].outcome);
+            }
+            out += ' ';
+        }
+        return out;
+    }
+    std::array<agent::TraceEvent, 32> events{};
+    std::array<agent::Text, 32> details{};
+    std::array<agent::ToolName, 32> tools{};
+    std::size_t count = 0;
+};
+
+bool test_tracer() {
+    using namespace agent;
+
+    LoopHarness<CountingTools> h;
+    RecordingTracer tracer;
+    h.core.set_tracer(&tracer);
+    h.engine.push_tool("lamp", 0);
+    h.engine.push_reply("on");
+    bool ok = expect(h.events.try_push(text_event(1, "lamp on")) && h.run(1000), "turn runs");
+    ok = expect(tracer.sequence() ==
+                    "turn_started wait_started:task_route wait_ended:task_route=ready "
+                    "wait_started:inference wait_ended:inference=ready "
+                    "wait_started:tool wait_ended:tool=ready tool_step "
+                    "wait_started:inference wait_ended:inference=ready turn_finished ",
+                "a tool-loop turn traces every wait and step in order") && ok;
+    const TraceEvent& step = tracer.events[7];
+    ok = expect(step.kind == TraceKind::tool_step && tracer.tools[7].equals("echo") &&
+                    !step.failed && step.event_id == 1 && step.task_id == 1 &&
+                    step.clock_valid && step.now_ms == 1000,
+                "events carry the tool, ids and the tick clock") && ok;
+    ok = expect(tracer.events[1].request_id != 0 &&
+                    tracer.events[1].request_id == tracer.events[2].request_id,
+                "a wait's start and end name the same request") && ok;
+
+    // A timeout and a failure are traced with their detail.
+    HangingHarness hang(100);
+    RecordingTracer timeouts;
+    hang.core.set_tracer(&timeouts);
+    ok = expect(hang.events.try_push(text_event(2, "x")) && hang.reach_inference(0), "waits") &&
+         ok;
+    hang.core.tick(100);
+    ok = expect(timeouts.count >= 2 &&
+                    timeouts.events[timeouts.count - 2].outcome == TraceOutcome::timed_out &&
+                    timeouts.events[timeouts.count - 2].state == AgentState::waiting_inference &&
+                    timeouts.events[timeouts.count - 1].kind == TraceKind::turn_failed &&
+                    timeouts.details[timeouts.count - 1].equals("inference timed out"),
+                "a timeout traces the expired wait and the failed turn") && ok;
+
+    // Approval and its cancellation.
+    linux_port::StaticToolPolicy policy;
+    policy.set("echo", ToolVerdict::ask);
+    LoopHarness<CountingTools> ask(AgentLimits{}, 0, &policy);
+    RecordingTracer approvals;
+    ask.core.set_tracer(&approvals);
+    ask.engine.push_tool("x", 0);
+    ok = expect(ask.events.try_push(text_event(3, "x")), "queue accepts") && ok;
+    for (int i = 0; i < 8 && ask.core.state() != AgentState::waiting_approval; ++i) {
+        ask.core.tick(0);
+    }
+    ok = expect(ask.core.cancel_turn(), "cancel the pending approval") && ok;
+    const std::string seq = approvals.sequence();
+    ok = expect(seq.find("approval_requested approval_resolved=cancelled turn_failed") !=
+                        std::string::npos &&
+                    seq.find("wait_started:approval") == std::string::npos,
+                "an approval is traced as requested and resolved, not as a backend wait") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -2585,6 +2678,7 @@ int main() {
     ok = test_realtime_interruption_keeps_heard_text() && ok;
     ok = test_keyword_tool_selector() && ok;
     ok = test_tool_selection_in_core() && ok;
+    ok = test_tracer() && ok;
     if (!ok) {
         return 1;
     }

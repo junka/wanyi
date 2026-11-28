@@ -746,6 +746,33 @@ void LoopbackNetworkClient::cancel(RequestId id) noexcept { release_slot(pending
 
 void DemoToolExecutor::cancel(RequestId id) noexcept { release_slot(pending_, id); }
 
+void StreamTracer::on_trace(const TraceEvent& event) noexcept {
+    stream_ << "trace " << to_string(event.kind) << " event=" << event.event_id
+            << " task=" << event.task_id;
+    if (event.state != AgentState::idle) {
+        stream_ << " state=" << to_string(event.state) << " request=" << event.request_id;
+    }
+    if (event.outcome != TraceOutcome::none) {
+        stream_ << " outcome=" << to_string(event.outcome);
+    }
+    if (event.tool != nullptr) {
+        stream_ << " tool=" << event.tool->c_str();
+    }
+    if (event.kind == TraceKind::tool_step) {
+        stream_ << (event.failed ? " failed" : " ok");
+    }
+    if (event.kind == TraceKind::approval_resolved) {
+        stream_ << (event.approved ? " approved" : " denied");
+    }
+    if (event.clock_valid) {
+        stream_ << " t=" << event.now_ms << "ms";
+    }
+    if (event.detail != nullptr) {
+        stream_ << " detail=\"" << event.detail << '"';
+    }
+    stream_ << '\n';
+}
+
 bool StreamOutput::publish(const AgentResponse& response) noexcept {
     const char* label = response.kind == ResponseKind::approval_request ? "approval"
                         : response.is_error                              ? "error"
