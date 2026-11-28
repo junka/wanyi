@@ -1,1 +1,20 @@
+# Build trees (build/, build-strict/, build-core/, ...) and CMake's in-source
+# leftovers when a tree is accidentally configured at the root.
 /build*/
+/CMakeFiles/
+/CMakeCache.txt
+/compile_commands.json
+/.cache/
+
+# Local databases written by the demo (--db) and SQLite side files.
+*.db
+*.db-wal
+*.db-shm
+
+# Exported patch series (git format-patch) kept locally, not tracked.
+/*.patch
+
+# macOS / editor junk.
+.DS_Store
+.vscode/
+.idea/

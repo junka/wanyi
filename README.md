@@ -93,6 +93,18 @@ ctest --test-dir build --output-on-failure
 ./build/agent_linux_demo
 ```
 
+`CMakePresets.json` (CMake >= 3.21) wraps the usual configurations:
+
+```sh
+cmake --preset dev       && cmake --build --preset dev       && ctest --preset dev
+cmake --preset strict    && cmake --build --preset strict    && ctest --preset strict
+cmake --preset core-only && cmake --build --preset core-only && ctest --preset core-only
+```
+
+`dev` is Debug with ASan/UBSan in `build/`, `strict` is Release with
+`-Werror` in `build-strict/` (the gate each commit passes), and `core-only`
+builds without libcurl or SQLite. Code style is in `.clang-format`.
+
 Commands:
 
 - Ordinary text continues the active task.

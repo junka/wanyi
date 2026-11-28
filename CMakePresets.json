@@ -1,0 +1,74 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "Dev (Debug, ASan + UBSan, all adapters)",
+      "description": "Debug build in build/ with address and undefined-behaviour sanitizers. Builds the Claude adapter and the SQLite store when libcurl and SQLite are found. The live Claude e2e test skips (exit 77) without ANTHROPIC_API_KEY.",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-Wall -Wextra -fsanitize=address,undefined",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "AGENT_BUILD_LINUX_DEMO": "ON",
+        "AGENT_BUILD_TESTS": "ON",
+        "AGENT_WITH_CLAUDE": "ON",
+        "AGENT_WITH_SQLITE": "ON"
+      }
+    },
+    {
+      "name": "strict",
+      "displayName": "Strict (Release, -Werror)",
+      "description": "Release build in build-strict/ with warnings as errors, the gate every commit passes.",
+      "binaryDir": "${sourceDir}/build-strict",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_FLAGS": "-Wall -Wextra -Wpedantic -Werror",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "AGENT_BUILD_LINUX_DEMO": "ON",
+        "AGENT_BUILD_TESTS": "ON",
+        "AGENT_WITH_CLAUDE": "ON",
+        "AGENT_WITH_SQLITE": "ON"
+      }
+    },
+    {
+      "name": "core-only",
+      "displayName": "Core only (no libcurl / SQLite)",
+      "description": "The dependency-free core, Linux adapters, demo and tests; what a port without libcurl or SQLite builds.",
+      "binaryDir": "${sourceDir}/build-core",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-Wall -Wextra -Werror",
+        "AGENT_WITH_CLAUDE": "OFF",
+        "AGENT_WITH_SQLITE": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev", "configurePreset": "dev", "jobs": 8 },
+    { "name": "strict", "configurePreset": "strict", "jobs": 8 },
+    { "name": "core-only", "configurePreset": "core-only", "jobs": 8 }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "strict",
+      "configurePreset": "strict",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "core-only",
+      "configurePreset": "core-only",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
