@@ -12,6 +12,8 @@ enum class AgentState : std::uint8_t {
     waiting_inference,
     waiting_network,
     waiting_tool,
+    // A tool call needs a person's confirmation (no backend in flight).
+    waiting_approval,
 };
 
 enum class TickResult : std::uint8_t {
@@ -27,6 +29,9 @@ enum class TickResult : std::uint8_t {
 // out because it has no clock.
 struct AgentTimeouts {
     std::uint32_t wait_timeout_ms = 0;
+    // How long a tool approval may wait for a person; 0 waits forever. Expiry
+    // counts as a denial. Also measured with the tick(now_ms) clock.
+    std::uint32_t approval_timeout_ms = 0;
 };
 
 // Bound the model-driven tool loop. After each tool result the core asks the
@@ -52,7 +57,8 @@ public:
               ISystemToolExecutor* tools,
               ContextBudget context_budget = {},
               AgentTimeouts timeouts = {},
-              AgentLimits limits = {}) noexcept;
+              AgentLimits limits = {},
+              IToolPolicy* tool_policy = nullptr) noexcept;
 
     // Advance without a clock; backend waits never time out.
     TickResult tick() noexcept;
@@ -64,6 +70,14 @@ public:
     // an error response for the event, and return to idle. Returns false when
     // the core is already idle. Must not be called concurrently with tick().
     bool cancel_turn() noexcept;
+    // Answer a pending approval_request. Approved runs the tool; denied
+    // reports it to the model as a failed step (or fails a rule-engine turn).
+    // Returns false when no approval is pending. Same thread as tick().
+    bool resolve_approval(bool approved) noexcept;
+    // The tool call awaiting approval, or nullptr.
+    const ToolRequest* pending_approval() const noexcept {
+        return state_ == AgentState::waiting_approval ? &pending_tool_ : nullptr;
+    }
     bool restore_task(TaskId id) noexcept;
     // Re-adopt the task the store marks active (call once at startup).
     bool restore_active_task() noexcept;
@@ -79,7 +93,10 @@ public:
 private:
     TickResult advance() noexcept;
     TickResult enter_wait(AgentState state) noexcept;
-    bool wait_expired() noexcept;
+    bool wait_expired(std::uint32_t limit_ms) noexcept;
+    TickResult submit_tool() noexcept;
+    TickResult reject_tool(const char* reason) noexcept;
+    TickResult request_approval() noexcept;
     TickResult on_pending(const char* timeout_message) noexcept;
     TickResult on_tool_result(PollStatus status, const Text& result) noexcept;
     void cancel_backend() noexcept;
@@ -106,6 +123,7 @@ private:
     ContextBudget context_budget_;
     AgentTimeouts timeouts_;
     AgentLimits limits_;
+    IToolPolicy* tool_policy_;
 
     AgentState state_ = AgentState::idle;
     AgentEvent current_event_;
@@ -114,6 +132,7 @@ private:
     // The in-flight tool call came from the model (loop back to inference)
     // rather than from the rule engine (its result is the reply).
     bool tool_from_model_ = false;
+    ToolRequest pending_tool_;
     RequestId task_route_id_ = 0;
     RequestId compression_id_ = 0;
     RequestId request_id_ = 0;

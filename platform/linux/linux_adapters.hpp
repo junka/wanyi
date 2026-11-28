@@ -194,6 +194,28 @@ private:
     RequestId next_id_ = 0;
 };
 
+// Fixed table of per-tool verdicts; tools not listed get the fallback, which
+// defaults to deny so a new tool is never runnable by accident.
+class StaticToolPolicy final : public IToolPolicy {
+public:
+    static constexpr std::size_t kCapacity = 8;
+
+    explicit StaticToolPolicy(ToolVerdict fallback = ToolVerdict::deny) noexcept
+        : fallback_(fallback) {}
+    // Add or replace a rule; false when the table is full or the name too long.
+    bool set(const char* name, ToolVerdict verdict) noexcept;
+    ToolVerdict check(const ToolRequest& request, ToolOrigin origin) noexcept override;
+
+private:
+    struct Rule {
+        ToolName name;
+        ToolVerdict verdict = ToolVerdict::deny;
+    };
+    std::array<Rule, kCapacity> rules_{};
+    std::size_t count_ = 0;
+    ToolVerdict fallback_;
+};
+
 class StreamOutput final : public IAgentOutput {
 public:
     explicit StreamOutput(std::ostream& stream) noexcept : stream_(stream) {}

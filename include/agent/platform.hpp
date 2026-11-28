@@ -141,6 +141,28 @@ public:
     virtual void cancel(RequestId id) noexcept { (void)id; }
 };
 
+enum class ToolVerdict : std::uint8_t {
+    allow,
+    deny,
+    // Run only after a person confirms (AgentCore::resolve_approval).
+    ask,
+};
+
+enum class ToolOrigin : std::uint8_t {
+    model,     // The inference backend chose the call.
+    rule,      // The rule engine dispatched it without inference.
+    realtime,  // A realtime session asked for it (cannot pause for approval).
+};
+
+// Gate checked before every tool call. Must be synchronous and bounded: a
+// local rule table, not a network round trip. Deny always wins; there is no
+// way for a model, rule or session to bypass the verdict.
+class IToolPolicy {
+public:
+    virtual ~IToolPolicy() = default;
+    virtual ToolVerdict check(const ToolRequest& request, ToolOrigin origin) noexcept = 0;
+};
+
 class IRuleEngine {
 public:
     virtual ~IRuleEngine() = default;

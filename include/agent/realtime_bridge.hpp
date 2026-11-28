@@ -92,6 +92,10 @@ public:
     // Whether realtime transcripts and replies may enter the cloud backup.
     // Defaults to local_only, like every other policy field.
     void set_sync_scope(SyncScope scope) noexcept { sync_ = scope; }
+    // Gate tool calls with the same policy as AgentCore (nullptr allows all).
+    // A realtime turn cannot pause for a person, so ask is treated as deny:
+    // the session gets "tool needs approval" and the tool does not run.
+    void set_tool_policy(IToolPolicy* policy) noexcept { tool_policy_ = policy; }
 
     // Diagnostics for tests and metrics.
     std::size_t transcripts_recorded() const noexcept { return transcripts_recorded_; }
@@ -102,6 +106,7 @@ public:
     bool tool_pending() const noexcept { return tool_pending_; }
     std::size_t route_timeouts() const noexcept { return route_timeouts_; }
     std::size_t tool_timeouts() const noexcept { return tool_timeouts_; }
+    std::size_t tool_calls_denied() const noexcept { return tool_calls_denied_; }
     TaskId bound_task() const noexcept { return bound_task_; }
     bool last_error() const noexcept { return last_error_; }
 
@@ -168,6 +173,8 @@ private:
     std::uint32_t wait_timeout_ms_ = 0;
     std::size_t route_timeouts_ = 0;
     std::size_t tool_timeouts_ = 0;
+    std::size_t tool_calls_denied_ = 0;
+    IToolPolicy* tool_policy_ = nullptr;
 
     TaskId bound_task_ = 0;
     std::uint64_t wall_ms_ = 0;  // set by pump(); stamps persisted records

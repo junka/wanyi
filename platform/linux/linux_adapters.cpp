@@ -604,6 +604,34 @@ PollStatus LoopbackNetworkClient::poll(RequestId id, Text& response) noexcept {
     return PollStatus::ready;
 }
 
+bool StaticToolPolicy::set(const char* name, ToolVerdict verdict) noexcept {
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (rules_[i].name.equals(name)) {
+            rules_[i].verdict = verdict;
+            return true;
+        }
+    }
+    if (count_ == rules_.size()) {
+        return false;
+    }
+    Rule rule;
+    if (!rule.name.assign(name)) {
+        return false;
+    }
+    rule.verdict = verdict;
+    rules_[count_++] = rule;
+    return true;
+}
+
+ToolVerdict StaticToolPolicy::check(const ToolRequest& request, ToolOrigin) noexcept {
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (rules_[i].name.equals(request.name.c_str())) {
+            return rules_[i].verdict;
+        }
+    }
+    return fallback_;
+}
+
 bool DemoToolExecutor::submit(const ToolRequest& request, RequestId& id) noexcept {
     if (!request.name.equals("echo") && !request.name.equals("sensor_alert")) {
         return false;
@@ -653,7 +681,10 @@ void LoopbackNetworkClient::cancel(RequestId id) noexcept { release_slot(pending
 void DemoToolExecutor::cancel(RequestId id) noexcept { release_slot(pending_, id); }
 
 bool StreamOutput::publish(const AgentResponse& response) noexcept {
-    stream_ << (response.is_error ? "error" : "agent") << "[task:" << response.task_id
+    const char* label = response.kind == ResponseKind::approval_request ? "approval"
+                        : response.is_error                              ? "error"
+                                                                         : "agent";
+    stream_ << label << "[task:" << response.task_id
             << ",event:" << response.event_id << "]: " << response.text.c_str() << '\n';
     return stream_.good();
 }

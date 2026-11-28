@@ -1675,10 +1675,13 @@ struct LoopHarness {
     CapturingOutput output;
     agent::AgentCore core;
 
-    explicit LoopHarness(agent::AgentLimits limits = {}, std::uint32_t timeout_ms = 0)
+    explicit LoopHarness(agent::AgentLimits limits = {},
+                         std::uint32_t timeout_ms = 0,
+                         agent::IToolPolicy* policy = nullptr,
+                         std::uint32_t approval_timeout_ms = 0)
         : core(events, store, router, store, counter, &compressor, rules, output,
                &engine, &network, &tools, agent::ContextBudget{},
-               agent::AgentTimeouts{timeout_ms}, limits) {}
+               agent::AgentTimeouts{timeout_ms, approval_timeout_ms}, limits, policy) {}
 
     // Tick with a clock until the core is idle again (or give up).
     bool run(std::uint32_t now_ms = 0) {
@@ -1822,6 +1825,166 @@ bool test_tool_failures_reach_the_model() {
     return ok;
 }
 
+
+// Demo executor that counts submissions, to prove a gated tool never ran.
+struct CountingTools final : agent::ISystemToolExecutor {
+    bool submit(const agent::ToolRequest& request, agent::RequestId& id) noexcept override {
+        ++submits;
+        return inner.submit(request, id);
+    }
+    agent::PollStatus poll(agent::RequestId id, agent::Text& result) noexcept override {
+        return inner.poll(id, result);
+    }
+    void cancel(agent::RequestId id) noexcept override { inner.cancel(id); }
+    agent::linux_port::DemoToolExecutor inner;
+    int submits = 0;
+};
+
+bool test_tool_policy_deny_and_allow() {
+    using namespace agent;
+
+    linux_port::StaticToolPolicy policy;  // unlisted tools are denied
+    LoopHarness<CountingTools> h(AgentLimits{}, 0, &policy);
+    h.engine.push_tool("unlock", 0);
+    h.engine.push_reply("I am not allowed to do that");
+    bool ok = expect(h.events.try_push(text_event(1, "open the door")) && h.run(),
+                     "denied turn returns to idle");
+    ok = expect(h.tools.submits == 0, "a denied tool never reaches the executor") && ok;
+    ok = expect(h.engine.request_count == 2 &&
+                    h.engine.requests[1].steps.items[0].failed &&
+                    h.engine.requests[1].steps.items[0].result.equals("tool denied by policy"),
+                "the model learns the call was denied") && ok;
+    ok = expect(h.output.count() == 1 && !h.output.at(0).is_error &&
+                    h.output.at(0).text.equals("I am not allowed to do that"),
+                "the model explains the denial") && ok;
+
+    ok = expect(policy.set("echo", ToolVerdict::allow), "rule added") && ok;
+    h.engine.push_tool("now allowed", 0);
+    h.engine.push_reply("done");
+    ok = expect(h.events.try_push(text_event(2, "echo")) && h.run() && h.tools.submits == 1 &&
+                    h.engine.requests[3].steps.items[0].result.equals("tool: now allowed"),
+                "an allowed tool runs") && ok;
+
+    // A rule-engine tool call has no model to report to: denial fails the turn.
+    linux_port::StaticToolPolicy deny_all;
+    LoopHarness<CountingTools> rule(AgentLimits{}, 0, &deny_all);
+    AgentEvent threshold;
+    threshold.id = 3;
+    threshold.kind = EventKind::sensor;
+    threshold.sensor = SensorCode::threshold;
+    threshold.text.assign("temperature=91");
+    ok = expect(rule.events.try_push(threshold), "queue accepts sensor event") && ok;
+    rule.run();
+    ok = expect(rule.tools.submits == 0 && rule.output.count() == 1 &&
+                    rule.output.at(0).is_error &&
+                    rule.output.at(0).text.equals("tool denied by policy"),
+                "a denied rule-engine tool fails the turn without running") && ok;
+    return ok;
+}
+
+bool test_tool_approval() {
+    using namespace agent;
+
+    linux_port::StaticToolPolicy policy;
+    policy.set("echo", ToolVerdict::ask);
+    LoopHarness<CountingTools> h(AgentLimits{}, 0, &policy, 500);
+    bool ok = expect(!h.core.resolve_approval(true) && h.core.pending_approval() == nullptr,
+                     "nothing to approve while idle");
+
+    // Approved: the tool runs and the model continues.
+    h.engine.push_tool("lamp on", 0);
+    h.engine.push_reply("the lamp is on");
+    ok = expect(h.events.try_push(text_event(1, "turn on the lamp")), "queue accepts") && ok;
+    for (int i = 0; i < 8 && h.core.state() != AgentState::waiting_approval; ++i) {
+        h.core.tick(1000);
+    }
+    ok = expect(h.core.state() == AgentState::waiting_approval && h.tools.submits == 0,
+                "the turn pauses before running the tool") && ok;
+    ok = expect(h.output.count() == 1 &&
+                    h.output.at(0).kind == ResponseKind::approval_request &&
+                    !h.output.at(0).is_error && h.output.at(0).event_id == 1 &&
+                    h.output.at(0).text.equals("echo: lamp on"),
+                "an approval request names the tool and its arguments") && ok;
+    ok = expect(h.core.pending_approval() != nullptr &&
+                    h.core.pending_approval()->args.equals("lamp on"),
+                "the pending call is inspectable") && ok;
+    ok = expect(h.core.tick(1499) == TickResult::waiting, "approval keeps waiting") && ok;
+    ok = expect(h.core.resolve_approval(true) && !h.core.resolve_approval(true),
+                "approval resolves once") && ok;
+    ok = expect(h.run(1499) && h.tools.submits == 1 &&
+                    h.engine.requests[1].steps.items[0].result.equals("tool: lamp on") &&
+                    h.output.count() == 2 && h.output.at(1).kind == ResponseKind::reply &&
+                    h.output.at(1).text.equals("the lamp is on"),
+                "an approved tool runs and the model replies") && ok;
+
+    // Denied by the person: the tool never runs; the model is told.
+    h.engine.push_tool("door", 0);
+    h.engine.push_reply("ok, leaving it");
+    ok = expect(h.events.try_push(text_event(2, "unlock")), "queue accepts") && ok;
+    for (int i = 0; i < 8 && h.core.state() != AgentState::waiting_approval; ++i) {
+        h.core.tick(2000);
+    }
+    ok = expect(h.core.resolve_approval(false) && h.run(2000) && h.tools.submits == 1 &&
+                    h.engine.requests[3].steps.items[0].result.equals("tool denied by user") &&
+                    h.output.at(h.output.count() - 1).text.equals("ok, leaving it"),
+                "a denied approval reaches the model as a failed step") && ok;
+
+    // Nobody answers: expiry counts as a denial.
+    h.engine.push_tool("late", 0);
+    h.engine.push_reply("no answer, skipped");
+    ok = expect(h.events.try_push(text_event(3, "late")), "queue accepts") && ok;
+    for (int i = 0; i < 8 && h.core.state() != AgentState::waiting_approval; ++i) {
+        h.core.tick(3000);
+    }
+    ok = expect(h.core.tick(3499) == TickResult::waiting && h.core.tick(3500) != TickResult::waiting,
+                "approval expires at the limit") && ok;
+    ok = expect(h.run(3500) && h.tools.submits == 1 &&
+                    h.engine.requests[5].steps.items[0].result.equals("tool approval timed out"),
+                "an expired approval is a denial") && ok;
+
+    // Cancelling the turn abandons the approval.
+    h.engine.push_tool("x", 0);
+    ok = expect(h.events.try_push(text_event(4, "x")), "queue accepts") && ok;
+    for (int i = 0; i < 8 && h.core.state() != AgentState::waiting_approval; ++i) {
+        h.core.tick(4000);
+    }
+    ok = expect(h.core.cancel_turn() && h.core.state() == AgentState::idle &&
+                    !h.core.resolve_approval(true) && h.tools.submits == 1 &&
+                    h.output.at(h.output.count() - 1).text.equals("turn cancelled"),
+                "cancel_turn drops a pending approval without running the tool") && ok;
+    return ok;
+}
+
+bool test_realtime_bridge_tool_policy() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+    StubTaskRouter router;
+    CountingTools tools;
+    LoopbackRealtimeSession session;
+    RealtimeAgentBridge bridge(session, tasks, router, store, &tools, nullptr);
+    StaticToolPolicy policy;
+    policy.set("echo", ToolVerdict::ask);
+    bridge.set_tool_policy(&policy);
+
+    bool ok = expect(open_bridge_session(session, 95), "policy session opens");
+    RealtimeCallId call_id = 0;
+    Text result;
+    ok = expect(inject(session, RealtimeEventKind::tool_call, "x") && bridge.pump(95, 1, 0) &&
+                    session.take_tool_result(call_id, result) &&
+                    result.equals("tool needs approval") && tools.submits == 0 &&
+                    bridge.tool_calls_denied() == 1 && !bridge.tool_pending(),
+                "ask is refused on a realtime turn, which cannot pause") && ok;
+    policy.set("echo", ToolVerdict::deny);
+    ok = expect(inject(session, RealtimeEventKind::tool_call, "y") && bridge.pump(95, 1, 0) &&
+                    session.take_tool_result(call_id, result) &&
+                    result.equals("tool denied by policy") && tools.submits == 0,
+                "deny answers the realtime call without running the tool") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -1847,6 +2010,9 @@ int main() {
     ok = test_tool_results_loop_back_to_the_model() && ok;
     ok = test_tool_step_limit() && ok;
     ok = test_tool_failures_reach_the_model() && ok;
+    ok = test_tool_policy_deny_and_allow() && ok;
+    ok = test_tool_approval() && ok;
+    ok = test_realtime_bridge_tool_policy() && ok;
     if (!ok) {
         return 1;
     }

@@ -406,6 +406,20 @@ bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event,
     ToolRequest request;
     request.name = event.tool_name;
     request.args = event.tool_args;
+    const ToolVerdict verdict = tool_policy_ == nullptr
+                                    ? ToolVerdict::allow
+                                    : tool_policy_->check(request, ToolOrigin::realtime);
+    if (verdict != ToolVerdict::allow) {
+        // Answer the call so the realtime response can still complete.
+        tool_session_ = event.session_id;
+        tool_turn_ = event.turn_id;
+        tool_call_ = event.call_id;
+        ++tool_calls_denied_;
+        Text refused;
+        refused.assign(verdict == ToolVerdict::ask ? "tool needs approval"
+                                                   : "tool denied by policy");
+        return return_tool_result(refused);
+    }
     if (!tools_->submit(request, tool_request_)) {
         last_error_ = true;
         return false;

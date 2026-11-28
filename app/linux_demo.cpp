@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
     using namespace agent::linux_port;
 
     bool use_claude = false;
+    bool confirm_tools = false;
     const char* db_path = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc &&
@@ -30,8 +31,11 @@ int main(int argc, char** argv) {
             ++i;
         } else if (std::strcmp(argv[i], "--db") == 0 && i + 1 < argc) {
             db_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--confirm-tools") == 0) {
+            confirm_tools = true;
         } else {
-            std::cerr << "usage: " << argv[0] << " [--backend claude] [--db <path>]\n";
+            std::cerr << "usage: " << argv[0]
+                      << " [--backend claude] [--db <path>] [--confirm-tools]\n";
             return 2;
         }
     }
@@ -95,6 +99,10 @@ int main(int argc, char** argv) {
 #endif
     LoopbackNetworkClient network;
     DemoToolExecutor tools;
+    // Only the demo's own tools may run; --confirm-tools asks before echo.
+    StaticToolPolicy tool_policy;
+    tool_policy.set("echo", confirm_tools ? ToolVerdict::ask : ToolVerdict::allow);
+    tool_policy.set("sensor_alert", ToolVerdict::allow);
     StreamOutput output(std::cout);
     ContextBudget budget;
     budget.max_tokens = 192;
@@ -110,7 +118,9 @@ int main(int argc, char** argv) {
                    &network,
                    &tools,
                    budget,
-                   AgentTimeouts{wait_timeout_ms});
+                   AgentTimeouts{wait_timeout_ms, 0},
+                   AgentLimits{},
+                   &tool_policy);
     const auto start = std::chrono::steady_clock::now();
     const auto now_ms = [&start]() {
         return static_cast<std::uint32_t>(
@@ -206,6 +216,15 @@ int main(int argc, char** argv) {
             const TickResult result = core.tick(now_ms());
             if (result == TickResult::idle) {
                 break;
+            }
+            if (core.pending_approval() != nullptr) {
+                std::string answer;
+                std::cout << "approve? [y/N] ";
+                if (!std::getline(std::cin, answer)) {
+                    answer.clear();
+                }
+                core.resolve_approval(answer == "y" || answer == "yes");
+                continue;
             }
             if (result == TickResult::waiting) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));

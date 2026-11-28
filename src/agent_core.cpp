@@ -36,6 +36,10 @@ constexpr const char* kTurnCancelled = "turn cancelled";
 constexpr const char* kToolStepLimit = "tool step limit reached";
 constexpr const char* kToolResultFailed = "tool failed";
 constexpr const char* kToolResultTimedOut = "tool timed out";
+constexpr const char* kToolDeniedByPolicy = "tool denied by policy";
+constexpr const char* kToolDeniedByUser = "tool denied by user";
+constexpr const char* kApprovalTimedOut = "tool approval timed out";
+constexpr const char* kApprovalPublishFailed = "approval request could not be published";
 
 std::uint32_t percent_of(std::uint32_t value, std::uint8_t percent) noexcept {
     return static_cast<std::uint32_t>(
@@ -83,7 +87,8 @@ AgentCore::AgentCore(IEventQueue& events,
                      ISystemToolExecutor* tools,
                      ContextBudget context_budget,
                      AgentTimeouts timeouts,
-                     AgentLimits limits) noexcept
+                     AgentLimits limits,
+                     IToolPolicy* tool_policy) noexcept
     : events_(events),
       task_router_(task_router),
       memory_(memory),
@@ -97,7 +102,8 @@ AgentCore::AgentCore(IEventQueue& events,
       tasks_(task_store),
       context_budget_(context_budget),
       timeouts_(timeouts),
-      limits_(limits) {
+      limits_(limits),
+      tool_policy_(tool_policy) {
     if (limits_.max_tool_steps > kToolStepCapacity) {
         limits_.max_tool_steps = static_cast<std::uint8_t>(kToolStepCapacity);
     }
@@ -147,8 +153,8 @@ TickResult AgentCore::enter_wait(AgentState state) noexcept {
     return TickResult::progress;
 }
 
-bool AgentCore::wait_expired() noexcept {
-    if (!clock_valid_ || timeouts_.wait_timeout_ms == 0) {
+bool AgentCore::wait_expired(std::uint32_t limit_ms) noexcept {
+    if (!clock_valid_ || limit_ms == 0) {
         return false;
     }
     if (!wait_started_valid_) {
@@ -158,11 +164,11 @@ bool AgentCore::wait_expired() noexcept {
         return false;
     }
     const std::uint32_t elapsed = now_ms_ - wait_started_ms_;
-    return elapsed >= timeouts_.wait_timeout_ms;
+    return elapsed >= limit_ms;
 }
 
 TickResult AgentCore::on_pending(const char* timeout_message) noexcept {
-    if (!wait_expired()) {
+    if (!wait_expired(timeouts_.wait_timeout_ms)) {
         return TickResult::waiting;
     }
     cancel_backend();
@@ -186,6 +192,7 @@ void AgentCore::cancel_backend() noexcept {
         case AgentState::waiting_tool:
             tools_->cancel(request_id_);
             break;
+        case AgentState::waiting_approval:
         case AgentState::idle:
             break;
     }
@@ -255,6 +262,14 @@ TickResult AgentCore::advance() noexcept {
         return dispatch(decision);
     }
 
+    if (state_ == AgentState::waiting_approval) {
+        if (!wait_expired(timeouts_.approval_timeout_ms)) {
+            return TickResult::waiting;
+        }
+        state_ = AgentState::idle;
+        return reject_tool(kApprovalTimedOut);
+    }
+
     if (state_ == AgentState::waiting_network) {
         Text response;
         const PollStatus status = network_->poll(request_id_, response);
@@ -274,7 +289,7 @@ TickResult AgentCore::advance() noexcept {
         if (!tool_from_model_) {
             return on_pending(kToolTimedOut);
         }
-        if (!wait_expired()) {
+        if (!wait_expired(timeouts_.wait_timeout_ms)) {
             return TickResult::waiting;
         }
         // The model gets an explicit failed result and may try something else.
@@ -472,16 +487,71 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
             step.args = decision.tool_args;
             step.continuation = decision.continuation;
         }
-        ToolRequest request;
-        request.name = decision.tool_name;
-        request.args = decision.tool_args;
-        if (!tools_->submit(request, request_id_)) {
-            return fail(kToolSubmitFailed);
+        pending_tool_ = ToolRequest{};
+        pending_tool_.name = decision.tool_name;
+        pending_tool_.args = decision.tool_args;
+        const ToolVerdict verdict =
+            tool_policy_ == nullptr
+                ? ToolVerdict::allow
+                : tool_policy_->check(pending_tool_, tool_from_model_ ? ToolOrigin::model
+                                                                      : ToolOrigin::rule);
+        if (verdict == ToolVerdict::allow) {
+            return submit_tool();
         }
-        return enter_wait(AgentState::waiting_tool);
+        if (verdict == ToolVerdict::ask) {
+            return request_approval();
+        }
+        return reject_tool(kToolDeniedByPolicy);
     }
 
     return fail("invalid agent decision");
+}
+
+TickResult AgentCore::submit_tool() noexcept {
+    if (!tools_->submit(pending_tool_, request_id_)) {
+        return fail(kToolSubmitFailed);
+    }
+    return enter_wait(AgentState::waiting_tool);
+}
+
+TickResult AgentCore::reject_tool(const char* reason) noexcept {
+    if (!tool_from_model_) {
+        return fail(reason);
+    }
+    Text result;
+    result.assign(reason);
+    return on_tool_result(PollStatus::failed, result);
+}
+
+TickResult AgentCore::request_approval() noexcept {
+    AgentResponse response;
+    response.event_id = current_event_.id;
+    response.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
+    response.kind = ResponseKind::approval_request;
+    // "name: args", or just the name when the pair does not fit Text; the
+    // full call stays available through pending_approval().
+    Text& text = response.text;
+    if (!text.assign(pending_tool_.name.c_str()) || !text.append(": ") ||
+        !text.append(pending_tool_.args.c_str(), pending_tool_.args.size())) {
+        text.assign(pending_tool_.name.c_str());
+    }
+    if (!output_.publish(response)) {
+        return fail(kApprovalPublishFailed);
+    }
+    return enter_wait(AgentState::waiting_approval);
+}
+
+bool AgentCore::resolve_approval(bool approved) noexcept {
+    if (state_ != AgentState::waiting_approval) {
+        return false;
+    }
+    state_ = AgentState::idle;
+    if (approved) {
+        submit_tool();
+    } else {
+        reject_tool(kToolDeniedByUser);
+    }
+    return true;
 }
 
 TickResult AgentCore::finish(const Text& text, bool is_error) noexcept {

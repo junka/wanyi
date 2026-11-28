@@ -69,6 +69,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 | `waiting_inference` | 等待本地/云端推理决策 | 直接回复、调用工具或委派网络 |
 | `waiting_tool` | 等待系统工具结果 | 模型发起的调用：结果作为工具步骤交回推理；规则发起的调用：结果即回复，结束本轮 |
 | `waiting_network` | 等待远端处理结果 | 结束本轮并写入任务记忆 |
+| `waiting_approval` | 工具调用等待人工确认（无后端在途） | 批准则执行工具；拒绝或超时则作为失败步骤交回模型 |
 
 同步流转概览：
 
@@ -92,7 +93,19 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - **请求只追加**：同一轮的每次推理都带着相同的事件、任务快照和记忆，只是 `steps` 变长。这让后端可以把历史构造成只追加的对话（Claude 的 thinking 块校验与提示缓存都依赖这一点）。
 - **续接句柄**：`AgentDecision::continuation` 是后端自定义的不透明句柄，核心原样放回对应 `ToolStep`。Claude 适配器用它找回自己记录的 assistant 原始内容（含 thinking 块），下一步原样回放并附上 `tool_result`；记录已被淘汰时 `submit` 失败，不会回放被改动过的历史。
 - **步骤不入记忆**：工具步骤是本轮的临时状态，结束后丢弃；任务记忆只写用户输入和最终回复。
+- **工具审批**：见下一节。
 - **token 预算**：`ITokenCounter` 只在第一次推理前统计上下文，不包含工具步骤。`ContextBudget::max_tokens` 需要为最多 `kToolStepCapacity` 个步骤（每步约 名称 32 + 参数 128 + 结果 192 字节）预留空间。
+
+### 工具审批
+
+每次工具调用执行前，核心先问可选的 `IToolPolicy::check(request, origin)`，得到 `allow`、`deny` 或 `ask`（未注入策略时全部允许）。策略必须同步且有界，例如本地规则表，不能是网络往返。Linux 的 `StaticToolPolicy` 按工具名查表，未列出的工具默认拒绝。
+
+- `deny`：工具不执行。模型发起的调用以失败步骤 `"tool denied by policy"` 交回模型；规则引擎发起的调用直接让本轮失败。
+- `ask`：核心发布 `kind = ResponseKind::approval_request` 的响应（文本为 `"<工具名>: <参数>"`，放不下时只放工具名；完整请求可通过 `pending_approval()` 读取），然后进入 `waiting_approval`，此时没有后端在途。平台拿到用户的回答后调用 `resolve_approval(true/false)`：批准就执行工具；拒绝就记为 `"tool denied by user"`，处理方式与 `deny` 相同。
+- 审批超时：`AgentTimeouts::approval_timeout_ms` 使用 `tick(now_ms)` 的时钟计时，到期按拒绝处理（`"tool approval timed out"`）；`0` 表示一直等。人工确认通常比后端等待长得多，所以它与 `wait_timeout_ms` 分开设置。
+- `cancel_turn()` 会放弃待审批的调用，工具不执行。
+- 掉电或重启：待审批状态和 turn 的其余状态一样只在内存中，重启后整轮丢失，工具不会执行。这是安全的默认行为；需要"重启后继续等审批"时，再把在途 turn 持久化。
+- 实时 bridge 可注入同一个策略，`ask` 在那里按拒绝处理，见 [realtime-api.md](realtime-api.md) 第 7 点。
 
 `TickResult` 的意义：
 

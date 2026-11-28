@@ -239,9 +239,18 @@ struct ToolRequest {
     ToolArgs args;
 };
 
+enum class ResponseKind : std::uint8_t {
+    // A reply, clarification or error for the event.
+    reply,
+    // The turn is paused until the platform calls
+    // AgentCore::resolve_approval(); text describes the tool call.
+    approval_request,
+};
+
 struct AgentResponse {
     std::uint32_t event_id = 0;
     TaskId task_id = 0;
+    ResponseKind kind = ResponseKind::reply;
     bool is_error = false;
     Text text;
 };

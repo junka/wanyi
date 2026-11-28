@@ -101,7 +101,8 @@ Commands:
 - `/archive <text>` opts that turn into exact archival.
 - `/recall <phrase>` searches the active task's archive.
 - `/important <text>` marks the input as protected and explicitly archiveable.
-- `tool:<text>` and `remote:<text>` exercise tool and network routes.
+- `tool:<text>` and `remote:<text>` exercise tool and network routes. Start
+  with `--confirm-tools` to be asked `approve? [y/N]` before the tool runs.
 - `/wake`, `/gesture`, and `/threshold <value>` exercise inference-free rules.
 
 The in-memory Linux store is bounded: at most eight task snapshots, twelve
