@@ -100,6 +100,34 @@ recent records and eight protected facts per task, and 32 archive records in
 total. It fails rather than silently evict protected facts or authorized
 archive records when those capacities are exhausted.
 
+## End-to-end with the Claude API
+
+`platform/claude/` holds a real `IInferenceEngine` over the Claude Messages
+API (raw HTTPS through libcurl's non-blocking multi interface; it builds only
+when CMake finds libcurl, and `agent_core` stays dependency-free). Local
+tools are offered to Claude as strict client tools: a `tool_use` answer
+becomes `call_tool`, text becomes `reply`. The model defaults to
+`claude-opus-5-5` at effort `medium` (override with `AGENT_CLAUDE_MODEL`), and
+server-side refusal fallback (`fallbacks: "default"`, beta
+`server-side-fallback-2026-07-01`) is enabled; set
+`ClaudeConfig::refusal_fallback = false` if your account lacks that beta.
+Replies longer than `Text` (191 bytes) are cut on a UTF-8 boundary and end
+with a visible `…`.
+
+```sh
+export ANTHROPIC_API_KEY=...              # never commit it
+cmake -S . -B build && cmake --build build -j
+ctest --test-dir build --output-on-failure            # offline; claude_e2e is skipped
+AGENT_E2E=1 ctest --test-dir build -L e2e --output-on-failure   # live, spends credits
+./build/agent_linux_demo --backend claude             # chat with the real model
+```
+
+`claude_adapter_tests` runs offline: JSON handling, request/response mapping,
+and the full libcurl path against a local fake HTTP server. `claude_e2e`
+drives `AgentCore` with the real API through four turns (protected fact,
+memory recall, a model-initiated `echo` tool call, a Chinese turn). Routing,
+token counting and compression remain the deterministic Linux adapters.
+
 ## Porting notes
 
 - **Android:** build `agent_core` with the NDK and implement the interfaces via

@@ -3,6 +3,7 @@ project(portable_agent_core VERSION 0.1.0 LANGUAGES CXX)
 
 option(AGENT_BUILD_LINUX_DEMO "Build the Linux service-side demo" ON)
 option(AGENT_BUILD_TESTS "Build the core tests" ON)
+option(AGENT_WITH_CLAUDE "Build the Claude API inference adapter (needs libcurl)" ON)
 
 add_library(agent_core
     src/agent_core.cpp
@@ -33,9 +34,31 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     endif()
 endif()
 
+if(AGENT_WITH_CLAUDE)
+    find_package(CURL)
+    if(CURL_FOUND)
+        add_library(agent_claude
+            platform/claude/claude_inference.cpp
+            platform/claude/mini_json.cpp
+        )
+        target_include_directories(agent_claude PUBLIC platform/claude)
+        target_link_libraries(agent_claude PUBLIC agent_core PRIVATE CURL::libcurl)
+        target_compile_features(agent_claude PUBLIC cxx_std_17)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(agent_claude PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+    else()
+        message(STATUS "libcurl not found; Claude adapter disabled")
+    endif()
+endif()
+
 if(AGENT_BUILD_LINUX_DEMO)
     add_executable(agent_linux_demo app/linux_demo.cpp)
     target_link_libraries(agent_linux_demo PRIVATE agent_linux)
+    if(TARGET agent_claude)
+        target_link_libraries(agent_linux_demo PRIVATE agent_claude)
+        target_compile_definitions(agent_linux_demo PRIVATE AGENT_HAVE_CLAUDE=1)
+    endif()
 endif()
 
 if(AGENT_BUILD_TESTS)
@@ -43,4 +66,18 @@ if(AGENT_BUILD_TESTS)
     add_executable(agent_core_tests tests/core_tests.cpp)
     target_link_libraries(agent_core_tests PRIVATE agent_linux)
     add_test(NAME agent_core_tests COMMAND agent_core_tests)
+
+    if(TARGET agent_claude AND (APPLE OR UNIX))
+        add_executable(claude_adapter_tests tests/claude_adapter_tests.cpp)
+        target_link_libraries(claude_adapter_tests PRIVATE agent_claude)
+        add_test(NAME claude_adapter_tests COMMAND claude_adapter_tests)
+
+        # Live API test: skipped (exit 77) unless ANTHROPIC_API_KEY and
+        # AGENT_E2E=1 are set. Run with: AGENT_E2E=1 ctest -L e2e
+        add_executable(claude_e2e tests/claude_e2e.cpp)
+        target_link_libraries(claude_e2e PRIVATE agent_claude agent_linux)
+        add_test(NAME claude_e2e COMMAND claude_e2e)
+        set_tests_properties(claude_e2e PROPERTIES
+            LABELS e2e SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
 endif()

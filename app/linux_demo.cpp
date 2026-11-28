@@ -1,14 +1,20 @@
 #include "agent/agent_core.hpp"
 #include "agent/basic_rules.hpp"
 #include "linux_adapters.hpp"
+#if defined(AGENT_HAVE_CLAUDE)
+#include "claude_inference.hpp"
+#endif
 
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 
-int main() {
+int main(int argc, char** argv) {
     using namespace agent;
     using namespace agent::linux_port;
 
@@ -18,7 +24,44 @@ int main() {
     ApproxTokenCounter token_counter;
     BoundedExtractiveCompressor compressor;
     BasicSensorRules rules;
-    StubInferenceEngine inference;
+    StubInferenceEngine stub_inference;
+    IInferenceEngine* inference = &stub_inference;
+    std::uint32_t wait_timeout_ms = 2000;
+    const bool use_claude =
+        argc == 3 && std::strcmp(argv[1], "--backend") == 0 &&
+        std::strcmp(argv[2], "claude") == 0;
+    if (argc != 1 && !use_claude) {
+        std::cerr << "usage: " << argv[0] << " [--backend claude]\n";
+        return 2;
+    }
+#if defined(AGENT_HAVE_CLAUDE)
+    std::unique_ptr<claude::ClaudeInferenceEngine> claude_inference;
+    if (use_claude) {
+        const char* key = std::getenv("ANTHROPIC_API_KEY");
+        if (key == nullptr || *key == '\0') {
+            std::cerr << "ANTHROPIC_API_KEY is not set\n";
+            return 2;
+        }
+        claude::ClaudeConfig config;
+        config.api_key = key;
+        if (const char* model = std::getenv("AGENT_CLAUDE_MODEL")) {
+            config.model = model;
+        }
+        // Matches DemoToolExecutor's allow-list.
+        config.tools.push_back({"echo",
+                                "Echo the given text back on the device screen.",
+                                "The exact text to echo."});
+        claude_inference = std::make_unique<claude::ClaudeInferenceEngine>(config);
+        inference = claude_inference.get();
+        wait_timeout_ms = 90000;
+        std::cout << "Using Claude backend (" << config.model << ")\n";
+    }
+#else
+    if (use_claude) {
+        std::cerr << "built without the Claude adapter (libcurl not found)\n";
+        return 2;
+    }
+#endif
     LoopbackNetworkClient network;
     DemoToolExecutor tools;
     StreamOutput output(std::cout);
@@ -32,11 +75,11 @@ int main() {
                    &compressor,
                    rules,
                    output,
-                   &inference,
+                   inference,
                    &network,
                    &tools,
                    budget,
-                   AgentTimeouts{2000});
+                   AgentTimeouts{wait_timeout_ms});
     const auto start = std::chrono::steady_clock::now();
     const auto now_ms = [&start]() {
         return static_cast<std::uint32_t>(
@@ -116,7 +159,14 @@ int main() {
         }
         // Drain until the core is idle. The core's wait timeout cancels a
         // stuck backend and publishes an error, so this loop always ends.
-        while (core.tick(now_ms()) != TickResult::idle) {
+        for (;;) {
+            const TickResult result = core.tick(now_ms());
+            if (result == TickResult::idle) {
+                break;
+            }
+            if (result == TickResult::waiting) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
         }
     }
     return 0;
