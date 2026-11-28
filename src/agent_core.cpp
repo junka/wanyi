@@ -37,6 +37,9 @@ constexpr const char* kToolStepLimit = "tool step limit reached";
 constexpr const char* kToolResultFailed = "tool failed";
 constexpr const char* kToolResultTimedOut = "tool timed out";
 constexpr const char* kToolDeniedByPolicy = "tool denied by policy";
+constexpr const char* kToolUnknown = "unknown tool";
+constexpr const char* kToolUserOnly = "tool not available to the model";
+constexpr const char* kToolCatalogFailed = "tool catalog unavailable";
 constexpr const char* kToolDeniedByUser = "tool denied by user";
 constexpr const char* kApprovalTimedOut = "tool approval timed out";
 constexpr const char* kApprovalPublishFailed = "approval request could not be published";
@@ -490,6 +493,20 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
         pending_tool_ = ToolRequest{};
         pending_tool_.name = decision.tool_name;
         pending_tool_.args = decision.tool_args;
+        if (tool_from_model_) {
+            if (!ensure_tool_catalog()) {
+                return fail(kToolCatalogFailed);
+            }
+            if (tool_catalog_.count > 0) {
+                const ToolDescriptor* tool = tool_catalog_.find(pending_tool_.name);
+                if (tool == nullptr) {
+                    return reject_tool(kToolUnknown);
+                }
+                if (tool->user_only) {
+                    return reject_tool(kToolUserOnly);
+                }
+            }
+        }
         const ToolVerdict verdict =
             tool_policy_ == nullptr
                 ? ToolVerdict::allow
@@ -505,6 +522,28 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
     }
 
     return fail("invalid agent decision");
+}
+
+bool AgentCore::ensure_tool_catalog() noexcept {
+    if (tool_catalog_loaded_) {
+        return true;
+    }
+    ToolCatalog catalog;
+    if (tools_ == nullptr || !tools_->describe(catalog) ||
+        catalog.count > catalog.items.size()) {
+        return false;
+    }
+    tool_catalog_ = catalog;
+    tool_catalog_loaded_ = true;
+    return true;
+}
+
+bool AgentCore::refresh_tool_catalog() noexcept {
+    if (state_ != AgentState::idle) {
+        return false;
+    }
+    tool_catalog_loaded_ = false;
+    return ensure_tool_catalog();
 }
 
 TickResult AgentCore::submit_tool() noexcept {

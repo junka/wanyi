@@ -406,19 +406,30 @@ bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event,
     ToolRequest request;
     request.name = event.tool_name;
     request.args = event.tool_args;
+    if (!tool_catalog_loaded_) {
+        if (!tools_->describe(tool_catalog_) ||
+            tool_catalog_.count > tool_catalog_.items.size()) {
+            tool_catalog_ = ToolCatalog{};
+            last_error_ = true;
+            return false;
+        }
+        tool_catalog_loaded_ = true;
+    }
+    if (tool_catalog_.count > 0) {
+        const ToolDescriptor* tool = tool_catalog_.find(request.name);
+        if (tool == nullptr) {
+            return refuse_tool_call(event, "unknown tool");
+        }
+        if (tool->user_only) {
+            return refuse_tool_call(event, "tool not available to the model");
+        }
+    }
     const ToolVerdict verdict = tool_policy_ == nullptr
                                     ? ToolVerdict::allow
                                     : tool_policy_->check(request, ToolOrigin::realtime);
     if (verdict != ToolVerdict::allow) {
-        // Answer the call so the realtime response can still complete.
-        tool_session_ = event.session_id;
-        tool_turn_ = event.turn_id;
-        tool_call_ = event.call_id;
-        ++tool_calls_denied_;
-        Text refused;
-        refused.assign(verdict == ToolVerdict::ask ? "tool needs approval"
-                                                   : "tool denied by policy");
-        return return_tool_result(refused);
+        return refuse_tool_call(event, verdict == ToolVerdict::ask ? "tool needs approval"
+                                                                   : "tool denied by policy");
     }
     if (!tools_->submit(request, tool_request_)) {
         last_error_ = true;
@@ -431,6 +442,18 @@ bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event,
     tool_call_ = event.call_id;
     ++tool_calls_forwarded_;
     return true;
+}
+
+bool RealtimeAgentBridge::refuse_tool_call(const RealtimeEvent& event,
+                                           const char* reason) noexcept {
+    // Answer the call so the realtime response can still complete.
+    tool_session_ = event.session_id;
+    tool_turn_ = event.turn_id;
+    tool_call_ = event.call_id;
+    ++tool_calls_denied_;
+    Text refused;
+    refused.assign(reason);
+    return return_tool_result(refused);
 }
 
 bool RealtimeAgentBridge::poll_tool_result(std::uint32_t now_ms) noexcept {

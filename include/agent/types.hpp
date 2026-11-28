@@ -18,6 +18,9 @@ constexpr std::size_t kTaskCatalogCapacity = 8;
 constexpr std::size_t kArchiveResultsCapacity = 4;
 // Tool calls the model may chain within one turn before it must reply.
 constexpr std::size_t kToolStepCapacity = 4;
+constexpr std::size_t kToolCatalogCapacity = 8;
+constexpr std::size_t kToolDescriptionCapacity = 128;
+constexpr std::size_t kToolArgHintCapacity = 64;
 
 using Text = FixedText<kTextCapacity>;
 using MemoryText = FixedText<kMemoryContextCapacity>;
@@ -25,6 +28,8 @@ using TaskTitle = FixedText<kTaskTitleCapacity>;
 using TaskSummary = FixedText<kTaskSummaryCapacity>;
 using ToolName = FixedText<kToolNameCapacity>;
 using ToolArgs = FixedText<kToolArgsCapacity>;
+using ToolDescription = FixedText<kToolDescriptionCapacity>;
+using ToolArgHint = FixedText<kToolArgHintCapacity>;
 using RequestId = std::uint32_t;
 using TaskId = std::uint32_t;
 using ArchiveId = std::uint32_t;
@@ -237,6 +242,32 @@ struct RemoteRequest {
 struct ToolRequest {
     ToolName name;
     ToolArgs args;
+};
+
+// A tool the device offers, declared by the executor itself so the list the
+// model sees and the list the device runs cannot drift apart. Every tool
+// takes one string argument (ToolRequest::args).
+struct ToolDescriptor {
+    ToolName name;
+    ToolDescription description;  // What it does, for the model.
+    ToolArgHint arg_hint;          // What the argument means.
+    // Runs only on explicit user or rule-engine action; never offered to or
+    // accepted from a model.
+    bool user_only = false;
+};
+
+struct ToolCatalog {
+    std::array<ToolDescriptor, kToolCatalogCapacity> items{};
+    std::size_t count = 0;
+
+    const ToolDescriptor* find(const ToolName& name) const noexcept {
+        for (std::size_t i = 0; i < count && i < items.size(); ++i) {
+            if (items[i].name.equals(name.c_str())) {
+                return &items[i];
+            }
+        }
+        return nullptr;
+    }
 };
 
 enum class ResponseKind : std::uint8_t {

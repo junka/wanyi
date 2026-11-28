@@ -133,6 +133,13 @@ public:
     virtual ~ISystemToolExecutor() = default;
     // Long-running tools should use submit/poll rather than block the Agent task.
     virtual bool submit(const ToolRequest& request, RequestId& id) noexcept = 0;
+    // Declare the tools this executor runs. When the catalog is non-empty the
+    // core accepts a model call only for a listed tool that is not user_only.
+    // The default declares nothing, which keeps that check off.
+    virtual bool describe(ToolCatalog& catalog) noexcept {
+        catalog = ToolCatalog{};
+        return true;
+    }
     virtual PollStatus poll(RequestId id, Text& result) noexcept = 0;
     // Abandon an in-flight request: release its resources and make later
     // poll(id) calls report failed. Must be idempotent and ignore unknown ids.

@@ -96,6 +96,8 @@ public:
     // A realtime turn cannot pause for a person, so ask is treated as deny:
     // the session gets "tool needs approval" and the tool does not run.
     void set_tool_policy(IToolPolicy* policy) noexcept { tool_policy_ = policy; }
+    // Like AgentCore, a realtime call must name a catalogued tool that is not
+    // user_only when the executor declares a catalog (read on first use).
 
     // Diagnostics for tests and metrics.
     std::size_t transcripts_recorded() const noexcept { return transcripts_recorded_; }
@@ -175,6 +177,9 @@ private:
     std::size_t tool_timeouts_ = 0;
     std::size_t tool_calls_denied_ = 0;
     IToolPolicy* tool_policy_ = nullptr;
+    ToolCatalog tool_catalog_;
+    bool tool_catalog_loaded_ = false;
+    bool refuse_tool_call(const RealtimeEvent& event, const char* reason) noexcept;
 
     TaskId bound_task_ = 0;
     std::uint64_t wall_ms_ = 0;  // set by pump(); stamps persisted records

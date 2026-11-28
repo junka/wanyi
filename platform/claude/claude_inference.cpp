@@ -56,6 +56,18 @@ std::size_t on_write(char* data, std::size_t size, std::size_t count, void* user
 
 }  // namespace
 
+std::vector<ToolSpec> tools_from_catalog(const ToolCatalog& catalog) {
+    std::vector<ToolSpec> tools;
+    for (std::size_t i = 0; i < catalog.count && i < catalog.items.size(); ++i) {
+        const ToolDescriptor& tool = catalog.items[i];
+        if (tool.user_only) {
+            continue;
+        }
+        tools.push_back({tool.name.c_str(), tool.description.c_str(), tool.arg_hint.c_str()});
+    }
+    return tools;
+}
+
 std::string build_request_body(const ClaudeConfig& config,
                                const InferenceRequest& request,
                                const std::vector<RecordedToolTurn>& turns) {

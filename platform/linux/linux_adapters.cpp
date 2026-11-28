@@ -632,6 +632,24 @@ ToolVerdict StaticToolPolicy::check(const ToolRequest& request, ToolOrigin) noex
     return fallback_;
 }
 
+bool DemoToolExecutor::describe(ToolCatalog& catalog) noexcept {
+    catalog = ToolCatalog{};
+    ToolDescriptor& echo = catalog.items[0];
+    ToolDescriptor& alert = catalog.items[1];
+    if (!echo.name.assign("echo") ||
+        !echo.description.assign("Echo the given text back on the device screen. Use it "
+                                 "whenever the user asks you to echo something.") ||
+        !echo.arg_hint.assign("The exact text to echo.") ||
+        !alert.name.assign("sensor_alert") ||
+        !alert.description.assign("Raise a sensor alert on the device.") ||
+        !alert.arg_hint.assign("The sensor reading.")) {
+        return false;
+    }
+    alert.user_only = true;
+    catalog.count = 2;
+    return true;
+}
+
 bool DemoToolExecutor::submit(const ToolRequest& request, RequestId& id) noexcept {
     if (!request.name.equals("echo") && !request.name.equals("sensor_alert")) {
         return false;

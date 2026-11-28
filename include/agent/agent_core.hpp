@@ -74,6 +74,9 @@ public:
     // reports it to the model as a failed step (or fails a rule-engine turn).
     // Returns false when no approval is pending. Same thread as tick().
     bool resolve_approval(bool approved) noexcept;
+    // Re-read the executor's tool catalog (idle only), e.g. after a
+    // peripheral that adds tools is attached. Loaded lazily otherwise.
+    bool refresh_tool_catalog() noexcept;
     // The tool call awaiting approval, or nullptr.
     const ToolRequest* pending_approval() const noexcept {
         return state_ == AgentState::waiting_approval ? &pending_tool_ : nullptr;
@@ -94,6 +97,7 @@ private:
     TickResult advance() noexcept;
     TickResult enter_wait(AgentState state) noexcept;
     bool wait_expired(std::uint32_t limit_ms) noexcept;
+    bool ensure_tool_catalog() noexcept;
     TickResult submit_tool() noexcept;
     TickResult reject_tool(const char* reason) noexcept;
     TickResult request_approval() noexcept;
@@ -133,6 +137,8 @@ private:
     // rather than from the rule engine (its result is the reply).
     bool tool_from_model_ = false;
     ToolRequest pending_tool_;
+    ToolCatalog tool_catalog_;
+    bool tool_catalog_loaded_ = false;
     RequestId task_route_id_ = 0;
     RequestId compression_id_ = 0;
     RequestId request_id_ = 0;

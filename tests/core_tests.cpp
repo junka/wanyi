@@ -1647,6 +1647,12 @@ struct ScriptedEngine final : agent::IInferenceEngine {
         d.tool_args.assign(args);
         d.continuation = continuation;
     }
+    void push_named_tool(const char* name, const char* args) {
+        agent::AgentDecision& d = script[script_count++];
+        d.kind = agent::DecisionKind::call_tool;
+        d.tool_name.assign(name);
+        d.tool_args.assign(args);
+    }
     void push_reply(const char* text) {
         agent::AgentDecision& d = script[script_count++];
         d.kind = agent::DecisionKind::reply;
@@ -1836,8 +1842,13 @@ struct CountingTools final : agent::ISystemToolExecutor {
         return inner.poll(id, result);
     }
     void cancel(agent::RequestId id) noexcept override { inner.cancel(id); }
+    bool describe(agent::ToolCatalog& catalog) noexcept override {
+        ++describes;
+        return inner.describe(catalog);
+    }
     agent::linux_port::DemoToolExecutor inner;
     int submits = 0;
+    int describes = 0;
 };
 
 bool test_tool_policy_deny_and_allow() {
@@ -1982,6 +1993,64 @@ bool test_realtime_bridge_tool_policy() {
                     session.take_tool_result(call_id, result) &&
                     result.equals("tool denied by policy") && tools.submits == 0,
                 "deny answers the realtime call without running the tool") && ok;
+
+    RealtimeEvent e;
+    e.kind = RealtimeEventKind::tool_call;
+    e.turn_id = 1;
+    e.tool_name.assign("sensor_alert");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    bridge.pump(95, 1, 0) && session.take_tool_result(call_id, result) &&
+                    result.equals("tool not available to the model") && tools.submits == 0,
+                "a realtime model cannot call a user_only tool") && ok;
+    e.tool_name.assign("format_disk");
+    ok = expect(session.inject_server_event(e) == RealtimeResult::accepted &&
+                    bridge.pump(95, 1, 0) && session.take_tool_result(call_id, result) &&
+                    result.equals("unknown tool") && tools.submits == 0 &&
+                    bridge.tool_calls_denied() == 4,
+                "a realtime call to an unknown tool is refused") && ok;
+    return ok;
+}
+
+
+bool test_tool_catalog() {
+    using namespace agent;
+
+    LoopHarness<CountingTools> h;
+    h.engine.push_named_tool("format_disk", "now");
+    h.engine.push_named_tool("sensor_alert", "fake");
+    h.engine.push_tool("real", 0);
+    h.engine.push_reply("done");
+    bool ok = expect(h.events.try_push(text_event(1, "try things")) && h.run(),
+                     "catalog turn returns to idle");
+    const ToolSteps& steps = h.engine.requests[3].steps;
+    ok = expect(steps.count == 3 && steps.items[0].failed &&
+                    steps.items[0].result.equals("unknown tool"),
+                "a tool missing from the catalog is refused") && ok;
+    ok = expect(steps.items[1].failed &&
+                    steps.items[1].result.equals("tool not available to the model"),
+                "a user_only tool is refused to the model") && ok;
+    ok = expect(!steps.items[2].failed && steps.items[2].result.equals("tool: real") &&
+                    h.tools.submits == 1,
+                "only the catalogued, model-callable tool runs") && ok;
+    ok = expect(h.tools.describes == 1, "the catalog is read once and cached") && ok;
+
+    // The rule engine may still use the user_only tool.
+    AgentEvent threshold;
+    threshold.id = 2;
+    threshold.kind = EventKind::sensor;
+    threshold.sensor = SensorCode::threshold;
+    threshold.text.assign("temperature=91");
+    ok = expect(h.events.try_push(threshold) && h.run() && h.tools.submits == 2 &&
+                    h.output.at(h.output.count() - 1).text.equals("alert: temperature=91"),
+                "user_only tools stay available to the rule engine") && ok;
+
+    ok = expect(h.core.refresh_tool_catalog() && h.tools.describes == 2,
+                "refresh re-reads the catalog while idle") && ok;
+    h.engine.push_tool("x", 0);
+    ok = expect(h.events.try_push(text_event(3, "x")), "queue accepts") && ok;
+    h.core.tick(0);
+    ok = expect(h.core.state() != AgentState::idle && !h.core.refresh_tool_catalog(),
+                "refresh is refused while a turn is in flight") && ok;
     return ok;
 }
 
@@ -2013,6 +2082,7 @@ int main() {
     ok = test_tool_policy_deny_and_allow() && ok;
     ok = test_tool_approval() && ok;
     ok = test_realtime_bridge_tool_policy() && ok;
+    ok = test_tool_catalog() && ok;
     if (!ok) {
         return 1;
     }

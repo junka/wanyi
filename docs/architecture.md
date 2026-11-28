@@ -96,6 +96,17 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - **工具审批**：见下一节。
 - **token 预算**：`ITokenCounter` 只在第一次推理前统计上下文，不包含工具步骤。`ContextBudget::max_tokens` 需要为最多 `kToolStepCapacity` 个步骤（每步约 名称 32 + 参数 128 + 结果 192 字节）预留空间。
 
+### 工具目录
+
+执行器通过 `ISystemToolExecutor::describe(ToolCatalog&)` 声明自己提供的工具（至多 `kToolCatalogCapacity = 8` 个），每个包含工具名、给模型看的说明、参数说明和 `user_only` 标志，思路同 xiaozhi-esp32 固件里的 `AddTool` / `AddUserOnlyTool`。这样模型看到的工具清单和设备实际能执行的清单出自同一处，不会各写一份后渐渐不一致。
+
+- 目录非空时，核心只接受目录中、且不是 `user_only` 的模型调用。模型编造的工具记为 `"unknown tool"`，仅用户可调的工具记为 `"tool not available to the model"`，都以失败步骤交回模型，执行器不会收到请求。这一检查在策略之前进行。
+- `user_only` 工具仍可由规则引擎调用（例如阈值告警 `sensor_alert`）。
+- 默认实现声明空目录，此时不做检查，兼容未声明目录的执行器。
+- 目录在第一次模型工具调用时读取并缓存；外设增减工具后，在空闲时调用 `AgentCore::refresh_tool_catalog()` 重新读取。
+- Claude 适配器用 `claude::tools_from_catalog()` 从同一目录生成 tools 声明，并去掉 `user_only` 工具：模型不应看到它不能调用的工具。
+- 实时 bridge 在第一次工具调用时读取同一目录，做同样的检查。
+
 ### 工具审批
 
 每次工具调用执行前，核心先问可选的 `IToolPolicy::check(request, origin)`，得到 `allow`、`deny` 或 `ask`（未注入策略时全部允许）。策略必须同步且有界，例如本地规则表，不能是网络往返。Linux 的 `StaticToolPolicy` 按工具名查表，未列出的工具默认拒绝。

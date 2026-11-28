@@ -59,10 +59,6 @@ int main() {
     if (const char* model = std::getenv("AGENT_CLAUDE_MODEL")) {
         config.model = model;
     }
-    config.tools.push_back({"echo",
-                            "Echo the given text back on the device screen. Use it "
-                            "whenever the user asks you to echo something.",
-                            "The exact text to echo."});
 
     FixedEventQueue events;
     LinuxAgentStore store;
@@ -70,7 +66,6 @@ int main() {
     ApproxTokenCounter counter;
     BoundedExtractiveCompressor compressor;
     BasicSensorRules rules;
-    claude::ClaudeInferenceEngine inference(config);
     LoopbackNetworkClient network;
     // Delegates to the demo executor and remembers what the model asked for.
     struct RecordingTools final : ISystemToolExecutor {
@@ -83,10 +78,20 @@ int main() {
             return inner.poll(id, result);
         }
         void cancel(RequestId id) noexcept override { inner.cancel(id); }
+        bool describe(ToolCatalog& catalog) noexcept override {
+            return inner.describe(catalog);
+        }
         DemoToolExecutor inner;
         int calls = 0;
         ToolArgs last_args;
     } tools;
+    ToolCatalog catalog;
+    if (!tools.describe(catalog)) {
+        std::cerr << "cannot read the tool catalog\n";
+        return 1;
+    }
+    config.tools = claude::tools_from_catalog(catalog);
+    claude::ClaudeInferenceEngine inference(config);
     RecordingOutput output;
     ContextBudget budget;
     budget.max_tokens = 1024;

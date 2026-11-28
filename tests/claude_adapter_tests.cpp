@@ -342,6 +342,21 @@ bool test_engine_failures() {
 }
 
 
+bool test_tools_from_catalog() {
+    agent::ToolCatalog catalog;
+    catalog.items[0].name.assign("echo");
+    catalog.items[0].description.assign("Echo text.");
+    catalog.items[0].arg_hint.assign("Text to echo.");
+    catalog.items[1].name.assign("unlock_door");
+    catalog.items[1].user_only = true;
+    catalog.count = 2;
+    const std::vector<claude::ToolSpec> tools = claude::tools_from_catalog(catalog);
+    return expect(tools.size() == 1 && tools[0].name == "echo" &&
+                      tools[0].description == "Echo text." &&
+                      tools[0].text_description == "Text to echo.",
+                  "tools_from_catalog offers model-callable tools and hides user_only ones");
+}
+
 bool test_json_write() {
     json::Value v;
     std::string error;
@@ -477,6 +492,7 @@ int main() {
     ok = test_engine_over_local_http() && ok;
     ok = test_engine_failures() && ok;
     ok = test_json_write() && ok;
+    ok = test_tools_from_catalog() && ok;
     ok = test_tool_loop_request_body() && ok;
     ok = test_engine_tool_loop() && ok;
     if (!ok) {

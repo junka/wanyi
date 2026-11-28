@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
     StubInferenceEngine stub_inference;
     IInferenceEngine* inference = &stub_inference;
     std::uint32_t wait_timeout_ms = 2000;
+    DemoToolExecutor tools;
 #if defined(AGENT_HAVE_CLAUDE)
     std::unique_ptr<claude::ClaudeInferenceEngine> claude_inference;
     if (use_claude) {
@@ -82,10 +83,13 @@ int main(int argc, char** argv) {
         if (const char* model = std::getenv("AGENT_CLAUDE_MODEL")) {
             config.model = model;
         }
-        // Matches DemoToolExecutor's allow-list.
-        config.tools.push_back({"echo",
-                                "Echo the given text back on the device screen.",
-                                "The exact text to echo."});
+        // Offer exactly what the executor declares (minus user_only tools).
+        ToolCatalog catalog;
+        if (!tools.describe(catalog)) {
+            std::cerr << "cannot read the tool catalog\n";
+            return 2;
+        }
+        config.tools = claude::tools_from_catalog(catalog);
         claude_inference = std::make_unique<claude::ClaudeInferenceEngine>(config);
         inference = claude_inference.get();
         wait_timeout_ms = 90000;
@@ -98,7 +102,6 @@ int main(int argc, char** argv) {
     }
 #endif
     LoopbackNetworkClient network;
-    DemoToolExecutor tools;
     // Only the demo's own tools may run; --confirm-tools asks before echo.
     StaticToolPolicy tool_policy;
     tool_policy.set("echo", confirm_tools ? ToolVerdict::ask : ToolVerdict::allow);

@@ -135,7 +135,9 @@ erasure writes tombstones. Design and measurements:
 `platform/claude/` holds a real `IInferenceEngine` over the Claude Messages
 API (raw HTTPS through libcurl's non-blocking multi interface; it builds only
 when CMake finds libcurl, and `agent_core` stays dependency-free). Local
-tools are offered to Claude as strict client tools, one call per step: a
+tools come from the executor's own `ToolCatalog` (`claude::tools_from_catalog`,
+which hides `user_only` tools) and are offered to Claude as strict client tools,
+one call per step: a
 `tool_use` answer becomes `call_tool`, text becomes `reply`. On the next step
 the adapter replays the recorded assistant turn unchanged (thinking blocks
 included) followed by the `tool_result`. The model defaults to

@@ -178,6 +178,8 @@ private:
 
 class DemoToolExecutor final : public ISystemToolExecutor {
 public:
+    // echo (model-callable) and sensor_alert (user_only: rule engine only).
+    bool describe(ToolCatalog& catalog) noexcept override;
     bool submit(const ToolRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, Text& result) noexcept override;
     void cancel(RequestId id) noexcept override;

@@ -18,6 +18,10 @@ struct ToolSpec {
     std::string text_description;
 };
 
+// Tools to offer Claude, built from the executor's own catalog. user_only
+// tools are left out: the model must not see what it may not call.
+std::vector<ToolSpec> tools_from_catalog(const ToolCatalog& catalog);
+
 struct ClaudeConfig {
     std::string api_key;  // Never logged or echoed in errors.
     std::string base_url = "https://api.anthropic.com";
