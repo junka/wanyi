@@ -357,6 +357,31 @@ bool test_tools_from_catalog() {
                   "tools_from_catalog offers model-callable tools and hides user_only ones");
 }
 
+bool test_per_request_tools() {
+    agent::InferenceRequest request = sample_request();
+    request.tools.items[0].name.assign("lamp");
+    request.tools.items[0].description.assign("Switch the lamp.");
+    request.tools.items[0].arg_hint.assign("on or off");
+    request.tools.count = 1;
+    claude::ClaudeConfig config = test_config();
+    json::Value v;
+    std::string error;
+    bool ok = expect(json::parse(claude::build_request_body(config, request), v, error) &&
+                         v.get("tools")->array.size() == 1 &&
+                         v.get("tools")->array[0].get("name")->str() == "echo",
+                     "by default the fixed tool list is declared");
+    config.per_request_tools = true;
+    ok = expect(json::parse(claude::build_request_body(config, request), v, error) &&
+                    v.get("tools")->array.size() == 1 &&
+                    v.get("tools")->array[0].get("name")->str() == "lamp",
+                "per_request_tools declares the turn's selected tools") && ok;
+    request.tools.count = 0;
+    ok = expect(json::parse(claude::build_request_body(config, request), v, error) &&
+                    v.get("tools") == nullptr && v.get("tool_choice") == nullptr,
+                "no selected tools means no tools block") && ok;
+    return ok;
+}
+
 bool test_json_write() {
     json::Value v;
     std::string error;
@@ -493,6 +518,7 @@ int main() {
     ok = test_engine_failures() && ok;
     ok = test_json_write() && ok;
     ok = test_tools_from_catalog() && ok;
+    ok = test_per_request_tools() && ok;
     ok = test_tool_loop_request_body() && ok;
     ok = test_engine_tool_loop() && ok;
     if (!ok) {

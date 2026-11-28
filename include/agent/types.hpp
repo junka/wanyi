@@ -247,24 +247,6 @@ struct ToolSteps {
     std::size_t count = 0;
 };
 
-struct InferenceRequest {
-    TaskId task_id = 0;
-    TaskSnapshot task;
-    AgentEvent event;
-    MemoryContext memory;
-    // Tool calls already made this turn, oldest first. Empty on the first
-    // inference of a turn; the backend shows them to the model as its own
-    // earlier calls and their results.
-    ToolSteps steps;
-};
-
-struct RemoteRequest {
-    TaskId task_id = 0;
-    AgentEvent event;
-    MemoryContext memory;
-    ToolSteps steps;
-};
-
 struct ToolRequest {
     ToolName name;
     ToolArgs args;
@@ -294,6 +276,27 @@ struct ToolCatalog {
         }
         return nullptr;
     }
+};
+
+struct InferenceRequest {
+    TaskId task_id = 0;
+    TaskSnapshot task;
+    AgentEvent event;
+    MemoryContext memory;
+    // Tools offered to the model this turn: the model catalog minus user_only
+    // tools, narrowed by an IToolSelector when one is set. Fixed for the turn.
+    ToolCatalog tools;
+    // Tool calls already made this turn, oldest first. Empty on the first
+    // inference of a turn; the backend shows them to the model as its own
+    // earlier calls and their results.
+    ToolSteps steps;
+};
+
+struct RemoteRequest {
+    TaskId task_id = 0;
+    AgentEvent event;
+    MemoryContext memory;
+    ToolSteps steps;
 };
 
 enum class ResponseKind : std::uint8_t {

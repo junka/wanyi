@@ -90,6 +90,8 @@ public:
     // The tools the model may call: the executor's catalog plus enabled
     // built-ins. Inference adapters build their tool declarations from it.
     bool model_tool_catalog(ToolCatalog& catalog) noexcept;
+    // Narrow the tools offered each turn (idle only; nullptr offers all).
+    bool set_tool_selector(IToolSelector* selector) noexcept;
     // Re-read the executor's tool catalog (idle only), e.g. after a
     // peripheral that adds tools is attached. Loaded lazily otherwise.
     bool refresh_tool_catalog() noexcept;
@@ -114,6 +116,7 @@ private:
     TickResult enter_wait(AgentState state) noexcept;
     bool wait_expired(std::uint32_t limit_ms) noexcept;
     bool ensure_tool_catalog() noexcept;
+    bool choose_offered_tools() noexcept;
     bool is_memory_tool(const ToolName& name) const noexcept;
     TickResult run_memory_tool() noexcept;
     TickResult submit_tool() noexcept;
@@ -158,6 +161,9 @@ private:
     ToolCatalog tool_catalog_;
     bool tool_catalog_loaded_ = false;
     bool memory_tools_ = false;
+    IToolSelector* tool_selector_ = nullptr;
+    // Tools offered in the current turn (chosen before its first inference).
+    ToolCatalog offered_;
     RequestId task_route_id_ = 0;
     RequestId compression_id_ = 0;
     RequestId request_id_ = 0;

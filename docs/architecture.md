@@ -107,6 +107,15 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - Claude 适配器用 `claude::tools_from_catalog()` 从同一目录生成 tools 声明，并去掉 `user_only` 工具：模型不应看到它不能调用的工具。
 - 实时 bridge 在第一次工具调用时读取同一目录，做同样的检查。
 
+### 工具检索（每轮挑选工具）
+
+每轮第一次推理前，核心先确定本轮提供哪些工具，写入 `InferenceRequest::tools`，整轮不变：从 `model_tool_catalog()` 中去掉 `user_only` 工具，再交给可选的 `IToolSelector` 缩小范围（`AgentCore::set_tool_selector`，只能在空闲时设置）。思路来自 TinyAgent 的 Tool RAG：端侧小模型面对少数几个相关工具，比面对全部工具说明表现更好。
+
+- 选择器的返回值会被过滤，只保留真实存在、模型可调、不重复的工具；它返回 `false` 时提供全部工具。
+- 模型调用本轮没有提供的工具记为 `"tool not offered this turn"`；目录里根本没有的工具仍记为 `"unknown tool"`。
+- 零依赖的 `KeywordToolSelector`（`include/agent/tool_selector.hpp`）按词重合度给工具打分：英文单词不分大小写，中文按单字。可以 `pin()` 固定必选的工具，例如 `remember_fact`；没有匹配时按目录顺序补满名额。这是一个词法基线，可以在同一接口后换成向量检索。
+- Claude 适配器默认仍声明固定的工具列表：每轮变化的工具列表会让提示缓存失效，工具很多时应使用 Claude 服务端的 tool search。`ClaudeConfig::per_request_tools = true` 时改为声明本轮选出的子集。
+
 ### 工具审批
 
 每次工具调用执行前，核心先问可选的 `IToolPolicy::check(request, origin)`，得到 `allow`、`deny` 或 `ask`（未注入策略时全部允许）。策略必须同步且有界，例如本地规则表，不能是网络往返。Linux 的 `StaticToolPolicy` 按工具名查表，未列出的工具默认拒绝。

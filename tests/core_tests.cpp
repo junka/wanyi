@@ -2,6 +2,7 @@
 #include "agent/basic_rules.hpp"
 #include "agent/compressor_chain.hpp"
 #include "agent/realtime_bridge.hpp"
+#include "agent/tool_selector.hpp"
 #include "linux_adapters.hpp"
 #include "realtime_loopback.hpp"
 
@@ -2436,6 +2437,119 @@ bool test_realtime_interruption_keeps_heard_text() {
     return ok;
 }
 
+
+agent::ToolDescriptor tool(const char* name, const char* description) {
+    agent::ToolDescriptor d;
+    d.name.assign(name);
+    d.description.assign(description);
+    return d;
+}
+
+bool test_keyword_tool_selector() {
+    using namespace agent;
+
+    ToolCatalog available;
+    available.items[0] = tool("music", "Play music or a song.");
+    available.items[1] = tool("light", "\xE6\x89\x93\xE5\xBC\x80\xE6\x88\x96\xE5\x85\xB3"
+                                       "\xE9\x97\xAD\xE7\x81\xAF");  // 打开或关闭灯
+    available.items[2] = tool("remember_fact", "Keep a durable fact.");
+    available.count = 3;
+
+    AgentEvent zh = text_event(1, "\xE6\x8A\x8A\xE7\x81\xAF\xE6\x89\x93\xE5\xBC\x80");  // 把灯打开
+    AgentEvent en = text_event(2, "Play some MUSIC please");
+    bool ok = expect(KeywordToolSelector::score(zh.text, available.items[1]) == 3 &&
+                         KeywordToolSelector::score(zh.text, available.items[0]) == 0,
+                     "Chinese matches character by character");
+    ok = expect(KeywordToolSelector::score(en.text, available.items[0]) == 2,
+                "English words match case-insensitively, each counted once") && ok;
+
+    KeywordToolSelector one(1);
+    ToolCatalog offered;
+    ok = expect(one.select(zh, available, offered) && offered.count == 1 &&
+                    offered.items[0].name.equals("light"),
+                "the best-matching tool is offered") && ok;
+    ok = expect(one.select(en, available, offered) && offered.count == 1 &&
+                    offered.items[0].name.equals("music"),
+                "a different request offers a different tool") && ok;
+
+    KeywordToolSelector pinned(2);
+    ok = expect(pinned.pin("remember_fact"), "pin accepted") && ok;
+    ok = expect(pinned.select(en, available, offered) && offered.count == 2 &&
+                    offered.items[0].name.equals("remember_fact") &&
+                    offered.items[1].name.equals("music"),
+                "pinned tools come first, then the best match") && ok;
+
+    AgentEvent none = text_event(3, "hello there");
+    KeywordToolSelector two(2);
+    ok = expect(two.select(none, available, offered) && offered.count == 2 &&
+                    offered.items[0].name.equals("music") &&
+                    offered.items[1].name.equals("light"),
+                "without matches the slots are filled in catalog order") && ok;
+    return ok;
+}
+
+// Selector that returns names it was given plus junk, to prove the core
+// only offers real, model-callable tools.
+struct UnrulySelector final : agent::IToolSelector {
+    bool select(const agent::AgentEvent&, const agent::ToolCatalog&,
+                agent::ToolCatalog& offered) noexcept override {
+        offered = agent::ToolCatalog{};
+        offered.items[0].name.assign("echo");
+        offered.items[1].name.assign("sensor_alert");  // user_only
+        offered.items[2].name.assign("made_up");
+        offered.items[3].name.assign("echo");  // duplicate
+        offered.count = 4;
+        return result;
+    }
+    bool result = true;
+};
+
+bool test_tool_selection_in_core() {
+    using namespace agent;
+
+    LoopHarness<CountingTools> h;
+    bool ok = expect(h.core.set_memory_tools(true), "memory tools on");
+    h.engine.push_reply("hi");
+    ok = expect(h.events.try_push(text_event(1, "hi")) && h.run(), "plain turn") && ok;
+    const ToolCatalog& all = h.engine.requests[0].tools;
+    ok = expect(all.count == 3 && all.items[0].name.equals("echo") &&
+                    all.find(ToolName{}) == nullptr,
+                "without a selector every model-callable tool is offered") && ok;
+    ToolName alert;
+    alert.assign("sensor_alert");
+    ok = expect(all.find(alert) == nullptr, "user_only tools are never offered") && ok;
+
+    KeywordToolSelector selector(1);
+    ok = expect(h.core.set_tool_selector(&selector), "selector set") && ok;
+    h.engine.push_named_tool(kRememberFactTool, "x");
+    h.engine.push_tool("hello", 0);
+    h.engine.push_reply("done");
+    ok = expect(h.events.try_push(text_event(2, "echo hello")) && h.run(), "selected turn") && ok;
+    const InferenceRequest& first = h.engine.requests[1];
+    const InferenceRequest& last = h.engine.requests[3];
+    ok = expect(first.tools.count == 1 && first.tools.items[0].name.equals("echo") &&
+                    last.tools.count == 1,
+                "the selected subset is offered and stays fixed for the turn") && ok;
+    ok = expect(last.steps.items[0].failed &&
+                    last.steps.items[0].result.equals("tool not offered this turn") &&
+                    !last.steps.items[1].failed && h.tools.submits == 1,
+                "a tool left out this turn is refused; the offered one runs") && ok;
+
+    UnrulySelector unruly;
+    ok = expect(h.core.set_tool_selector(&unruly), "unruly selector set") && ok;
+    h.engine.push_reply("ok");
+    ok = expect(h.events.try_push(text_event(3, "x")) && h.run() &&
+                    h.engine.requests[4].tools.count == 1 &&
+                    h.engine.requests[4].tools.items[0].name.equals("echo"),
+                "selector output is filtered to real, model-callable, unique tools") && ok;
+    unruly.result = false;
+    h.engine.push_reply("ok");
+    ok = expect(h.events.try_push(text_event(4, "x")) && h.run() &&
+                    h.engine.requests[5].tools.count == 3,
+                "a selector that declines offers every tool") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -2469,6 +2583,8 @@ int main() {
     ok = test_fact_invalidation() && ok;
     ok = test_chained_compressor() && ok;
     ok = test_realtime_interruption_keeps_heard_text() && ok;
+    ok = test_keyword_tool_selector() && ok;
+    ok = test_tool_selection_in_core() && ok;
     if (!ok) {
         return 1;
     }

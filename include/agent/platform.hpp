@@ -183,6 +183,18 @@ public:
     virtual ToolVerdict check(const ToolRequest& request, ToolOrigin origin) noexcept = 0;
 };
 
+// Picks the tools to offer the model for one turn (Tool RAG, after
+// TinyAgent): a small on-device model does better with a few relevant tools
+// than with every tool's schema in its context. Synchronous and bounded.
+// Returning false offers every available tool.
+class IToolSelector {
+public:
+    virtual ~IToolSelector() = default;
+    virtual bool select(const AgentEvent& event,
+                        const ToolCatalog& available,
+                        ToolCatalog& offered) noexcept = 0;
+};
+
 class IRuleEngine {
 public:
     virtual ~IRuleEngine() = default;

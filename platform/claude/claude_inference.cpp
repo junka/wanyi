@@ -83,10 +83,12 @@ std::string build_request_body(const ClaudeConfig& config,
     body += ",\"system\":";
     json::append_string(body, kSystemPrompt);
 
-    if (!config.tools.empty()) {
+    const std::vector<ToolSpec> tools =
+        config.per_request_tools ? tools_from_catalog(request.tools) : config.tools;
+    if (!tools.empty()) {
         body += ",\"tools\":[";
-        for (std::size_t i = 0; i < config.tools.size(); ++i) {
-            const ToolSpec& tool = config.tools[i];
+        for (std::size_t i = 0; i < tools.size(); ++i) {
+            const ToolSpec& tool = tools[i];
             if (i != 0) {
                 body += ',';
             }

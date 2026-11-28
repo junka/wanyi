@@ -12,6 +12,7 @@ add_library(agent_core
     src/compressor_chain.cpp
     src/realtime_bridge.cpp
     src/task_stack.cpp
+    src/tool_selector.cpp
 )
 target_include_directories(agent_core PUBLIC include)
 target_compile_features(agent_core PUBLIC cxx_std_17)

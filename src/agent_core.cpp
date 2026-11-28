@@ -39,6 +39,7 @@ constexpr const char* kToolResultTimedOut = "tool timed out";
 constexpr const char* kToolDeniedByPolicy = "tool denied by policy";
 constexpr const char* kToolUnknown = "unknown tool";
 constexpr const char* kToolUserOnly = "tool not available to the model";
+constexpr const char* kToolNotOffered = "tool not offered this turn";
 constexpr const char* kToolCatalogFailed = "tool catalog unavailable";
 constexpr const char* kFactRemembered = "remembered";
 constexpr const char* kFactEmpty = "empty fact";
@@ -459,6 +460,10 @@ TickResult AgentCore::submit_inference() noexcept {
     request.event = current_event_;
     request.memory = current_memory_;
     request.steps = steps_;
+    if (steps_.count == 0 && !choose_offered_tools()) {
+        return fail(kToolCatalogFailed);
+    }
+    request.tools = offered_;
     if (!inference_->submit(request, request_id_)) {
         return fail(kInferenceSubmitFailed);
     }
@@ -503,18 +508,22 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
         pending_tool_ = ToolRequest{};
         pending_tool_.name = decision.tool_name;
         pending_tool_.args = decision.tool_args;
-        if (tool_from_model_ && !is_memory_tool(pending_tool_.name)) {
-            if (!ensure_tool_catalog()) {
+        if (tool_from_model_) {
+            // Built-ins always come through offered_; executor tools are
+            // checked only when the executor declares a catalog.
+            const bool builtin = is_memory_tool(pending_tool_.name);
+            if (!builtin && !ensure_tool_catalog()) {
                 return fail(kToolCatalogFailed);
             }
-            if (tool_catalog_.count > 0) {
-                const ToolDescriptor* tool = tool_catalog_.find(pending_tool_.name);
-                if (tool == nullptr) {
-                    return reject_tool(kToolUnknown);
-                }
-                if (tool->user_only) {
+            if ((builtin || tool_catalog_.count > 0) &&
+                offered_.find(pending_tool_.name) == nullptr) {
+                const ToolDescriptor* tool =
+                    builtin ? nullptr : tool_catalog_.find(pending_tool_.name);
+                if (tool != nullptr && tool->user_only) {
                     return reject_tool(kToolUserOnly);
                 }
+                return reject_tool(builtin || tool != nullptr ? kToolNotOffered
+                                                              : kToolUnknown);
             }
         }
         const ToolVerdict verdict =
@@ -554,6 +563,42 @@ bool AgentCore::refresh_tool_catalog() noexcept {
     }
     tool_catalog_loaded_ = false;
     return ensure_tool_catalog();
+}
+
+bool AgentCore::set_tool_selector(IToolSelector* selector) noexcept {
+    if (state_ != AgentState::idle) {
+        return false;
+    }
+    tool_selector_ = selector;
+    return true;
+}
+
+bool AgentCore::choose_offered_tools() noexcept {
+    offered_ = ToolCatalog{};
+    ToolCatalog all;
+    if (!model_tool_catalog(all)) {
+        return false;
+    }
+    ToolCatalog available;
+    for (std::size_t i = 0; i < all.count; ++i) {
+        if (!all.items[i].user_only) {
+            available.items[available.count++] = all.items[i];
+        }
+    }
+    ToolCatalog chosen;
+    if (tool_selector_ != nullptr && tool_selector_->select(current_event_, available, chosen) &&
+        chosen.count <= chosen.items.size()) {
+        // Keep only real, model-callable tools, whatever the selector returned.
+        for (std::size_t i = 0; i < chosen.count; ++i) {
+            const ToolDescriptor* tool = available.find(chosen.items[i].name);
+            if (tool != nullptr && offered_.find(tool->name) == nullptr) {
+                offered_.items[offered_.count++] = *tool;
+            }
+        }
+    } else {
+        offered_ = available;
+    }
+    return true;
 }
 
 bool AgentCore::set_memory_tools(bool enabled) noexcept {

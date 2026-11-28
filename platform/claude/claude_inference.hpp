@@ -33,6 +33,11 @@ struct ClaudeConfig {
     // Server-side refusal fallback (beta). On by default for this model.
     bool refusal_fallback = true;
     std::vector<ToolSpec> tools;
+    // Declare InferenceRequest::tools (the turn's selected subset) instead of
+    // the fixed list above. Off by default: a tool list that changes per turn
+    // invalidates Claude's prompt cache; for large catalogs prefer the
+    // server-side tool search tool. Meant for selectors tuned for cost.
+    bool per_request_tools = false;
 };
 
 // One assistant turn that ended in a tool call, kept so the next request of
