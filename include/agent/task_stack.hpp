@@ -19,13 +19,13 @@ public:
     // Delete a task snapshot; clears the active task if it is the one erased.
     bool erase(TaskId id) noexcept;
     bool update_summary(const TaskSummary& summary) noexcept;
-    bool record_turn(std::uint32_t timestamp_ms) noexcept;
+    bool record_turn(std::uint64_t timestamp_ms) noexcept;
 
     bool has_active_task() const noexcept { return has_active_; }
     const TaskSnapshot& active_task() const noexcept { return active_; }
 
 private:
-    bool suspend_active(std::uint32_t timestamp_ms) noexcept;
+    bool suspend_active(std::uint64_t timestamp_ms) noexcept;
     bool create_task(const TaskRouteDecision& decision,
                      const AgentEvent& event) noexcept;
 

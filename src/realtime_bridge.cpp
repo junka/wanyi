@@ -30,8 +30,10 @@ RealtimeAgentBridge::RealtimeAgentBridge(IRealtimeSession& session,
 
 bool RealtimeAgentBridge::pump(RealtimeSessionId session_id,
                                RealtimeTurnId turn_id,
-                               std::uint32_t now_ms) noexcept {
+                               std::uint32_t now_ms,
+                               std::uint64_t wall_ms) noexcept {
     last_error_ = false;
+    wall_ms_ = wall_ms;
 
     // Finish any local tool call first so its result re-enters the same turn.
     if (tool_pending_) {
@@ -96,7 +98,7 @@ bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
             if (next_event_id_ == 0) {
                 next_event_id_ = 1;
             }
-            translated.timestamp_ms = now_ms;
+            translated.timestamp_ms = wall_ms_;
             translated.kind = EventKind::user_text;
             translated.retention = retention_;
             translated.protected_fact = protected_fact_;
@@ -185,7 +187,7 @@ bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
                 deferred_session_ = session_id;
                 return true;
             }
-            return finalize_turn(session_id, event.turn_id, now_ms);
+            return finalize_turn(session_id, event.turn_id);
         }
 
         case RealtimeEventKind::response_interrupted:
@@ -256,7 +258,7 @@ bool RealtimeAgentBridge::apply_route(std::uint32_t now_ms) noexcept {
         ++route_timeouts_;
         TaskRouteDecision fallback;
         fallback.action = TaskRouteAction::continue_active;
-        return commit_route(fallback, now_ms);
+        return commit_route(fallback);
     }
     if (status == PollStatus::failed) {
         route_pending_ = false;
@@ -264,11 +266,10 @@ bool RealtimeAgentBridge::apply_route(std::uint32_t now_ms) noexcept {
         return false;
     }
     route_pending_ = false;
-    return commit_route(decision, now_ms);
+    return commit_route(decision);
 }
 
-bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision,
-                                       std::uint32_t now_ms) noexcept {
+bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision) noexcept {
     if (decision.action == TaskRouteAction::clarify) {
         // Voice flow has no modal prompt; treat as continuation so the turn is
         // never lost. A product can instead speak the clarification.
@@ -294,7 +295,7 @@ bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision,
         next_memory_id_ = 1;
     }
     entry.event_id = turn_memory_id_;
-    entry.timestamp_ms = now_ms;
+    entry.timestamp_ms = wall_ms_;
     entry.importance = pending_event_.importance;
     entry.retention = pending_event_.retention;
     entry.protected_fact = pending_event_.protected_fact;
@@ -319,18 +320,17 @@ bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision,
     // A completion that arrived early can now be committed to this task.
     if (deferred_completion_ && deferred_session_ == pending_session_ &&
         deferred_turn_ == pending_turn_) {
-        return finalize_turn(pending_session_, pending_turn_, now_ms);
+        return finalize_turn(pending_session_, pending_turn_);
     }
     return true;
 }
 
 bool RealtimeAgentBridge::finalize_turn(RealtimeSessionId session_id,
-                                        RealtimeTurnId turn_id,
-                                        std::uint32_t now_ms) noexcept {
+                                        RealtimeTurnId turn_id) noexcept {
     const bool same_turn = reply_active_ && reply_session_ == session_id &&
                            reply_turn_ == turn_id;
     if (same_turn) {
-        if (!record_turn(now_ms)) {
+        if (!record_turn()) {
             return false;
         }
     }
@@ -341,7 +341,7 @@ bool RealtimeAgentBridge::finalize_turn(RealtimeSessionId session_id,
     return true;
 }
 
-bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
+bool RealtimeAgentBridge::record_turn() noexcept {
     if (bound_task_ == 0) {
         return true;
     }
@@ -353,7 +353,7 @@ bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
         entry.role = MemoryRole::agent;
         // Shares the user entry's turn id (correlation only, not a dedupe key).
         entry.event_id = turn_memory_id_;
-        entry.timestamp_ms = now_ms;
+        entry.timestamp_ms = wall_ms_;
         entry.retention = retention_;
         if (!assign_truncated(entry.text, reply_.c_str(), reply_.size())) {
             last_error_ = true;
@@ -381,7 +381,7 @@ bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
             return false;
         }
     }
-    if (!tasks_.record_turn(now_ms)) {
+    if (!tasks_.record_turn(wall_ms_)) {
         last_error_ = true;
         return false;
     }

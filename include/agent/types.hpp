@@ -63,9 +63,13 @@ enum class SensorCode : std::uint8_t {
     threshold,
 };
 
+// Timestamps in events, snapshots and memory are wall-clock milliseconds
+// since the Unix epoch, supplied by the platform. Persistent stores order
+// tasks by them, so the clock must keep increasing across restarts. The
+// AgentCore::tick(now_ms) timeout clock is separate and may be monotonic.
 struct AgentEvent {
     std::uint32_t id = 0;
-    std::uint32_t timestamp_ms = 0;
+    std::uint64_t timestamp_ms = 0;
     EventKind kind = EventKind::user_text;
     SensorCode sensor = SensorCode::none;
     std::uint8_t importance = 0;
@@ -81,7 +85,7 @@ struct AgentEvent {
 struct TaskSnapshot {
     TaskId id = 0;
     TaskStatus status = TaskStatus::active;
-    std::uint32_t updated_at_ms = 0;
+    std::uint64_t updated_at_ms = 0;
     std::uint32_t turn_count = 0;
     TaskTitle title;
     TaskSummary summary;
@@ -118,7 +122,7 @@ enum class MemoryRole : std::uint8_t {
 struct MemoryEntry {
     MemoryRole role = MemoryRole::user;
     std::uint32_t event_id = 0;
-    std::uint32_t timestamp_ms = 0;
+    std::uint64_t timestamp_ms = 0;
     std::uint8_t importance = 0;
     RetentionPolicy retention = RetentionPolicy::task_only;
     bool protected_fact = false;
@@ -128,7 +132,7 @@ struct MemoryEntry {
 struct ArchiveHit {
     ArchiveId id = 0;
     std::uint32_t event_id = 0;
-    std::uint32_t timestamp_ms = 0;
+    std::uint64_t timestamp_ms = 0;
     MemoryRole role = MemoryRole::user;
     Text text;
 };

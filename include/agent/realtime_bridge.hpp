@@ -40,7 +40,15 @@ public:
     // session/backend failure (the app should rebuild the session).
     bool pump(RealtimeSessionId session_id,
               RealtimeTurnId turn_id,
-              std::uint32_t now_ms) noexcept;
+              std::uint32_t now_ms) noexcept {
+        return pump(session_id, turn_id, now_ms, now_ms);
+    }
+    // now_ms drives wait timeouts (monotonic); wall_ms stamps the records and
+    // task snapshots this pump writes (Unix ms, see AgentEvent).
+    bool pump(RealtimeSessionId session_id,
+              RealtimeTurnId turn_id,
+              std::uint32_t now_ms,
+              std::uint64_t wall_ms) noexcept;
 
     // Streaming output (text delta / audio) is pushed to the UI via the
     // injected callback; see IRealtimeOutputSink.
@@ -100,12 +108,11 @@ private:
                       std::uint32_t now_ms) noexcept;
     bool begin_route(const AgentEvent& event, std::uint32_t now_ms) noexcept;
     bool apply_route(std::uint32_t now_ms) noexcept;
-    bool commit_route(TaskRouteDecision decision, std::uint32_t now_ms) noexcept;
+    bool commit_route(TaskRouteDecision decision) noexcept;
     bool wait_expired(std::uint32_t started_ms, std::uint32_t now_ms) const noexcept;
-    bool record_turn(std::uint32_t now_ms) noexcept;
+    bool record_turn() noexcept;
     bool finalize_turn(RealtimeSessionId session_id,
-                       RealtimeTurnId turn_id,
-                       std::uint32_t now_ms) noexcept;
+                       RealtimeTurnId turn_id) noexcept;
     bool submit_tool_call(const RealtimeEvent& event, std::uint32_t now_ms) noexcept;
     bool poll_tool_result(std::uint32_t now_ms) noexcept;
     bool return_tool_result(const Text& result) noexcept;
@@ -159,6 +166,7 @@ private:
     std::size_t tool_timeouts_ = 0;
 
     TaskId bound_task_ = 0;
+    std::uint64_t wall_ms_ = 0;  // set by pump(); stamps persisted records
     std::uint32_t next_event_id_ = 1;
     // Monotonic id for memory entries; realtime turn ids restart per session
     // and are not unique across sessions, so they are not used as store keys.

@@ -177,7 +177,7 @@ bool TaskStack::update_summary(const TaskSummary& summary) noexcept {
     return false;
 }
 
-bool TaskStack::record_turn(std::uint32_t timestamp_ms) noexcept {
+bool TaskStack::record_turn(std::uint64_t timestamp_ms) noexcept {
     if (!has_active_) {
         return false;
     }
@@ -193,7 +193,7 @@ bool TaskStack::record_turn(std::uint32_t timestamp_ms) noexcept {
     return false;
 }
 
-bool TaskStack::suspend_active(std::uint32_t timestamp_ms) noexcept {
+bool TaskStack::suspend_active(std::uint64_t timestamp_ms) noexcept {
     if (!has_active_) {
         return true;
     }
