@@ -176,6 +176,16 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 长期归档需显式允许：`RetentionPolicy::archive_allowed`。归档检索通过 `search_archive` 完成；当前 Linux 实现是精确子串搜索，最多返回 4 条最新命中。语义/向量检索、持久化、加密、删除策略和跨设备同步均不属于现有核心实现。
 
+### 模型维护的事实
+
+受保护事实默认只能由调用方写入（`AgentEvent::protected_fact`）。参考 Letta / MemGPT 让 agent 用工具编辑核心记忆块的做法，`AgentCore::set_memory_tools(true)` 会向模型开放内置工具 `remember_fact`：
+
+- 模型调用它时，核心把参数写成活跃任务的一条受保护记录，角色为 `MemoryRole::fact`，渲染为 `fact: ...`，之后的轮次都能看到，压缩时也不会丢。
+- 留存和同步权限沿用当前事件（`retention`、`sync`），模型不能借此扩大用户给出的授权。
+- 它和其他工具一样先经过目录检查和 `IToolPolicy`（工具名为 `kRememberFactTool`）。核心同步执行它，不经过执行器。
+- 默认关闭：是否允许模型写入长期记忆由平台决定。开启后，`model_tool_catalog()` 返回"执行器目录 + 内置工具"，适配器据此声明工具，例如 `ClaudeInferenceEngine::set_tools(claude::tools_from_catalog(...))`。目录已满时它返回 `false`，不会悄悄漏掉内置工具。
+- 修改或作废已有事实尚未实现。
+
 隐私注意：若调用方同时设置 `protected_fact=true` 与 `archive_allowed`，该事实在压缩前会进入归档。需要“保留在任务内但不进入长期归档”的敏感事实，应设 `task_only`。平台负责授权、数据加密、用户删除请求和保留期限。
 
 ## 6. Token 预算与滞回压缩

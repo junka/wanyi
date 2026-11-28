@@ -89,6 +89,11 @@ public:
     PollStatus poll(RequestId id, AgentDecision& decision) noexcept override;
     void cancel(RequestId id) noexcept override;
 
+    // Replace the offered tools (e.g. with claude::tools_from_catalog of
+    // AgentCore::model_tool_catalog()). Applies to later submits; changing the
+    // tool list invalidates the prompt cache, so set it once at startup.
+    void set_tools(std::vector<ToolSpec> tools) { config_.tools = std::move(tools); }
+
     // Diagnostic for the most recent failure (HTTP status, API error type,
     // refusal, parse error). Never contains the API key.
     const std::string& last_error() const noexcept { return last_error_; }

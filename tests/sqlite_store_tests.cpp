@@ -551,6 +551,29 @@ bool test_sync_scope_and_tombstones() {
 
 }  // namespace
 
+bool test_fact_role() {
+    TempDb db;
+    SqliteAgentStore store;
+    bool ok = expect(store.open(db.path()), "store opens") &&
+              expect(store.save(task(1, TaskStatus::active, 1)), "task saved");
+    ok = expect(store.remember(1, entry(MemoryRole::fact, "likes green tea", true, true, 3)),
+                "a model-kept fact is stored") && ok;
+    store.close();
+    ok = expect(store.open(db.path()), "store reopens") && ok;
+    MemoryContext context;
+    Text q;
+    q.assign("tea");
+    ArchiveResults hits;
+    ok = expect(store.recall(1, Text{}, context) &&
+                    std::string(context.protected_facts.c_str()).find("fact: likes green tea") !=
+                        std::string::npos,
+                "the fact role survives a restart and renders as fact:") && ok;
+    ok = expect(store.search_archive(1, q, hits) && hits.count == 1 &&
+                    hits.items[0].role == MemoryRole::fact,
+                "an archived fact keeps its role") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_parity_with_memory_store();
     ok = test_restart_through_core() && ok;
@@ -562,6 +585,7 @@ int main() {
     ok = test_write_latency() && ok;
     ok = test_upgrade_from_v1() && ok;
     ok = test_sync_scope_and_tombstones() && ok;
+    ok = test_fact_role() && ok;
     if (!ok) {
         return 1;
     }

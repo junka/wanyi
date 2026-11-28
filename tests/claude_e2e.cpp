@@ -85,18 +85,19 @@ int main() {
         int calls = 0;
         ToolArgs last_args;
     } tools;
-    ToolCatalog catalog;
-    if (!tools.describe(catalog)) {
-        std::cerr << "cannot read the tool catalog\n";
-        return 1;
-    }
-    config.tools = claude::tools_from_catalog(catalog);
     claude::ClaudeInferenceEngine inference(config);
     RecordingOutput output;
     ContextBudget budget;
     budget.max_tokens = 1024;
     AgentCore core(events, store, router, store, counter, &compressor, rules, output,
                    &inference, &network, &tools, budget, AgentTimeouts{90000});
+    core.set_memory_tools(true);
+    ToolCatalog catalog;
+    if (!core.model_tool_catalog(catalog)) {
+        std::cerr << "cannot read the tool catalog\n";
+        return 1;
+    }
+    inference.set_tools(claude::tools_from_catalog(catalog));
 
     const auto start = std::chrono::steady_clock::now();
     auto run_turn = [&](AgentEvent event) {

@@ -2054,6 +2054,105 @@ bool test_tool_catalog() {
     return ok;
 }
 
+
+// Executor that declares a full catalog, leaving no room for built-ins.
+struct FullCatalogTools final : agent::ISystemToolExecutor {
+    bool describe(agent::ToolCatalog& catalog) noexcept override {
+        catalog = agent::ToolCatalog{};
+        for (std::size_t i = 0; i < catalog.items.size(); ++i) {
+            char name[8] = {'t', static_cast<char>('0' + i), '\0'};
+            catalog.items[i].name.assign(name);
+        }
+        catalog.count = catalog.items.size();
+        return true;
+    }
+    bool submit(const agent::ToolRequest&, agent::RequestId&) noexcept override { return false; }
+    agent::PollStatus poll(agent::RequestId, agent::Text&) noexcept override {
+        return agent::PollStatus::failed;
+    }
+};
+
+bool test_memory_tools() {
+    using namespace agent;
+
+    LoopHarness<CountingTools> h;
+    h.engine.push_named_tool(kRememberFactTool, "likes green tea");
+    h.engine.push_reply("ok");
+    bool ok = expect(h.events.try_push(text_event(1, "I like green tea")) && h.run(),
+                     "turn with a disabled memory tool runs");
+    ok = expect(h.engine.requests[1].steps.items[0].result.equals("unknown tool"),
+                "memory tools are off by default") && ok;
+    ToolCatalog catalog;
+    ok = expect(h.core.model_tool_catalog(catalog) && catalog.count == 2 &&
+                    catalog.find(ToolName{}) == nullptr,
+                "the model catalog is the executor's when built-ins are off") && ok;
+
+    ok = expect(h.core.set_memory_tools(true), "memory tools enabled while idle") && ok;
+    ToolName remember;
+    remember.assign(kRememberFactTool);
+    ok = expect(h.core.model_tool_catalog(catalog) && catalog.count == 3 &&
+                    catalog.find(remember) != nullptr &&
+                    !catalog.find(remember)->user_only &&
+                    !catalog.find(remember)->description.empty(),
+                "enabled built-ins are added to the model catalog") && ok;
+
+    h.engine.push_named_tool(kRememberFactTool, "likes green tea");
+    h.engine.push_named_tool(kRememberFactTool, "");
+    h.engine.push_reply("noted");
+    AgentEvent archived = text_event(2, "remember that I like green tea");
+    archived.retention = RetentionPolicy::archive_allowed;
+    ok = expect(h.events.try_push(archived) && h.run(), "memory tool turn runs") && ok;
+    const ToolSteps& steps = h.engine.requests[4].steps;
+    ok = expect(steps.count == 2 && !steps.items[0].failed &&
+                    steps.items[0].result.equals("remembered") && steps.items[1].failed &&
+                    steps.items[1].result.equals("empty fact"),
+                "remember_fact stores a fact and rejects an empty one") && ok;
+    ok = expect(h.tools.submits == 0, "built-ins never reach the executor") && ok;
+    MemoryContext context;
+    Text tea;
+    tea.assign("green tea");
+    ArchiveResults hits;
+    ok = expect(h.store.recall(1, Text{}, context) &&
+                    contains(context.protected_facts, "fact: likes green tea"),
+                "the fact is a protected fact of the active task") && ok;
+    ok = expect(h.store.search_archive(1, tea, hits) && hits.count >= 1,
+                "an archive_allowed event lets the fact be archived") && ok;
+
+    // Retention never widens: a task_only event keeps its fact out of the archive.
+    h.engine.push_named_tool(kRememberFactTool, "parks on level 3");
+    h.engine.push_reply("ok");
+    Text level;
+    level.assign("level 3");
+    ok = expect(h.events.try_push(text_event(3, "I park on level 3")) && h.run() &&
+                    h.store.recall(1, Text{}, context) &&
+                    contains(context.protected_facts, "parks on level 3") &&
+                    h.store.search_archive(1, level, hits) && hits.count == 0,
+                "a task_only event keeps the fact task-only") && ok;
+
+    // The policy gates built-ins like any tool.
+    linux_port::StaticToolPolicy deny_all;
+    LoopHarness<CountingTools> gated(AgentLimits{}, 0, &deny_all);
+    ok = expect(gated.core.set_memory_tools(true), "enabled") && ok;
+    gated.engine.push_named_tool(kRememberFactTool, "secret");
+    gated.engine.push_reply("ok");
+    ok = expect(gated.events.try_push(text_event(1, "x")) && gated.run() &&
+                    gated.engine.requests[1].steps.items[0].result.equals(
+                        "tool denied by policy") &&
+                    gated.store.recall(1, Text{}, context) &&
+                    !contains(context.protected_facts, "secret"),
+                "a denied remember_fact writes nothing") && ok;
+
+    gated.engine.push_named_tool(kRememberFactTool, "x");
+    ok = expect(gated.events.try_push(text_event(2, "y")), "queue accepts") && ok;
+    gated.core.tick(0);
+    ok = expect(!gated.core.set_memory_tools(false), "the setting is idle-only") && ok;
+
+    LoopHarness<FullCatalogTools> full;
+    ok = expect(full.core.set_memory_tools(true) && !full.core.model_tool_catalog(catalog),
+                "a full catalog leaves no room for built-ins and says so") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -2083,6 +2182,7 @@ int main() {
     ok = test_tool_approval() && ok;
     ok = test_realtime_bridge_tool_policy() && ok;
     ok = test_tool_catalog() && ok;
+    ok = test_memory_tools() && ok;
     if (!ok) {
         return 1;
     }

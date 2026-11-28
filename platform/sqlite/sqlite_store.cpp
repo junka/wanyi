@@ -15,7 +15,7 @@ bool append_entry(MemoryText& destination, MemoryRole role, bool protected_fact,
                   const char* text, std::size_t size) noexcept {
     MemoryText line;
     if (!line.append(protected_fact ? "[protected] " : "[recent] ") ||
-        !line.append(role == MemoryRole::user ? "user" : "agent") ||
+        !line.append(memory_role_name(role)) ||
         !line.append(": ") || !line.append(text, size) || !line.append("\n")) {
         return false;
     }

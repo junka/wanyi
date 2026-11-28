@@ -38,6 +38,10 @@ struct AgentTimeouts {
 // model again; a turn that wants more than max_tool_steps tool calls fails.
 // Values above kToolStepCapacity are clamped; 0 forbids model tool calls
 // (rule-engine tool calls are unaffected).
+// Name of the built-in memory tool (see AgentCore::set_memory_tools). It is
+// reserved: an executor tool with the same name is shadowed while enabled.
+constexpr const char* kRememberFactTool = "remember_fact";
+
 struct AgentLimits {
     std::uint8_t max_tool_steps = kToolStepCapacity;
 };
@@ -74,6 +78,15 @@ public:
     // reports it to the model as a failed step (or fails a rule-engine turn).
     // Returns false when no approval is pending. Same thread as tick().
     bool resolve_approval(bool approved) noexcept;
+    // Offer the model the built-in remember_fact tool (idle only). A call
+    // stores its argument as a protected fact of the active task, with the
+    // event's retention and sync scope, after the same catalog and policy
+    // checks as any tool. Off by default: the platform decides whether the
+    // model may write long-lived memory.
+    bool set_memory_tools(bool enabled) noexcept;
+    // The tools the model may call: the executor's catalog plus enabled
+    // built-ins. Inference adapters build their tool declarations from it.
+    bool model_tool_catalog(ToolCatalog& catalog) noexcept;
     // Re-read the executor's tool catalog (idle only), e.g. after a
     // peripheral that adds tools is attached. Loaded lazily otherwise.
     bool refresh_tool_catalog() noexcept;
@@ -98,6 +111,8 @@ private:
     TickResult enter_wait(AgentState state) noexcept;
     bool wait_expired(std::uint32_t limit_ms) noexcept;
     bool ensure_tool_catalog() noexcept;
+    bool is_memory_tool(const ToolName& name) const noexcept;
+    TickResult run_memory_tool() noexcept;
     TickResult submit_tool() noexcept;
     TickResult reject_tool(const char* reason) noexcept;
     TickResult request_approval() noexcept;
@@ -139,6 +154,7 @@ private:
     ToolRequest pending_tool_;
     ToolCatalog tool_catalog_;
     bool tool_catalog_loaded_ = false;
+    bool memory_tools_ = false;
     RequestId task_route_id_ = 0;
     RequestId compression_id_ = 0;
     RequestId request_id_ = 0;

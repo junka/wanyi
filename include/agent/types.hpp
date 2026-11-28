@@ -135,7 +135,21 @@ struct TaskRouteDecision {
 enum class MemoryRole : std::uint8_t {
     user,
     agent,
+    // A fact the model chose to keep (AgentCore memory tools); always protected.
+    fact,
 };
+
+inline const char* memory_role_name(MemoryRole role) noexcept {
+    switch (role) {
+        case MemoryRole::user:
+            return "user";
+        case MemoryRole::agent:
+            return "agent";
+        case MemoryRole::fact:
+            return "fact";
+    }
+    return "agent";
+}
 
 struct MemoryEntry {
     MemoryRole role = MemoryRole::user;

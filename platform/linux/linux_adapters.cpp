@@ -47,7 +47,7 @@ void release_slot(std::array<Slot, N>& slots, RequestId id) noexcept {
 
 bool append_entry(MemoryText& destination, const MemoryEntry& entry) noexcept {
     MemoryText line;
-    const char* role = entry.role == MemoryRole::user ? "user" : "agent";
+    const char* role = memory_role_name(entry.role);
     if (!line.append(entry.protected_fact ? "[protected] " : "[recent] ") ||
         !line.append(role) || !line.append(": ") ||
         !line.append(entry.text.c_str(), entry.text.size()) || !line.append("\n")) {
@@ -553,6 +553,13 @@ PollStatus StubInferenceEngine::poll(RequestId id,
     } else if (input.starts_with("tool:")) {
         decision.kind = DecisionKind::call_tool;
         if (!decision.tool_name.assign("echo") ||
+            !decision.tool_args.assign(input.c_str() + 5, input.size() - 5)) {
+            slot->active = false;
+            return PollStatus::failed;
+        }
+    } else if (input.starts_with("fact:")) {
+        decision.kind = DecisionKind::call_tool;
+        if (!decision.tool_name.assign("remember_fact") ||
             !decision.tool_args.assign(input.c_str() + 5, input.size() - 5)) {
             slot->active = false;
             return PollStatus::failed;

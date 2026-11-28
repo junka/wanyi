@@ -83,13 +83,6 @@ int main(int argc, char** argv) {
         if (const char* model = std::getenv("AGENT_CLAUDE_MODEL")) {
             config.model = model;
         }
-        // Offer exactly what the executor declares (minus user_only tools).
-        ToolCatalog catalog;
-        if (!tools.describe(catalog)) {
-            std::cerr << "cannot read the tool catalog\n";
-            return 2;
-        }
-        config.tools = claude::tools_from_catalog(catalog);
         claude_inference = std::make_unique<claude::ClaudeInferenceEngine>(config);
         inference = claude_inference.get();
         wait_timeout_ms = 90000;
@@ -106,6 +99,7 @@ int main(int argc, char** argv) {
     StaticToolPolicy tool_policy;
     tool_policy.set("echo", confirm_tools ? ToolVerdict::ask : ToolVerdict::allow);
     tool_policy.set("sensor_alert", ToolVerdict::allow);
+    tool_policy.set(kRememberFactTool, ToolVerdict::allow);
     StreamOutput output(std::cout);
     ContextBudget budget;
     budget.max_tokens = 192;
@@ -131,6 +125,20 @@ int main(int argc, char** argv) {
                 std::chrono::steady_clock::now() - start)
                 .count());
     };
+
+    // The model may keep facts it judges durable (remember_fact). Claude is
+    // offered exactly the tools the core accepts, minus user_only ones.
+    core.set_memory_tools(true);
+#if defined(AGENT_HAVE_CLAUDE)
+    if (claude_inference) {
+        ToolCatalog catalog;
+        if (!core.model_tool_catalog(catalog)) {
+            std::cerr << "cannot read the tool catalog\n";
+            return 2;
+        }
+        claude_inference->set_tools(claude::tools_from_catalog(catalog));
+    }
+#endif
 
     if (!core.restore_active_task()) {
         std::cerr << "cannot restore the active task\n";

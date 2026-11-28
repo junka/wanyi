@@ -40,6 +40,10 @@ constexpr const char* kToolDeniedByPolicy = "tool denied by policy";
 constexpr const char* kToolUnknown = "unknown tool";
 constexpr const char* kToolUserOnly = "tool not available to the model";
 constexpr const char* kToolCatalogFailed = "tool catalog unavailable";
+constexpr const char* kFactRemembered = "remembered";
+constexpr const char* kFactEmpty = "empty fact";
+constexpr const char* kFactNoTask = "no active task";
+constexpr const char* kFactWriteFailed = "memory write failed";
 constexpr const char* kToolDeniedByUser = "tool denied by user";
 constexpr const char* kApprovalTimedOut = "tool approval timed out";
 constexpr const char* kApprovalPublishFailed = "approval request could not be published";
@@ -51,7 +55,7 @@ std::uint32_t percent_of(std::uint32_t value, std::uint8_t percent) noexcept {
 
 bool append_archive_hit(MemoryText& archive, const ArchiveHit& hit) noexcept {
     MemoryText line;
-    const char* role = hit.role == MemoryRole::user ? "user" : "agent";
+    const char* role = memory_role_name(hit.role);
     char digits[10];
     std::size_t digit_count = 0;
     ArchiveId value = hit.id;
@@ -493,7 +497,7 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
         pending_tool_ = ToolRequest{};
         pending_tool_.name = decision.tool_name;
         pending_tool_.args = decision.tool_args;
-        if (tool_from_model_) {
+        if (tool_from_model_ && !is_memory_tool(pending_tool_.name)) {
             if (!ensure_tool_catalog()) {
                 return fail(kToolCatalogFailed);
             }
@@ -546,7 +550,82 @@ bool AgentCore::refresh_tool_catalog() noexcept {
     return ensure_tool_catalog();
 }
 
+bool AgentCore::set_memory_tools(bool enabled) noexcept {
+    if (state_ != AgentState::idle) {
+        return false;
+    }
+    memory_tools_ = enabled;
+    return true;
+}
+
+bool AgentCore::model_tool_catalog(ToolCatalog& catalog) noexcept {
+    catalog = ToolCatalog{};
+    if (tools_ != nullptr && !ensure_tool_catalog()) {
+        return false;
+    }
+    ToolCatalog result = tools_ != nullptr ? tool_catalog_ : ToolCatalog{};
+    if (memory_tools_) {
+        ToolName name;
+        name.assign(kRememberFactTool);
+        ToolDescriptor* slot = nullptr;
+        for (std::size_t i = 0; i < result.count; ++i) {
+            if (result.items[i].name.equals(kRememberFactTool)) {
+                slot = &result.items[i];  // the built-in shadows it
+            }
+        }
+        if (slot == nullptr) {
+            if (result.count == result.items.size()) {
+                return false;
+            }
+            slot = &result.items[result.count++];
+        }
+        *slot = ToolDescriptor{};
+        slot->name = name;
+        slot->description.assign(
+            "Keep a durable fact about the user or this task (preferences, "
+            "names, constraints) so it is available in later turns.");
+        slot->arg_hint.assign("The fact, as one short self-contained sentence.");
+    }
+    catalog = result;
+    return true;
+}
+
+bool AgentCore::is_memory_tool(const ToolName& name) const noexcept {
+    return memory_tools_ && name.equals(kRememberFactTool);
+}
+
+TickResult AgentCore::run_memory_tool() noexcept {
+    Text result;
+    PollStatus status = PollStatus::failed;
+    if (!tasks_.has_active_task()) {
+        result.assign(kFactNoTask);
+    } else if (pending_tool_.args.empty()) {
+        result.assign(kFactEmpty);
+    } else {
+        MemoryEntry entry;
+        entry.role = MemoryRole::fact;
+        entry.event_id = current_event_.id;
+        entry.timestamp_ms = current_event_.timestamp_ms;
+        entry.importance = 2;
+        // Never wider than what the user granted for this event.
+        entry.retention = current_event_.retention;
+        entry.sync = current_event_.sync;
+        entry.protected_fact = true;
+        entry.text.assign(pending_tool_.args.c_str(), pending_tool_.args.size());
+        if (memory_.remember(tasks_.active_task().id, entry)) {
+            status = PollStatus::ready;
+            result.assign(kFactRemembered);
+        } else {
+            result.assign(kFactWriteFailed);
+        }
+    }
+    return on_tool_result(status, result);
+}
+
 TickResult AgentCore::submit_tool() noexcept {
+    if (tool_from_model_ && is_memory_tool(pending_tool_.name)) {
+        return run_memory_tool();
+    }
     if (!tools_->submit(pending_tool_, request_id_)) {
         return fail(kToolSubmitFailed);
     }
