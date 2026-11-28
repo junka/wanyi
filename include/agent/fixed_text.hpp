@@ -92,6 +92,19 @@ public:
         return true;
     }
 
+    // Assign as much of text as fits, cut on a UTF-8 character boundary so a
+    // multi-byte character is never split. For bounded titles and labels.
+    void assign_prefix(const char* text, std::size_t length) noexcept {
+        std::size_t cut = length;
+        if (cut > capacity()) {
+            cut = capacity();
+            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+                --cut;
+            }
+        }
+        assign(text, cut);
+    }
+
     // Exact, case-sensitive substring test; an empty needle never matches.
     bool contains(const char* needle, std::size_t length) const noexcept {
         if (needle == nullptr || length == 0 || length > size_) {

@@ -222,6 +222,9 @@ enum class RealtimeEventKind : std::uint8_t {
     output_audio,
     tool_call,
     response_completed,
+    // The user barged in. When the provider tracks playback (for example after
+    // truncating its transcript to the audio actually played), message holds
+    // the part of the reply the user heard; otherwise it is empty.
     response_interrupted,
     error,
 };

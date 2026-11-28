@@ -482,11 +482,8 @@ PollStatus StubTaskRouter::poll(RequestId id, TaskRouteDecision& decision) noexc
             break;
     }
     if (decision.action == TaskRouteAction::new_task) {
-        const std::size_t title_size =
-            slot->request.event.text.size() < decision.new_task_title.capacity()
-                ? slot->request.event.text.size()
-                : decision.new_task_title.capacity();
-        decision.new_task_title.assign(slot->request.event.text.c_str(), title_size);
+        decision.new_task_title.assign_prefix(slot->request.event.text.c_str(),
+                                              slot->request.event.text.size());
     }
     slot->active = false;
     return PollStatus::ready;

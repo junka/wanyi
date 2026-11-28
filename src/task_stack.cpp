@@ -6,9 +6,7 @@ namespace agent {
 namespace {
 
 void assign_title(TaskTitle& title, const Text& text) noexcept {
-    const std::size_t length =
-        text.size() < title.capacity() ? text.size() : title.capacity();
-    title.assign(text.c_str(), length);
+    title.assign_prefix(text.c_str(), text.size());
 }
 
 }  // namespace

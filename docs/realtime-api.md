@@ -240,6 +240,7 @@ RTC 模式使用控制连接协商 ICE/DTLS-SRTP 与媒体能力；音频和视�
 5. **竞态**：完成事件早于路由完成时暂存（`deferred`），路由落地后再提交；打断立即丢弃累积回复。
 6. **超时与释放**：`set_wait_timeout_ms(ms)` 以 `pump()` 的 `now_ms`（`uint32_t` 回绕安全）限制每次后端等待，`0`（默认）关闭。路由超时：取消 router 请求，transcript 按 clarify 同样的规则落到活跃任务（无活跃任务则新建），turn 不丢失，计入 `route_timeouts()`。工具超时：取消执行器请求，并以 `"tool timed out"` 作为该 `call_id` 的结果回传，使 provider 能结束本次 response，计入 `tool_timeouts()`。`pump()` 返回 `false` 后、重建 session 前应调用 `reset()`：它取消在途的路由与工具请求并清空暂存/延迟状态，已绑定的任务和已写入的记忆保留。由 `test_realtime_bridge_wait_timeouts`、`test_realtime_bridge_reset_releases_backends` 固定。
 7. **工具目录与策略**：执行器声明了工具目录时，目录外的调用回传 `"unknown tool"`，`user_only` 工具回传 `"tool not available to the model"`，都不执行。`set_tool_policy(IToolPolicy*)` 让实时工具调用经过与 `AgentCore` 相同的策略（来源为 `ToolOrigin::realtime`）。实时 turn 不能暂停等人确认，所以 `ask` 按拒绝处理：工具不执行，该 `call_id` 收到 `"tool needs approval"`；`deny` 收到 `"tool denied by policy"`。两者都计入 `tool_calls_denied()`，provider 的 response 仍能结束。由 `test_realtime_bridge_tool_policy` 固定。
+8. **打断时只记录听到的部分**：被打断的回复不再整段丢弃，而是保留用户实际听到的部分，参考 LiveKit 和 Pipecat 的打断处理，以及 OpenAI Realtime 的 truncate。来源有两种，按优先级：provider 在 `response_interrupted` 的 `message` 里给出的已播放文本（例如它按实际播放的音频截断过转写）；否则由 `IOutputSink::heard_text_bytes(turn)` 报告本轮回复文本已经送达听者（说出或显示）的字节数，桥按 UTF-8 字符边界截取。截取结果加上 ` [interrupted]` 标记，按完成的 turn 写入记忆并计入轮数，避免下一轮模型以为用户听完了整句。两种来源都没有（默认）时，行为与以前相同：丢弃部分回复。路由未完成时同样延后记录。由 `test_realtime_interruption_keeps_heard_text` 固定。
 
 `SessionId`/`TurnId`/`TaskId` 是不同类型，bridge 是唯一的翻译边界，绝不混用。
 

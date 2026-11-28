@@ -2338,6 +2338,104 @@ bool test_chained_compressor() {
     return ok;
 }
 
+
+// Output sink that reports how much reply text was heard before a barge-in.
+struct HearingSink final : agent::RealtimeAgentBridge::IOutputSink {
+    bool on_text_delta(const agent::Text&) noexcept override { return true; }
+    bool on_audio(const agent::RealtimeEvent&) noexcept override { return true; }
+    std::size_t heard_text_bytes(agent::RealtimeTurnId) noexcept override { return heard; }
+    std::size_t heard = 0;
+};
+
+bool interrupted_turn(agent::RealtimeSessionId id, agent::RealtimeAgentBridge::IOutputSink* sink,
+                      const char* reply, const char* provider_heard, agent::MemoryContext& after,
+                      std::size_t& turns) {
+    using namespace agent;
+    using namespace agent::linux_port;
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+    StubTaskRouter router;
+    LoopbackRealtimeSession session;
+    RealtimeAgentBridge bridge(session, tasks, router, store, nullptr, nullptr);
+    bridge.set_output_sink(sink);
+    if (!open_bridge_session(session, id) ||
+        !inject(session, RealtimeEventKind::input_transcript_final, "tell me a story")) {
+        return false;
+    }
+    for (int i = 0; i < 8; ++i) {
+        bridge.pump(id, 1, 1000);
+    }
+    RealtimeEvent e;
+    e.kind = RealtimeEventKind::response_interrupted;
+    e.turn_id = 1;
+    e.message.assign(provider_heard);
+    if (!inject(session, RealtimeEventKind::output_text_delta, reply) ||
+        !bridge.pump(id, 1, 1000) ||
+        session.inject_server_event(e) != RealtimeResult::accepted) {
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        bridge.pump(id, 1, 1000);
+    }
+    TaskSnapshot snapshot;
+    turns = store.load(1, snapshot) ? snapshot.turn_count : 0;
+    return store.recall(1, Text{}, after);
+}
+
+bool test_realtime_interruption_keeps_heard_text() {
+    using namespace agent;
+
+    MemoryContext after;
+    std::size_t turns = 0;
+    HearingSink sink;
+    sink.heard = 9;
+    bool ok = expect(interrupted_turn(96, &sink, "Once upon a time", "", after, turns) &&
+                         contains(after.recent, "agent: Once upon [interrupted]") &&
+                         !contains(after.recent, "a time") && turns == 1,
+                     "only the heard part of an interrupted reply is kept, marked as cut");
+
+    sink.heard = 7;  // inside the third byte-triple: back off to a character boundary
+    ok = expect(interrupted_turn(97, &sink, "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96", "", after,
+                                 turns) &&
+                    contains(after.recent, "agent: \xE4\xBD\xA0\xE5\xA5\xBD [interrupted]"),
+                "the heard prefix is cut on a UTF-8 boundary") && ok;
+
+    ok = expect(interrupted_turn(98, nullptr, "Once upon a time", "Once upon a", after, turns) &&
+                    contains(after.recent, "agent: Once upon a [interrupted]"),
+                "a provider-reported heard transcript is used as is") && ok;
+
+    // A transcript longer than a task title is cut on a character boundary.
+    {
+        using namespace agent::linux_port;
+        LinuxAgentStore store;
+        TaskStack tasks(store);
+        StubTaskRouter router;
+        LoopbackRealtimeSession session;
+        RealtimeAgentBridge bridge(session, tasks, router, store, nullptr, nullptr);
+        // "a" + 30 three-byte characters: a byte cut at 63 would split one.
+        std::string long_text = "a";
+        for (int i = 0; i < 30; ++i) {
+            long_text += "\xE4\xBD\xA0";
+        }
+        ok = expect(open_bridge_session(session, 100) &&
+                        inject(session, RealtimeEventKind::input_transcript_final,
+                               long_text.c_str()),
+                    "long transcript injected") && ok;
+        for (int i = 0; i < 8; ++i) {
+            bridge.pump(100, 1, 1000);
+        }
+        TaskSnapshot snapshot;
+        ok = expect(store.load(1, snapshot) && snapshot.title.size() == 61,
+                    "a truncated title never splits a UTF-8 character") && ok;
+    }
+
+    sink.heard = 0;
+    ok = expect(interrupted_turn(99, &sink, "Once upon a time", "", after, turns) &&
+                    !contains(after.recent, "Once upon") && turns == 0,
+                "nothing heard: the partial reply is discarded as before") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -2370,6 +2468,7 @@ int main() {
     ok = test_memory_tools() && ok;
     ok = test_fact_invalidation() && ok;
     ok = test_chained_compressor() && ok;
+    ok = test_realtime_interruption_keeps_heard_text() && ok;
     if (!ok) {
         return 1;
     }

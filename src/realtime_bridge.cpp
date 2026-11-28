@@ -3,13 +3,27 @@
 namespace agent {
 namespace {
 
+// Largest prefix of text no longer than limit that ends on a UTF-8 boundary.
+std::size_t utf8_prefix(const char* text, std::size_t size, std::size_t limit) noexcept {
+    if (size <= limit) {
+        return size;
+    }
+    std::size_t cut = limit;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return cut;
+}
+
+constexpr const char kInterruptedMark[] = " [interrupted]";
+
 bool assign_truncated(Text& destination,
                       const char* source,
                       std::size_t size) noexcept {
-    // Titles/events are bounded; truncate at a byte boundary rather than fail.
-    const std::size_t limit =
-        size < destination.capacity() ? size : destination.capacity();
-    return destination.assign(source, limit);
+    // Titles/events are bounded; truncate on a UTF-8 boundary rather than fail
+    // (never split a multi-byte character).
+    destination.assign_prefix(source, size);
+    return true;
 }
 
 }  // namespace
@@ -192,7 +206,17 @@ bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
         }
 
         case RealtimeEventKind::response_interrupted:
-            // Partial reply is discarded; nothing is persisted for it.
+            if (keep_heard_reply(event, session_id)) {
+                // Record what the user heard, like a completed turn.
+                if (route_pending_ || transcript_buffered_) {
+                    deferred_completion_ = true;
+                    deferred_turn_ = event.turn_id;
+                    deferred_session_ = session_id;
+                    return true;
+                }
+                return finalize_turn(session_id, event.turn_id);
+            }
+            // Nothing is known to have been heard: discard the partial reply.
             reply_active_ = false;
             reply_.clear();
             reply_overflow_ = false;
@@ -324,6 +348,33 @@ bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision) noexcept {
         deferred_turn_ == pending_turn_) {
         return finalize_turn(pending_session_, pending_turn_);
     }
+    return true;
+}
+
+bool RealtimeAgentBridge::keep_heard_reply(const RealtimeEvent& event,
+                                           RealtimeSessionId session_id) noexcept {
+    const bool same_turn = reply_active_ && reply_session_ == session_id &&
+                           reply_turn_ == event.turn_id;
+    Text heard;
+    if (!event.message.empty()) {
+        heard = event.message;  // the provider's own account of playback
+    } else if (same_turn && sink_ != nullptr) {
+        std::size_t bytes = sink_->heard_text_bytes(event.turn_id);
+        bytes = bytes < reply_.size() ? bytes : reply_.size();
+        heard.assign(reply_.c_str(), utf8_prefix(reply_.c_str(), reply_.size(), bytes));
+    }
+    if (heard.empty()) {
+        return false;
+    }
+    // Mark the cut so a later turn does not read it as a finished answer.
+    const std::size_t mark = sizeof(kInterruptedMark) - 1;
+    const std::size_t room = heard.capacity() - mark;
+    reply_.assign(heard.c_str(), utf8_prefix(heard.c_str(), heard.size(), room));
+    reply_.append(kInterruptedMark);
+    reply_overflow_ = false;
+    reply_active_ = true;
+    reply_session_ = session_id;
+    reply_turn_ = event.turn_id;
     return true;
 }
 

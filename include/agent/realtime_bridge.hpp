@@ -57,6 +57,14 @@ public:
         virtual ~IOutputSink() = default;
         virtual bool on_text_delta(const Text& delta) noexcept = 0;
         virtual bool on_audio(const RealtimeEvent& event) noexcept = 0;
+        // Bytes of this turn's streamed reply text that reached the listener
+        // (spoken or shown) when the turn was interrupted. A local TTS knows
+        // it exactly; provider audio can map played audio time to text. The
+        // default 0 means unknown, and nothing of the reply is kept.
+        virtual std::size_t heard_text_bytes(RealtimeTurnId turn_id) noexcept {
+            (void)turn_id;
+            return 0;
+        }
     };
 
     // Optional; when null, deltas and audio are dropped after acknowledgement
@@ -122,6 +130,7 @@ private:
     bool commit_route(TaskRouteDecision decision) noexcept;
     bool wait_expired(std::uint32_t started_ms, std::uint32_t now_ms) const noexcept;
     bool record_turn() noexcept;
+    bool keep_heard_reply(const RealtimeEvent& event, RealtimeSessionId session_id) noexcept;
     bool finalize_turn(RealtimeSessionId session_id,
                        RealtimeTurnId turn_id) noexcept;
     bool submit_tool_call(const RealtimeEvent& event, std::uint32_t now_ms) noexcept;
