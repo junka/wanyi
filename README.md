@@ -12,6 +12,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [Realtime multimodal API and wire protocol](docs/realtime-api.md)
 - [Platform porting guide](docs/porting.md)
 - [Storage design (SQLite)](docs/storage.md)
+- [Cloud sync design (per-user drive backups; schema reservations done)](docs/cloud-sync.md)
 
 ## Runtime flow
 
@@ -112,7 +113,11 @@ one transaction committed with WAL, `synchronous=FULL` and `fullfsync`, so a
 `remember()` that returns has reached stable storage; quotas fail instead of
 evicting; erasure purges the FTS index and WAL. It builds when CMake finds
 SQLite3. Event timestamps are wall-clock Unix milliseconds (64-bit) so
-persisted tasks stay ordered across restarts. Design and measurements:
+persisted tasks stay ordered across restarts. Schema v2 reserves cloud
+sync: every task/record has a UUIDv7 and a `SyncScope` (default
+`local_only`; set it on `AgentEvent` or with
+`AgentCore::set_task_sync_scope()`), the database has a device id, and
+erasure writes tombstones. Design and measurements:
 [docs/storage.md](docs/storage.md).
 
 ```sh

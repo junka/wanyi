@@ -37,7 +37,7 @@ struct WriteStats {
 // adapter: it allocates for error strings and is not meant for MCUs.
 class SqliteAgentStore final : public ITaskSnapshotStore, public ITaskMemory {
 public:
-    static constexpr int kSchemaVersion = 1;
+    static constexpr int kSchemaVersion = 2;
 
     explicit SqliteAgentStore(SqliteStoreLimits limits = {}) noexcept;
     ~SqliteAgentStore() override;
@@ -46,7 +46,10 @@ public:
 
     // Opens or creates the database (file mode 0600) and migrates the
     // schema. Fails on SQLite < 3.34, missing FTS5, or a newer schema.
-    bool open(const char* path) noexcept;
+    bool open(const char* path) noexcept { return open(path, kSchemaVersion); }
+    // Tools/tests only: migrate no further than schema_version. The store's
+    // methods require kSchemaVersion; an older schema is for upgrade tests.
+    bool open(const char* path, int schema_version) noexcept;
     void close() noexcept;
     bool is_open() const noexcept { return db_ != nullptr; }
     const std::string& last_error() const noexcept { return last_error_; }
@@ -72,6 +75,9 @@ public:
     bool erase_task(TaskId task_id) noexcept override;
 
     std::size_t archive_size(TaskId task_id) noexcept;
+    // Stable random identity of this database, created with schema v2; the
+    // cloud backup names this device's directory after it.
+    bool device_id(std::array<std::uint8_t, 16>& id) noexcept;
 
 private:
     class Transaction;
@@ -86,7 +92,7 @@ private:
     class ResetGuard;
     bool exec(const char* sql) noexcept;
     bool fail(const char* context) noexcept;
-    bool migrate() noexcept;
+    bool migrate(int target_version) noexcept;
     bool task_exists(TaskId id, bool& exists) noexcept;
     bool count(const char* sql, TaskId task_id, std::int64_t& value) noexcept;
     bool read_snapshot(sqlite3_stmt* stmt, TaskSnapshot& snapshot) noexcept;

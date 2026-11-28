@@ -112,21 +112,87 @@ CREATE TRIGGER archive_ad AFTER DELETE ON archive BEGIN
 END;
 )sql";
 
+// Schema v2: cloud-sync reservations (docs/cloud-sync.md §9). uuid7()
+// is registered on every connection by open().
+constexpr const char* kSchemaV2 = R"sql(
+ALTER TABLE tasks   ADD COLUMN uuid BLOB;
+ALTER TABLE tasks   ADD COLUMN sync_scope INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE memory  ADD COLUMN uuid BLOB;
+ALTER TABLE memory  ADD COLUMN sync_scope INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE archive ADD COLUMN uuid BLOB;
+ALTER TABLE archive ADD COLUMN sync_scope INTEGER NOT NULL DEFAULT 0;
+
+UPDATE tasks  SET uuid = uuid7() WHERE uuid IS NULL;
+UPDATE memory SET uuid = uuid7() WHERE uuid IS NULL;
+-- An archive row is a copy of a memory record and keeps its identity.
+UPDATE archive SET uuid = COALESCE(
+  (SELECT m.uuid FROM memory m WHERE m.seq = archive.memory_seq), uuid7())
+  WHERE uuid IS NULL;
+
+CREATE UNIQUE INDEX tasks_uuid   ON tasks(uuid);
+CREATE UNIQUE INDEX memory_uuid  ON memory(uuid);
+CREATE UNIQUE INDEX archive_uuid ON archive(uuid);
+CREATE TRIGGER tasks_uuid_required BEFORE INSERT ON tasks WHEN new.uuid IS NULL
+  BEGIN SELECT RAISE(ABORT, 'uuid required'); END;
+CREATE TRIGGER memory_uuid_required BEFORE INSERT ON memory WHEN new.uuid IS NULL
+  BEGIN SELECT RAISE(ABORT, 'uuid required'); END;
+CREATE TRIGGER archive_uuid_required BEFORE INSERT ON archive WHEN new.uuid IS NULL
+  BEGIN SELECT RAISE(ABORT, 'uuid required'); END;
+
+CREATE TABLE identity (
+  key   TEXT PRIMARY KEY,
+  value BLOB NOT NULL
+);
+INSERT INTO identity(key, value) VALUES ('device_id', randomblob(16));
+
+-- Erasures to propagate to other devices' backups. entity: 1 task, 2 record.
+CREATE TABLE sync_tombstones (
+  uuid         BLOB PRIMARY KEY,
+  entity       INTEGER NOT NULL,
+  erased_at_ms INTEGER NOT NULL
+);
+)sql";
+
+// UUIDv7: 48-bit Unix milliseconds, version 7, then random bits from SQLite's
+// OS-seeded PRNG. Time-ordered across rows; collisions are negligible.
+void uuid7_function(sqlite3_context* context, int, sqlite3_value**) {
+    unsigned char bytes[16];
+    sqlite3_randomness(sizeof(bytes), bytes);
+    const auto ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    for (int i = 0; i < 6; ++i) {
+        bytes[i] = static_cast<unsigned char>(ms >> (8 * (5 - i)));
+    }
+    bytes[6] = static_cast<unsigned char>((bytes[6] & 0x0F) | 0x70);
+    bytes[8] = static_cast<unsigned char>((bytes[8] & 0x3F) | 0x80);
+    sqlite3_result_blob(context, bytes, sizeof(bytes), SQLITE_TRANSIENT);
+}
+
+sqlite3_int64 wall_clock_ms() noexcept {
+    return static_cast<sqlite3_int64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
 // Statements (cached by pointer identity).
 constexpr const char* kTaskExists = "SELECT 1 FROM tasks WHERE id = ?1";
 constexpr const char* kSaveTask =
-    "INSERT INTO tasks(id, status, title, summary, updated_at_ms, turn_count) "
-    "VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET "
+    "INSERT INTO tasks(id, status, title, summary, updated_at_ms, turn_count, sync_scope, "
+    "uuid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, uuid7()) ON CONFLICT(id) DO UPDATE SET "
     "status = excluded.status, title = excluded.title, summary = excluded.summary, "
-    "updated_at_ms = excluded.updated_at_ms, turn_count = excluded.turn_count";
+    "updated_at_ms = excluded.updated_at_ms, turn_count = excluded.turn_count, "
+    "sync_scope = excluded.sync_scope";
 constexpr const char* kCountTasks = "SELECT COUNT(*) FROM tasks WHERE ?1 >= 0";
 constexpr const char* kLoadTask =
-    "SELECT id, status, title, summary, updated_at_ms, turn_count FROM tasks WHERE id = ?1";
+    "SELECT id, status, title, summary, updated_at_ms, turn_count, sync_scope FROM tasks WHERE id = ?1";
 constexpr const char* kListSuspended =
-    "SELECT id, status, title, summary, updated_at_ms, turn_count FROM tasks "
+    "SELECT id, status, title, summary, updated_at_ms, turn_count, sync_scope FROM tasks "
     "WHERE status = 1 ORDER BY updated_at_ms DESC, id DESC LIMIT ?1";
 constexpr const char* kLoadActive =
-    "SELECT id, status, title, summary, updated_at_ms, turn_count FROM tasks "
+    "SELECT id, status, title, summary, updated_at_ms, turn_count, sync_scope FROM tasks "
     "WHERE status = 0 LIMIT 1";
 constexpr const char* kNextTaskId =
     "SELECT MAX((SELECT value FROM meta WHERE key = 'next_task_id'), "
@@ -147,14 +213,16 @@ constexpr const char* kCountArchive = "SELECT COUNT(*) FROM archive WHERE ?1 >= 
 constexpr const char* kCountTaskArchive = "SELECT COUNT(*) FROM archive WHERE task_id = ?1";
 constexpr const char* kInsertMemory =
     "INSERT INTO memory(task_id, role, event_id, timestamp_ms, importance, retention, "
-    "protected, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+    "protected, text, sync_scope, uuid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, uuid7())";
 constexpr const char* kArchiveMemory =
-    "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text) "
-    "SELECT task_id, seq, role, event_id, timestamp_ms, text FROM memory "
+    "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text, "
+    "uuid, sync_scope) SELECT task_id, seq, role, event_id, timestamp_ms, text, uuid, "
+    "sync_scope FROM memory "
     "WHERE seq = ?1 AND retention = 1";
 constexpr const char* kArchiveTask =
-    "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text) "
-    "SELECT task_id, seq, role, event_id, timestamp_ms, text FROM memory "
+    "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text, "
+    "uuid, sync_scope) SELECT task_id, seq, role, event_id, timestamp_ms, text, uuid, "
+    "sync_scope FROM memory "
     "WHERE task_id = ?1 AND retention = 1 ORDER BY seq";
 constexpr const char* kLeaveWindow =
     "UPDATE memory SET in_recent = 0 WHERE task_id = ?1 AND in_recent = 1 AND seq NOT IN "
@@ -174,6 +242,14 @@ constexpr const char* kSearchScan =
     "SELECT id, role, event_id, timestamp_ms, text FROM archive "
     "WHERE task_id = ?1 AND instr(text, ?2) > 0 ORDER BY id DESC LIMIT ?3";
 constexpr const char* kEraseMemory = "DELETE FROM memory WHERE task_id = ?1";
+constexpr const char* kTombstoneRecords =
+    "INSERT OR IGNORE INTO sync_tombstones(uuid, entity, erased_at_ms) "
+    "SELECT uuid, 2, ?2 FROM memory WHERE task_id = ?1 "
+    "UNION SELECT uuid, 2, ?2 FROM archive WHERE task_id = ?1";
+constexpr const char* kTombstoneTask =
+    "INSERT OR IGNORE INTO sync_tombstones(uuid, entity, erased_at_ms) "
+    "SELECT uuid, 1, ?2 FROM tasks WHERE id = ?1";
+constexpr const char* kDeviceId = "SELECT value FROM identity WHERE key = 'device_id'";
 constexpr const char* kEraseArchive = "DELETE FROM archive WHERE task_id = ?1";
 constexpr const char* kClearCompacted =
     "UPDATE tasks SET compacted_recent = NULL WHERE id = ?1";
@@ -299,7 +375,7 @@ void SqliteAgentStore::record_commit(std::uint64_t elapsed_us) noexcept {
     }
 }
 
-bool SqliteAgentStore::open(const char* path) noexcept {
+bool SqliteAgentStore::open(const char* path, int schema_version) noexcept {
     close();
     if (sqlite3_libversion_number() < 3034000) {
         last_error_ = "SQLite 3.34 or newer is required (trigram tokenizer)";
@@ -317,6 +393,12 @@ bool SqliteAgentStore::open(const char* path) noexcept {
         close();
         return false;
     }
+    if (sqlite3_create_function_v2(db_, "uuid7", 0, SQLITE_UTF8, nullptr, uuid7_function,
+                                   nullptr, nullptr, nullptr) != SQLITE_OK) {
+        fail("register uuid7");
+        close();
+        return false;
+    }
     const bool configured = exec("PRAGMA journal_mode = WAL") &&
                             exec("PRAGMA synchronous = FULL") &&
                             // On Apple platforms fsync() does not flush the
@@ -326,14 +408,14 @@ bool SqliteAgentStore::open(const char* path) noexcept {
                             exec("PRAGMA foreign_keys = ON") &&
                             exec("PRAGMA secure_delete = ON") &&
                             exec("PRAGMA busy_timeout = 0");
-    if (!configured || !migrate()) {
+    if (!configured || !migrate(schema_version)) {
         close();
         return false;
     }
     return true;
 }
 
-bool SqliteAgentStore::migrate() noexcept {
+bool SqliteAgentStore::migrate(int target_version) noexcept {
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "PRAGMA user_version", -1, &stmt, nullptr) != SQLITE_OK) {
         return fail("read schema version");
@@ -348,19 +430,31 @@ bool SqliteAgentStore::migrate() noexcept {
         last_error_ = "database schema is newer than this build";
         return false;
     }
-    if (version == kSchemaVersion) {
-        return true;
-    }
-    // version 0: fresh database. Later versions add steps here in order.
-    Transaction txn(*this);
-    if (!txn.began() || !exec(kSchemaV1) || !exec("PRAGMA user_version = 1")) {
-        if (last_error_.find("fts5") != std::string::npos ||
-            last_error_.find("tokenizer") != std::string::npos) {
-            last_error_ = "SQLite FTS5 with the trigram tokenizer is required";
+    // Each step runs in its own transaction; a fresh database walks the same
+    // chain as an upgraded one, so every step is exercised by every open.
+    if (version < 1 && target_version >= 1) {
+        Transaction txn(*this);
+        if (!txn.began() || !exec(kSchemaV1) || !exec("PRAGMA user_version = 1")) {
+            if (last_error_.find("fts5") != std::string::npos ||
+                last_error_.find("tokenizer") != std::string::npos) {
+                last_error_ = "SQLite FTS5 with the trigram tokenizer is required";
+            }
+            return false;
         }
-        return false;
+        if (!txn.commit()) {
+            return false;
+        }
+        version = 1;
     }
-    return txn.commit();
+    if (version < 2 && target_version >= 2) {
+        Transaction txn(*this);
+        if (!txn.began() || !exec(kSchemaV2) || !exec("PRAGMA user_version = 2") ||
+            !txn.commit()) {
+            return false;
+        }
+        version = 2;
+    }
+    return true;
 }
 
 bool SqliteAgentStore::task_exists(TaskId id, bool& exists) noexcept {
@@ -396,6 +490,7 @@ bool SqliteAgentStore::read_snapshot(sqlite3_stmt* stmt, TaskSnapshot& snapshot)
     snapshot.status = static_cast<TaskStatus>(sqlite3_column_int(stmt, 1));
     snapshot.updated_at_ms = column_u64(stmt, 4);
     snapshot.turn_count = column_u32(stmt, 5);
+    snapshot.sync = static_cast<SyncScope>(sqlite3_column_int(stmt, 6));
     if (!column_text(stmt, 2, snapshot.title) || !column_text(stmt, 3, snapshot.summary)) {
         last_error_ = "stored task text exceeds capacity";
         return false;
@@ -437,6 +532,7 @@ bool SqliteAgentStore::save(const TaskSnapshot& snapshot) noexcept {
                       static_cast<int>(snapshot.summary.size()), SQLITE_STATIC);
     sqlite3_bind_int64(stmt, 5, as_int64(snapshot.updated_at_ms));
     sqlite3_bind_int64(stmt, 6, snapshot.turn_count);
+    sqlite3_bind_int(stmt, 7, static_cast<int>(snapshot.sync));
     if (sqlite3_step(stmt) != SQLITE_DONE) {
         return fail("save task");
     }
@@ -537,7 +633,16 @@ bool SqliteAgentStore::erase(TaskId id) noexcept {
         return false;
     }
     Transaction txn(*this);
-    sqlite3_stmt* stmt = txn.began() ? prepare(kEraseTask) : nullptr;
+    sqlite3_stmt* stmt = txn.began() ? prepare(kTombstoneTask) : nullptr;
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, id);
+    sqlite3_bind_int64(stmt, 2, wall_clock_ms());
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("tombstone task");
+    }
+    stmt = prepare(kEraseTask);
     if (stmt == nullptr) {
         return false;
     }
@@ -680,6 +785,7 @@ bool SqliteAgentStore::remember(TaskId task_id, const MemoryEntry& entry) noexce
     sqlite3_bind_int(stmt, 7, entry.protected_fact ? 1 : 0);
     sqlite3_bind_text(stmt, 8, entry.text.c_str(), static_cast<int>(entry.text.size()),
                       SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 9, static_cast<int>(entry.sync));
     if (sqlite3_step(stmt) != SQLITE_DONE) {
         return fail("insert memory");
     }
@@ -840,6 +946,15 @@ bool SqliteAgentStore::erase_task(TaskId task_id) noexcept {
     if (!txn.began()) {
         return false;
     }
+    sqlite3_stmt* tombstone = prepare(kTombstoneRecords);
+    if (tombstone == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(tombstone, 1, task_id);
+    sqlite3_bind_int64(tombstone, 2, wall_clock_ms());
+    if (sqlite3_step(tombstone) != SQLITE_DONE) {
+        return fail("tombstone records");
+    }
     for (const char* sql : {kEraseArchive, kEraseMemory, kClearCompacted}) {
         sqlite3_stmt* stmt = prepare(sql);
         if (stmt == nullptr) {
@@ -859,6 +974,17 @@ std::size_t SqliteAgentStore::archive_size(TaskId task_id) noexcept {
     return db_ != nullptr && count(kCountTaskArchive, task_id, value)
                ? static_cast<std::size_t>(value)
                : 0;
+}
+
+bool SqliteAgentStore::device_id(std::array<std::uint8_t, 16>& id) noexcept {
+    ResetGuard reset(*this);
+    sqlite3_stmt* stmt = db_ != nullptr ? prepare(kDeviceId) : nullptr;
+    if (stmt == nullptr || sqlite3_step(stmt) != SQLITE_ROW ||
+        sqlite3_column_bytes(stmt, 0) != static_cast<int>(id.size())) {
+        return false;
+    }
+    std::memcpy(id.data(), sqlite3_column_blob(stmt, 0), id.size());
+    return true;
 }
 
 }  // namespace agent::sqlite

@@ -404,6 +404,151 @@ bool test_write_latency() {
     return expect(ok && commits == 200, "every write commits once") && ok;
 }
 
+// Read-only inspection through a second connection (WAL allows it).
+class Inspect {
+public:
+    explicit Inspect(const char* path) {
+        sqlite3_open_v2(path, &db_, SQLITE_OPEN_READONLY, nullptr);
+    }
+    ~Inspect() { sqlite3_close(db_); }
+    std::int64_t integer(const char* sql) {
+        sqlite3_stmt* stmt = nullptr;
+        std::int64_t value = -1;
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW) {
+            value = sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        return value;
+    }
+
+private:
+    sqlite3* db_ = nullptr;
+};
+
+bool test_upgrade_from_v1() {
+    TempDb db;
+    bool ok = true;
+    {
+        SqliteAgentStore v1;
+        ok = expect(v1.open(db.path(), 1), "a v1 database can be created for the test") && ok;
+    }
+    sqlite3* raw = nullptr;
+    sqlite3_open(db.path(), &raw);
+    const char* seed =
+        "INSERT INTO tasks(id, status, title, summary, updated_at_ms, turn_count) "
+        "VALUES (1, 0, 'legacy', '', 1000, 3);"
+        "INSERT INTO memory(task_id, role, event_id, timestamp_ms, importance, retention, "
+        "protected, text) VALUES (1, 0, 1, 1000, 0, 1, 0, 'legacy fact');"
+        "INSERT INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text) "
+        "VALUES (1, 1, 0, 1, 1000, 'legacy fact');";
+    ok = expect(sqlite3_exec(raw, seed, nullptr, nullptr, nullptr) == SQLITE_OK,
+                "v1 rows seeded") && ok;
+    sqlite3_close(raw);
+
+    std::array<std::uint8_t, 16> device{};
+    std::array<std::uint8_t, 16> again{};
+    {
+        SqliteAgentStore store;
+        ok = expect(store.open(db.path()), "a v1 database upgrades on open") && ok;
+        ok = expect(store.device_id(device), "the upgrade creates a device id") && ok;
+        TaskSnapshot legacy;
+        Text q;
+        q.assign("legacy");
+        ArchiveResults hits;
+        ok = expect(store.load(1, legacy) && legacy.title.equals("legacy") &&
+                        legacy.sync == SyncScope::local_only &&
+                        store.search_archive(1, q, hits) && hits.count == 1 &&
+                        store.remember(1, entry(MemoryRole::user, "after upgrade")),
+                    "upgraded data stays readable and writable, defaulting to local_only") &&
+             ok;
+    }
+    Inspect inspect(db.path());
+    ok = expect(inspect.integer("PRAGMA user_version") == 2, "schema is now v2") && ok;
+    ok = expect(inspect.integer("SELECT COUNT(*) FROM tasks WHERE length(uuid) = 16") == 1 &&
+                    inspect.integer("SELECT COUNT(*) FROM memory WHERE length(uuid) <> 16 "
+                                    "OR uuid IS NULL") == 0 &&
+                    inspect.integer("SELECT COUNT(*) FROM archive a JOIN memory m "
+                                    "ON a.memory_seq = m.seq WHERE a.uuid = m.uuid") == 1,
+                "existing rows are backfilled; an archive copy keeps its record's uuid") && ok;
+    ok = expect(inspect.integer("SELECT COUNT(*) FROM memory WHERE "
+                                "substr(hex(uuid), 13, 1) = '7' AND "
+                                "substr(hex(uuid), 17, 1) IN ('8','9','A','B')") == 2,
+                "uuids are version 7 with the RFC variant") && ok;
+    {
+        SqliteAgentStore store;
+        ok = expect(store.open(db.path()) && store.device_id(again) && again == device,
+                    "the device id is stable across opens") && ok;
+    }
+    return ok;
+}
+
+bool test_sync_scope_and_tombstones() {
+    TempDb db;
+    SqliteAgentStore store;
+    bool ok = expect(store.open(db.path()), "store opens");
+    Agent agent(store);
+
+    AgentEvent cloud_fact;
+    cloud_fact.id = 1;
+    cloud_fact.timestamp_ms = 1000;
+    cloud_fact.text.assign("shared shopping list");
+    cloud_fact.sync = SyncScope::cloud;
+    cloud_fact.retention = RetentionPolicy::archive_allowed;
+    agent.events.try_push(cloud_fact);
+    for (int i = 0; i < 16; ++i) {
+        agent.core.tick();
+    }
+    ok = expect(agent.output.count == 1 && !agent.output.last.is_error,
+                "a cloud-scoped turn completes") && ok;
+    ok = expect(agent.turn(2, "private note"), "a local turn completes") && ok;
+
+    {
+        Inspect inspect(db.path());
+        ok = expect(inspect.integer("SELECT sync_scope FROM tasks WHERE id = 1") == 1,
+                    "a task inherits the cloud opt-in of the event that created it") && ok;
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM memory WHERE sync_scope = 1") == 2 &&
+                        inspect.integer("SELECT COUNT(*) FROM memory WHERE sync_scope = 0") == 2,
+                    "each record carries its own event's scope (user and agent entries)") &&
+             ok;
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM archive WHERE sync_scope = 1") == 2,
+                    "archive copies keep the record's scope") && ok;
+    }
+
+    ok = expect(agent.core.set_task_sync_scope(1, SyncScope::local_only), "opt out") && ok;
+    TaskSnapshot snapshot;
+    ok = expect(store.load(1, snapshot) && snapshot.sync == SyncScope::local_only &&
+                    agent.core.tasks().active_task().sync == SyncScope::local_only,
+                "set_task_sync_scope persists and updates the active copy") && ok;
+
+    std::int64_t records = 0;
+    {
+        Inspect inspect(db.path());
+        records = inspect.integer("SELECT COUNT(*) FROM memory WHERE task_id = 1");
+    }
+    ok = expect(agent.core.erase_task(1), "erase succeeds") && ok;
+    {
+        Inspect inspect(db.path());
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM sync_tombstones WHERE entity = 1") ==
+                            1 &&
+                        inspect.integer("SELECT COUNT(*) FROM sync_tombstones WHERE entity = 2") ==
+                            records &&
+                        inspect.integer("SELECT MIN(erased_at_ms) FROM sync_tombstones") >
+                            1700000000000LL,
+                    "erasure leaves wall-clock tombstones for the task and each record") && ok;
+    }
+
+    sqlite3* raw = nullptr;
+    sqlite3_open(db.path(), &raw);
+    const int rc = sqlite3_exec(raw,
+                                "INSERT INTO tasks(id, status, title, summary, updated_at_ms, "
+                                "turn_count) VALUES (50, 1, 'x', '', 1, 0)",
+                                nullptr, nullptr, nullptr);
+    sqlite3_close(raw);
+    ok = expect(rc != SQLITE_OK, "rows without a uuid are rejected") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -415,6 +560,8 @@ int main() {
     ok = test_crash_durability() && ok;
     ok = test_file_hygiene_and_schema() && ok;
     ok = test_write_latency() && ok;
+    ok = test_upgrade_from_v1() && ok;
+    ok = test_sync_scope_and_tombstones() && ok;
     if (!ok) {
         return 1;
     }

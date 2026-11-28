@@ -104,6 +104,27 @@ CREATE VIRTUAL TABLE archive_fts USING fts5(
 
 只存文本与元数据，**不存原始音视频**，与 bridge 的现有规则一致。
 
+### Schema v2（云同步预留，已实现）
+
+v2 为 [cloud-sync.md](cloud-sync.md) §9 预留身份与许可字段，迁移在打开时自动执行（全新库也依次经过 v1→v2，迁移代码每次打开都被执行）：
+
+```sql
+-- tasks / memory / archive 各增加：
+uuid       BLOB     -- UUIDv7，唯一索引；插入时由 uuid7() 生成，迁移时回填
+sync_scope INTEGER NOT NULL DEFAULT 0   -- 0 local_only / 1 cloud
+-- archive 行是记忆记录的副本，沿用来源记录的 uuid 与 sync_scope。
+-- BEFORE INSERT 触发器拒绝 uuid 为 NULL 的行。
+
+CREATE TABLE identity (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+-- ('device_id', randomblob(16))：本库的稳定设备身份
+
+CREATE TABLE sync_tombstones (uuid BLOB PRIMARY KEY, entity INTEGER NOT NULL,
+                              erased_at_ms INTEGER NOT NULL);
+-- erase() 写任务墓碑（entity 1），erase_task() 写每条记录的墓碑（entity 2）
+```
+
+`uuid7()` 是在每个连接上注册的 SQL 函数：48 位 Unix 毫秒 + 版本 7 + SQLite 内置随机源（以系统熵为种子）。墓碑只含 uuid 与时间，不含正文；擦除后的 FTS `optimize` 与 WAL 截断照常执行。
+
 ## 5. 接口语义映射
 
 每个写方法是一个事务；失败即回滚并返回 `false`，内存中不留半状态。
