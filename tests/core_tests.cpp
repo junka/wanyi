@@ -1582,6 +1582,41 @@ bool test_task_restart_and_erase() {
     return ok;
 }
 
+bool test_task_sync_scope() {
+    using namespace agent;
+
+    Harness harness;
+    AgentEvent shared = text_event(1, "shared trip plan");
+    shared.sync = SyncScope::cloud;
+    AgentEvent private_task = text_event(2, "private diary");
+    private_task.task_route_hint = TaskRouteHint::new_task;
+    bool ok = expect(harness.events.try_push(shared) && run_until_idle(harness.core) &&
+                         harness.events.try_push(private_task) &&
+                         run_until_idle(harness.core),
+                     "two tasks created");
+    TaskSnapshot first;
+    TaskSnapshot second;
+    ok = expect(harness.store.load(1, first) && first.sync == SyncScope::cloud &&
+                    harness.store.load(2, second) && second.sync == SyncScope::local_only,
+                "a new task inherits its creating event's sync scope") && ok;
+    ok = expect(harness.core.set_task_sync_scope(1, SyncScope::local_only) &&
+                    harness.store.load(1, first) && first.sync == SyncScope::local_only &&
+                    first.status == TaskStatus::suspended,
+                "a suspended task's scope can be changed in place") && ok;
+    ok = expect(harness.core.set_task_sync_scope(2, SyncScope::cloud) &&
+                    harness.core.tasks().active_task().sync == SyncScope::cloud &&
+                    harness.store.load(2, second) && second.sync == SyncScope::cloud,
+                "the active task's scope updates both the store and the active copy") && ok;
+    ok = expect(!harness.core.set_task_sync_scope(99, SyncScope::cloud),
+                "an unknown task is rejected") && ok;
+    ok = expect(harness.events.try_push(text_event(3, "more")), "queue accepts") && ok;
+    harness.core.tick();
+    ok = expect(!harness.core.set_task_sync_scope(2, SyncScope::local_only) &&
+                    run_until_idle(harness.core),
+                "changing scope is refused while a turn is in flight") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1590,6 +1625,7 @@ int main() {
     ok = test_reply_tools_and_remote_routing() && ok;
     ok = test_task_stack_snapshot_and_resume() && ok;
     ok = test_task_restart_and_erase() && ok;
+    ok = test_task_sync_scope() && ok;
     ok = test_core_restores_persisted_task() && ok;
     ok = test_ambiguous_route_requests_clarification() && ok;
     ok = test_sensor_rules_without_inference() && ok;

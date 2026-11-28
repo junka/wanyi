@@ -102,6 +102,10 @@ bool AgentCore::restore_active_task() noexcept {
     return state_ == AgentState::idle && tasks_.restore_active();
 }
 
+bool AgentCore::set_task_sync_scope(TaskId id, SyncScope scope) noexcept {
+    return state_ == AgentState::idle && tasks_.set_sync_scope(id, scope);
+}
+
 bool AgentCore::erase_task(TaskId id) noexcept {
     return state_ == AgentState::idle && id != 0 && memory_.erase_task(id) &&
            tasks_.erase(id);
@@ -442,6 +446,7 @@ TickResult AgentCore::finish(const Text& text, bool is_error) noexcept {
         user_entry.timestamp_ms = current_event_.timestamp_ms;
         user_entry.importance = current_event_.importance;
         user_entry.retention = current_event_.retention;
+        user_entry.sync = current_event_.sync;
         user_entry.protected_fact = current_event_.protected_fact;
         user_entry.text = current_event_.text;
         if (!memory_.remember(task_id, user_entry)) {
@@ -454,6 +459,7 @@ TickResult AgentCore::finish(const Text& text, bool is_error) noexcept {
         agent_entry.timestamp_ms = current_event_.timestamp_ms;
         agent_entry.importance = current_event_.importance;
         agent_entry.retention = current_event_.retention;
+        agent_entry.sync = current_event_.sync;
         agent_entry.text = text;
         if (!memory_.remember(task_id, agent_entry) ||
             !tasks_.record_turn(current_event_.timestamp_ms)) {

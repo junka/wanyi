@@ -51,6 +51,14 @@ enum class RetentionPolicy : std::uint8_t {
     archive_allowed,
 };
 
+// Whether data may leave the device for the user's cloud backup (see
+// docs/cloud-sync.md). Independent of RetentionPolicy, which only governs
+// local archival. The platform/input policy sets it; the core never infers it.
+enum class SyncScope : std::uint8_t {
+    local_only,
+    cloud,
+};
+
 enum class EventKind : std::uint8_t {
     user_text,
     sensor,
@@ -76,6 +84,7 @@ struct AgentEvent {
     TaskRouteHint task_route_hint = TaskRouteHint::automatic;
     TaskId requested_task_id = 0;
     RetentionPolicy retention = RetentionPolicy::task_only;
+    SyncScope sync = SyncScope::local_only;
     bool protected_fact = false;
     bool search_archive = false;
     Text archive_query;
@@ -87,6 +96,8 @@ struct TaskSnapshot {
     TaskStatus status = TaskStatus::active;
     std::uint64_t updated_at_ms = 0;
     std::uint32_t turn_count = 0;
+    // Task-level cloud opt-in; its records sync only when both are cloud.
+    SyncScope sync = SyncScope::local_only;
     TaskTitle title;
     TaskSummary summary;
 };
@@ -125,6 +136,7 @@ struct MemoryEntry {
     std::uint64_t timestamp_ms = 0;
     std::uint8_t importance = 0;
     RetentionPolicy retention = RetentionPolicy::task_only;
+    SyncScope sync = SyncScope::local_only;
     bool protected_fact = false;
     Text text;
 };

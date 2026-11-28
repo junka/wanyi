@@ -89,6 +89,10 @@ public:
     // capacity is released. Task binding and memory already written are kept.
     void reset() noexcept;
 
+    // Whether realtime transcripts and replies may enter the cloud backup.
+    // Defaults to local_only, like every other policy field.
+    void set_sync_scope(SyncScope scope) noexcept { sync_ = scope; }
+
     // Diagnostics for tests and metrics.
     std::size_t transcripts_recorded() const noexcept { return transcripts_recorded_; }
     std::size_t replies_recorded() const noexcept { return replies_recorded_; }
@@ -175,6 +179,7 @@ private:
     std::uint32_t turn_memory_id_ = 0;
     RetentionPolicy retention_ = RetentionPolicy::task_only;
     bool protected_fact_ = false;
+    SyncScope sync_ = SyncScope::local_only;
 
     std::size_t transcripts_recorded_ = 0;
     std::size_t replies_recorded_ = 0;

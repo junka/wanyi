@@ -61,6 +61,9 @@ public:
     // Erase a task's memory, archive and snapshot. Only while idle. Memory
     // goes first so a failure never leaves records without their task.
     bool erase_task(TaskId id) noexcept;
+    // Turn cloud backup on or off for a task (idle only). Records sync only
+    // when both the task and the record are SyncScope::cloud.
+    bool set_task_sync_scope(TaskId id, SyncScope scope) noexcept;
     AgentState state() const noexcept { return state_; }
     const TaskStack& tasks() const noexcept { return tasks_; }
 

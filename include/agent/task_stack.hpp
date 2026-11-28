@@ -18,6 +18,8 @@ public:
     bool restore_active() noexcept;
     // Delete a task snapshot; clears the active task if it is the one erased.
     bool erase(TaskId id) noexcept;
+    // Persist a task's cloud opt-in, keeping the active copy in step.
+    bool set_sync_scope(TaskId id, SyncScope scope) noexcept;
     bool update_summary(const TaskSummary& summary) noexcept;
     bool record_turn(std::uint64_t timestamp_ms) noexcept;
 

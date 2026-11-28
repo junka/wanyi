@@ -164,6 +164,24 @@ bool TaskStack::erase(TaskId id) noexcept {
     return true;
 }
 
+bool TaskStack::set_sync_scope(TaskId id, SyncScope scope) noexcept {
+    if (has_active_ && active_.id == id) {
+        const SyncScope previous = active_.sync;
+        active_.sync = scope;
+        if (store_.save(active_)) {
+            return true;
+        }
+        active_.sync = previous;
+        return false;
+    }
+    TaskSnapshot stored;
+    if (id == 0 || !store_.load(id, stored)) {
+        return false;
+    }
+    stored.sync = scope;
+    return store_.save(stored);
+}
+
 bool TaskStack::update_summary(const TaskSummary& summary) noexcept {
     if (!has_active_) {
         return false;
@@ -219,6 +237,8 @@ bool TaskStack::create_task(const TaskRouteDecision& decision,
     created.id = id;
     created.status = TaskStatus::active;
     created.updated_at_ms = event.timestamp_ms;
+    // A task inherits the cloud opt-in of the event that created it.
+    created.sync = event.sync;
     if (decision.new_task_title.empty()) {
         assign_title(created.title, event.text);
     } else {

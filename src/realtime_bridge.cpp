@@ -101,6 +101,7 @@ bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
             translated.timestamp_ms = wall_ms_;
             translated.kind = EventKind::user_text;
             translated.retention = retention_;
+            translated.sync = sync_;
             translated.protected_fact = protected_fact_;
             translated.task_route_hint = event.task_route_hint;
             translated.requested_task_id = event.requested_task_id;
@@ -298,6 +299,7 @@ bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision) noexcept {
     entry.timestamp_ms = wall_ms_;
     entry.importance = pending_event_.importance;
     entry.retention = pending_event_.retention;
+    entry.sync = pending_event_.sync;
     entry.protected_fact = pending_event_.protected_fact;
     if (!assign_truncated(entry.text, pending_event_.text.c_str(),
                           pending_event_.text.size())) {
@@ -355,6 +357,7 @@ bool RealtimeAgentBridge::record_turn() noexcept {
         entry.event_id = turn_memory_id_;
         entry.timestamp_ms = wall_ms_;
         entry.retention = retention_;
+        entry.sync = sync_;
         if (!assign_truncated(entry.text, reply_.c_str(), reply_.size())) {
             last_error_ = true;
             return false;
