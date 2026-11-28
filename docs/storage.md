@@ -125,6 +125,19 @@ CREATE TABLE sync_tombstones (uuid BLOB PRIMARY KEY, entity INTEGER NOT NULL,
 
 `uuid7()` 是在每个连接上注册的 SQL 函数：48 位 Unix 毫秒 + 版本 7 + SQLite 内置随机源（以系统熵为种子）。墓碑只含 uuid 与时间，不含正文；擦除后的 FTS `optimize` 与 WAL 截断照常执行。
 
+### Schema v3（事实失效，已实现）
+
+```sql
+ALTER TABLE memory  ADD COLUMN invalidated_at_ms INTEGER;  -- NULL 表示仍有效
+ALTER TABLE archive ADD COLUMN invalidated_at_ms INTEGER;
+```
+
+`invalidate_fact(task, match, at_ms)` 在本任务的受保护记录中查找：正文与 `match` 完全相等的优先；否则只能有一条包含 `match`（`instr`，精确且区分大小写），多条时返回 `ambiguous`，没有时返回 `not_found`。选中的记录在一个事务中处理：
+- 记忆行：`protected = 0`，写入 `invalidated_at_ms`。它从受保护召回中消失，也不再占用受保护配额，之后按普通近期记录滑出窗口并被清理。
+- 归档副本（同一 uuid）：写入同一时间戳。归档保留这条事实作为历史，检索结果带 `invalidated_at_ms`，核心渲染为 `fact (no longer valid): ...`。
+
+所以"以前相信过什么、何时不再成立"只在归档中保留，前提是该记录允许归档（`archive_allowed`）。只允许留在任务内（`task_only`）的事实失效后不留副本，这与它本来的留存授权一致。
+
 ## 5. 接口语义映射
 
 每个写方法是一个事务；失败即回滚并返回 `false`，内存中不留半状态。

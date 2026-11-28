@@ -41,6 +41,7 @@ struct AgentTimeouts {
 // Name of the built-in memory tool (see AgentCore::set_memory_tools). It is
 // reserved: an executor tool with the same name is shadowed while enabled.
 constexpr const char* kRememberFactTool = "remember_fact";
+constexpr const char* kInvalidateFactTool = "invalidate_fact";
 
 struct AgentLimits {
     std::uint8_t max_tool_steps = kToolStepCapacity;
@@ -78,11 +79,13 @@ public:
     // reports it to the model as a failed step (or fails a rule-engine turn).
     // Returns false when no approval is pending. Same thread as tick().
     bool resolve_approval(bool approved) noexcept;
-    // Offer the model the built-in remember_fact tool (idle only). A call
+    // Offer the model the built-in memory tools (idle only). remember_fact
     // stores its argument as a protected fact of the active task, with the
-    // event's retention and sync scope, after the same catalog and policy
-    // checks as any tool. Off by default: the platform decides whether the
-    // model may write long-lived memory.
+    // event's retention and sync scope; invalidate_fact marks a protected
+    // fact as no longer true (ITaskMemory::invalidate_fact) rather than
+    // deleting it. Both pass the same catalog and policy checks as any tool.
+    // Off by default: the platform decides whether the model may write
+    // long-lived memory.
     bool set_memory_tools(bool enabled) noexcept;
     // The tools the model may call: the executor's catalog plus enabled
     // built-ins. Inference adapters build their tool declarations from it.

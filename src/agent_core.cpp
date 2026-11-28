@@ -44,6 +44,10 @@ constexpr const char* kFactRemembered = "remembered";
 constexpr const char* kFactEmpty = "empty fact";
 constexpr const char* kFactNoTask = "no active task";
 constexpr const char* kFactWriteFailed = "memory write failed";
+constexpr const char* kFactInvalidated = "fact invalidated";
+constexpr const char* kFactNotFound = "no matching fact";
+constexpr const char* kFactAmbiguous = "several facts match; quote one exactly";
+constexpr const char* kFactUnsupported = "fact invalidation unsupported";
 constexpr const char* kToolDeniedByUser = "tool denied by user";
 constexpr const char* kApprovalTimedOut = "tool approval timed out";
 constexpr const char* kApprovalPublishFailed = "approval request could not be published";
@@ -56,6 +60,7 @@ std::uint32_t percent_of(std::uint32_t value, std::uint8_t percent) noexcept {
 bool append_archive_hit(MemoryText& archive, const ArchiveHit& hit) noexcept {
     MemoryText line;
     const char* role = memory_role_name(hit.role);
+    const char* stale = hit.invalidated_at_ms != 0 ? " (no longer valid)" : "";
     char digits[10];
     std::size_t digit_count = 0;
     ArchiveId value = hit.id;
@@ -72,7 +77,8 @@ bool append_archive_hit(MemoryText& archive, const ArchiveHit& hit) noexcept {
             return false;
         }
     }
-    if (!line.append("] ") || !line.append(role) || !line.append(": ") ||
+    if (!line.append("] ") || !line.append(role) || !line.append(stale) ||
+        !line.append(": ") ||
         !line.append(hit.text.c_str(), hit.text.size()) || !line.append("\n")) {
         return false;
     }
@@ -565,33 +571,47 @@ bool AgentCore::model_tool_catalog(ToolCatalog& catalog) noexcept {
     }
     ToolCatalog result = tools_ != nullptr ? tool_catalog_ : ToolCatalog{};
     if (memory_tools_) {
-        ToolName name;
-        name.assign(kRememberFactTool);
-        ToolDescriptor* slot = nullptr;
-        for (std::size_t i = 0; i < result.count; ++i) {
-            if (result.items[i].name.equals(kRememberFactTool)) {
-                slot = &result.items[i];  // the built-in shadows it
+        struct Builtin {
+            const char* name;
+            const char* description;
+            const char* arg_hint;
+        };
+        static constexpr Builtin kBuiltins[] = {
+            {kRememberFactTool,
+             "Keep a durable fact about the user or this task (preferences, "
+             "names, constraints) so it is available in later turns.",
+             "The fact, as one short self-contained sentence."},
+            {kInvalidateFactTool,
+             "Mark a remembered fact as no longer true when the user corrects or "
+             "updates it. Then remember the new fact if there is one.",
+             "The old fact, quoted exactly as listed under protected facts."},
+        };
+        for (const Builtin& builtin : kBuiltins) {
+            ToolDescriptor* slot = nullptr;
+            for (std::size_t i = 0; i < result.count; ++i) {
+                if (result.items[i].name.equals(builtin.name)) {
+                    slot = &result.items[i];  // the built-in shadows it
+                }
             }
-        }
-        if (slot == nullptr) {
-            if (result.count == result.items.size()) {
-                return false;
+            if (slot == nullptr) {
+                if (result.count == result.items.size()) {
+                    return false;
+                }
+                slot = &result.items[result.count++];
             }
-            slot = &result.items[result.count++];
+            *slot = ToolDescriptor{};
+            slot->name.assign(builtin.name);
+            slot->description.assign(builtin.description);
+            slot->arg_hint.assign(builtin.arg_hint);
         }
-        *slot = ToolDescriptor{};
-        slot->name = name;
-        slot->description.assign(
-            "Keep a durable fact about the user or this task (preferences, "
-            "names, constraints) so it is available in later turns.");
-        slot->arg_hint.assign("The fact, as one short self-contained sentence.");
     }
     catalog = result;
     return true;
 }
 
 bool AgentCore::is_memory_tool(const ToolName& name) const noexcept {
-    return memory_tools_ && name.equals(kRememberFactTool);
+    return memory_tools_ &&
+           (name.equals(kRememberFactTool) || name.equals(kInvalidateFactTool));
 }
 
 TickResult AgentCore::run_memory_tool() noexcept {
@@ -601,6 +621,28 @@ TickResult AgentCore::run_memory_tool() noexcept {
         result.assign(kFactNoTask);
     } else if (pending_tool_.args.empty()) {
         result.assign(kFactEmpty);
+    } else if (pending_tool_.name.equals(kInvalidateFactTool)) {
+        Text match;
+        match.assign(pending_tool_.args.c_str(), pending_tool_.args.size());
+        switch (memory_.invalidate_fact(tasks_.active_task().id, match,
+                                        current_event_.timestamp_ms)) {
+            case FactInvalidation::invalidated:
+                status = PollStatus::ready;
+                result.assign(kFactInvalidated);
+                break;
+            case FactInvalidation::not_found:
+                result.assign(kFactNotFound);
+                break;
+            case FactInvalidation::ambiguous:
+                result.assign(kFactAmbiguous);
+                break;
+            case FactInvalidation::unsupported:
+                result.assign(kFactUnsupported);
+                break;
+            case FactInvalidation::failed:
+                result.assign(kFactWriteFailed);
+                break;
+        }
     } else {
         MemoryEntry entry;
         entry.role = MemoryRole::fact;

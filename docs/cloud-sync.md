@@ -91,7 +91,8 @@ public:
 
 | 实体 | 规则 |
 | --- | --- |
-| `memory`、`archive` | 不可变、只追加：按 `uuid` 求并集 |
+| `memory`、`archive` | 正文不可变、只追加：按 `uuid` 求并集 |
+| 事实失效（`invalidated_at_ms`，schema v3） | 只会从空变为有值：合并取非空者，两边都有值时取较早的时间；本地同时把该记录的 `protected` 置 0 |
 | 任务元数据（标题、摘要、完成） | 字段级“后写者胜”，比较 `(updated_at_ms, device_id)`；`completed` 不回退 |
 | 删除 | 墓碑优先：对方的 `sync_tombstones` 使本地执行 `erase_task()`；本地墓碑进入本机备份 |
 

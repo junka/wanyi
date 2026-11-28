@@ -153,6 +153,14 @@ CREATE TABLE sync_tombstones (
 );
 )sql";
 
+// v3: facts are invalidated, not deleted (ITaskMemory::invalidate_fact).
+// NULL means still valid. An invalidated memory row leaves protected recall;
+// its archive copy keeps the record as history with the same stamp.
+constexpr const char* kSchemaV3 = R"sql(
+ALTER TABLE memory  ADD COLUMN invalidated_at_ms INTEGER;
+ALTER TABLE archive ADD COLUMN invalidated_at_ms INTEGER;
+)sql";
+
 // UUIDv7: 48-bit Unix milliseconds, version 7, then random bits from SQLite's
 // OS-seeded PRNG. Time-ordered across rows; collisions are negligible.
 void uuid7_function(sqlite3_context* context, int, sqlite3_value**) {
@@ -216,13 +224,13 @@ constexpr const char* kInsertMemory =
     "protected, text, sync_scope, uuid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, uuid7())";
 constexpr const char* kArchiveMemory =
     "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text, "
-    "uuid, sync_scope) SELECT task_id, seq, role, event_id, timestamp_ms, text, uuid, "
-    "sync_scope FROM memory "
+    "uuid, sync_scope, invalidated_at_ms) SELECT task_id, seq, role, event_id, "
+    "timestamp_ms, text, uuid, sync_scope, invalidated_at_ms FROM memory "
     "WHERE seq = ?1 AND retention = 1";
 constexpr const char* kArchiveTask =
     "INSERT OR IGNORE INTO archive(task_id, memory_seq, role, event_id, timestamp_ms, text, "
-    "uuid, sync_scope) SELECT task_id, seq, role, event_id, timestamp_ms, text, uuid, "
-    "sync_scope FROM memory "
+    "uuid, sync_scope, invalidated_at_ms) SELECT task_id, seq, role, event_id, "
+    "timestamp_ms, text, uuid, sync_scope, invalidated_at_ms FROM memory "
     "WHERE task_id = ?1 AND retention = 1 ORDER BY seq";
 constexpr const char* kLeaveWindow =
     "UPDATE memory SET in_recent = 0 WHERE task_id = ?1 AND in_recent = 1 AND seq NOT IN "
@@ -234,12 +242,13 @@ constexpr const char* kSetCompacted = "UPDATE tasks SET compacted_recent = ?2 WH
 constexpr const char* kClearWindow =
     "UPDATE memory SET in_recent = 0 WHERE task_id = ?1 AND in_recent = 1";
 constexpr const char* kSearchFts =
-    "SELECT a.id, a.role, a.event_id, a.timestamp_ms, a.text FROM archive_fts "
+    "SELECT a.id, a.role, a.event_id, a.timestamp_ms, a.text, a.invalidated_at_ms "
+    "FROM archive_fts "
     "JOIN archive a ON a.id = archive_fts.rowid "
     "WHERE archive_fts MATCH ?1 AND a.task_id = ?2 AND instr(a.text, ?3) > 0 "
     "ORDER BY a.id DESC LIMIT ?4";
 constexpr const char* kSearchScan =
-    "SELECT id, role, event_id, timestamp_ms, text FROM archive "
+    "SELECT id, role, event_id, timestamp_ms, text, invalidated_at_ms FROM archive "
     "WHERE task_id = ?1 AND instr(text, ?2) > 0 ORDER BY id DESC LIMIT ?3";
 constexpr const char* kEraseMemory = "DELETE FROM memory WHERE task_id = ?1";
 constexpr const char* kTombstoneRecords =
@@ -249,6 +258,14 @@ constexpr const char* kTombstoneRecords =
 constexpr const char* kTombstoneTask =
     "INSERT OR IGNORE INTO sync_tombstones(uuid, entity, erased_at_ms) "
     "SELECT uuid, 1, ?2 FROM tasks WHERE id = ?1";
+constexpr const char* kFactCandidates =
+    "SELECT seq, text = ?2 FROM memory WHERE task_id = ?1 AND protected = 1 "
+    "AND instr(text, ?2) > 0 ORDER BY seq";
+constexpr const char* kInvalidateArchive =
+    "UPDATE archive SET invalidated_at_ms = ?2 "
+    "WHERE uuid = (SELECT uuid FROM memory WHERE seq = ?1)";
+constexpr const char* kInvalidateMemory =
+    "UPDATE memory SET protected = 0, invalidated_at_ms = ?2 WHERE seq = ?1";
 constexpr const char* kDeviceId = "SELECT value FROM identity WHERE key = 'device_id'";
 constexpr const char* kEraseArchive = "DELETE FROM archive WHERE task_id = ?1";
 constexpr const char* kClearCompacted =
@@ -453,6 +470,14 @@ bool SqliteAgentStore::migrate(int target_version) noexcept {
             return false;
         }
         version = 2;
+    }
+    if (version < 3 && target_version >= 3) {
+        Transaction txn(*this);
+        if (!txn.began() || !exec(kSchemaV3) || !exec("PRAGMA user_version = 3") ||
+            !txn.commit()) {
+            return false;
+        }
+        version = 3;
     }
     return true;
 }
@@ -886,6 +911,8 @@ bool SqliteAgentStore::search_archive(TaskId task_id,
         hit.role = static_cast<MemoryRole>(sqlite3_column_int(stmt, 1));
         hit.event_id = column_u32(stmt, 2);
         hit.timestamp_ms = column_u64(stmt, 3);
+        hit.invalidated_at_ms =
+            sqlite3_column_type(stmt, 5) == SQLITE_NULL ? 0 : column_u64(stmt, 5);
         if (!column_text(stmt, 4, hit.text)) {
             last_error_ = "archived text exceeds capacity";
             return false;
@@ -966,6 +993,65 @@ bool SqliteAgentStore::erase_task(TaskId task_id) noexcept {
         }
     }
     return txn.commit() && purge_deleted();
+}
+
+FactInvalidation SqliteAgentStore::invalidate_fact(TaskId task_id,
+                                                  const Text& match,
+                                                  std::uint64_t at_ms) noexcept {
+    if (db_ == nullptr) {
+        return FactInvalidation::failed;
+    }
+    if (match.empty()) {
+        return FactInvalidation::not_found;
+    }
+    Transaction txn(*this);
+    if (!txn.began()) {
+        return FactInvalidation::failed;
+    }
+    sqlite3_stmt* candidates = prepare(kFactCandidates);
+    if (candidates == nullptr) {
+        return FactInvalidation::failed;
+    }
+    sqlite3_bind_int64(candidates, 1, task_id);
+    sqlite3_bind_text(candidates, 2, match.c_str(), static_cast<int>(match.size()),
+                      SQLITE_STATIC);
+    std::int64_t chosen = 0;
+    std::size_t containing = 0;
+    bool exact = false;
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(candidates)) == SQLITE_ROW) {
+        if (sqlite3_column_int(candidates, 1) != 0) {
+            chosen = sqlite3_column_int64(candidates, 0);
+            exact = true;
+            break;
+        }
+        chosen = sqlite3_column_int64(candidates, 0);
+        ++containing;
+    }
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        fail("find fact");
+        return FactInvalidation::failed;
+    }
+    if (!exact && containing == 0) {
+        return FactInvalidation::not_found;
+    }
+    if (!exact && containing > 1) {
+        return FactInvalidation::ambiguous;
+    }
+    // Archive first: it finds its copy through the memory row's uuid.
+    for (const char* sql : {kInvalidateArchive, kInvalidateMemory}) {
+        sqlite3_stmt* stmt = prepare(sql);
+        if (stmt == nullptr) {
+            return FactInvalidation::failed;
+        }
+        sqlite3_bind_int64(stmt, 1, chosen);
+        sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(at_ms));
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            fail("invalidate fact");
+            return FactInvalidation::failed;
+        }
+    }
+    return txn.commit() ? FactInvalidation::invalidated : FactInvalidation::failed;
 }
 
 std::size_t SqliteAgentStore::archive_size(TaskId task_id) noexcept {

@@ -37,7 +37,7 @@ struct WriteStats {
 // adapter: it allocates for error strings and is not meant for MCUs.
 class SqliteAgentStore final : public ITaskSnapshotStore, public ITaskMemory {
 public:
-    static constexpr int kSchemaVersion = 2;
+    static constexpr int kSchemaVersion = 3;
 
     explicit SqliteAgentStore(SqliteStoreLimits limits = {}) noexcept;
     ~SqliteAgentStore() override;
@@ -73,6 +73,9 @@ public:
     bool apply_compression(TaskId task_id,
                            const MemoryText& recent) noexcept override;
     bool erase_task(TaskId task_id) noexcept override;
+    FactInvalidation invalidate_fact(TaskId task_id,
+                                     const Text& match,
+                                     std::uint64_t at_ms) noexcept override;
 
     std::size_t archive_size(TaskId task_id) noexcept;
     // Stable random identity of this database, created with schema v2; the

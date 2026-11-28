@@ -70,6 +70,19 @@ public:
                                ArchiveResults& results) noexcept = 0;
     virtual bool apply_compression(TaskId task_id,
                                    const MemoryText& recent) noexcept = 0;
+    // Mark one protected record of the task as no longer true, instead of
+    // deleting it. The record whose text equals match wins; otherwise exactly
+    // one record must contain match. It leaves protected recall (freeing its
+    // quota slot) and its archive copy is stamped with at_ms. The default
+    // reports unsupported.
+    virtual FactInvalidation invalidate_fact(TaskId task_id,
+                                             const Text& match,
+                                             std::uint64_t at_ms) noexcept {
+        (void)task_id;
+        (void)match;
+        (void)at_ms;
+        return FactInvalidation::unsupported;
+    }
     // Delete every memory and archive record of a task (data erasure).
     // Erasing a task with no records succeeds.
     virtual bool erase_task(TaskId task_id) noexcept = 0;

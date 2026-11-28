@@ -1658,10 +1658,10 @@ struct ScriptedEngine final : agent::IInferenceEngine {
         d.kind = agent::DecisionKind::reply;
         d.text.assign(text);
     }
-    std::array<agent::AgentDecision, 8> script{};
+    std::array<agent::AgentDecision, 16> script{};
     std::size_t script_count = 0;
     std::size_t script_pos = 0;
-    std::array<agent::InferenceRequest, 8> requests{};
+    std::array<agent::InferenceRequest, 16> requests{};
     std::size_t request_count = 0;
     agent::RequestId next_ = 0;
     agent::RequestId active_ = 0;
@@ -2090,8 +2090,10 @@ bool test_memory_tools() {
     ok = expect(h.core.set_memory_tools(true), "memory tools enabled while idle") && ok;
     ToolName remember;
     remember.assign(kRememberFactTool);
-    ok = expect(h.core.model_tool_catalog(catalog) && catalog.count == 3 &&
-                    catalog.find(remember) != nullptr &&
+    ToolName invalidate;
+    invalidate.assign(kInvalidateFactTool);
+    ok = expect(h.core.model_tool_catalog(catalog) && catalog.count == 4 &&
+                    catalog.find(remember) != nullptr && catalog.find(invalidate) != nullptr &&
                     !catalog.find(remember)->user_only &&
                     !catalog.find(remember)->description.empty(),
                 "enabled built-ins are added to the model catalog") && ok;
@@ -2153,6 +2155,59 @@ bool test_memory_tools() {
     return ok;
 }
 
+
+bool test_fact_invalidation() {
+    using namespace agent;
+
+    LoopHarness<CountingTools> h;
+    bool ok = expect(h.core.set_memory_tools(true), "memory tools enabled");
+    h.engine.push_named_tool(kRememberFactTool, "lives in Paris");
+    h.engine.push_named_tool(kRememberFactTool, "works in Paris");
+    h.engine.push_reply("noted");
+    AgentEvent first = text_event(1, "I live and work in Paris");
+    first.retention = RetentionPolicy::archive_allowed;
+    ok = expect(h.events.try_push(first) && h.run(), "facts remembered") && ok;
+
+    h.engine.push_named_tool(kInvalidateFactTool, "Paris");
+    h.engine.push_named_tool(kInvalidateFactTool, "Rome");
+    h.engine.push_named_tool(kInvalidateFactTool, "lives in Paris");
+    h.engine.push_named_tool(kRememberFactTool, "lives in Berlin");
+    h.engine.push_reply("updated");
+    ok = expect(h.events.try_push(text_event(2, "I moved to Berlin")) && h.run(),
+                "correction turn runs") && ok;
+    const ToolSteps& steps = h.engine.requests[h.engine.request_count - 1].steps;
+    ok = expect(steps.count == 4 && steps.items[0].failed &&
+                    steps.items[0].result.equals("several facts match; quote one exactly") &&
+                    steps.items[1].failed && steps.items[1].result.equals("no matching fact") &&
+                    !steps.items[2].failed && steps.items[2].result.equals("fact invalidated") &&
+                    steps.items[3].result.equals("remembered"),
+                "ambiguous and unknown matches are refused; an exact one is invalidated") && ok;
+
+    MemoryContext context;
+    ok = expect(h.store.recall(1, Text{}, context) &&
+                    !contains(context.protected_facts, "lives in Paris") &&
+                    contains(context.protected_facts, "works in Paris") &&
+                    contains(context.protected_facts, "lives in Berlin"),
+                "protected recall drops only the invalidated fact") && ok;
+
+    // The archive keeps the old fact, and the model sees it marked stale.
+    h.engine.push_reply("you used to live in Paris");
+    AgentEvent ask = text_event(3, "where did I live before?");
+    ask.search_archive = true;
+    ask.archive_query.assign("lives in Paris");
+    ok = expect(h.events.try_push(ask) && h.run(), "archive search turn runs") && ok;
+    const InferenceRequest& last = h.engine.requests[h.engine.request_count - 1];
+    ok = expect(contains(last.memory.archive, "fact (no longer valid): lives in Paris"),
+                "an invalidated archive hit is shown as no longer valid") && ok;
+    ArchiveResults hits;
+    Text q;
+    q.assign("lives in Paris");
+    ok = expect(h.store.search_archive(1, q, hits) && hits.count == 1 &&
+                    hits.items[0].invalidated_at_ms == 2000,
+                "the archive copy carries the invalidating event's time") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -2183,6 +2238,7 @@ int main() {
     ok = test_realtime_bridge_tool_policy() && ok;
     ok = test_tool_catalog() && ok;
     ok = test_memory_tools() && ok;
+    ok = test_fact_invalidation() && ok;
     if (!ok) {
         return 1;
     }

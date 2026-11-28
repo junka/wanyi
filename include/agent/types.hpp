@@ -167,7 +167,19 @@ struct ArchiveHit {
     std::uint32_t event_id = 0;
     std::uint64_t timestamp_ms = 0;
     MemoryRole role = MemoryRole::user;
+    // Non-zero once the fact was marked no longer true (wall-clock ms); the
+    // archive keeps it as history of what was believed and when.
+    std::uint64_t invalidated_at_ms = 0;
     Text text;
+};
+
+enum class FactInvalidation : std::uint8_t {
+    invalidated,
+    not_found,
+    // Several protected facts match and none equals the text exactly.
+    ambiguous,
+    unsupported,
+    failed,
 };
 
 struct ArchiveResults {

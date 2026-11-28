@@ -184,7 +184,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - 留存和同步权限沿用当前事件（`retention`、`sync`），模型不能借此扩大用户给出的授权。
 - 它和其他工具一样先经过目录检查和 `IToolPolicy`（工具名为 `kRememberFactTool`）。核心同步执行它，不经过执行器。
 - 默认关闭：是否允许模型写入长期记忆由平台决定。开启后，`model_tool_catalog()` 返回"执行器目录 + 内置工具"，适配器据此声明工具，例如 `ClaudeInferenceEngine::set_tools(claude::tools_from_catalog(...))`。目录已满时它返回 `false`，不会悄悄漏掉内置工具。
-- 修改或作废已有事实尚未实现。
+- 事实变化时不删除旧事实：模型调用 `invalidate_fact`，参数为旧事实原文，或者只有它包含的一段文本。存储层（`ITaskMemory::invalidate_fact`）先找正文完全相等的记录，否则要求只有一条记录包含该文本。命中多条时返回 `ambiguous`，让模型给出更具体的文本，不会猜。选中的事实从受保护召回中移除，归档副本记下失效时间。思路参考 Graphiti 的 `invalid_at`：保留"以前相信什么、何时不再成立"，而不是覆盖历史。之后的归档检索把它标成 `(no longer valid)`。存储不支持时返回 `unsupported`。
 
 隐私注意：若调用方同时设置 `protected_fact=true` 与 `archive_allowed`，该事实在压缩前会进入归档。需要“保留在任务内但不进入长期归档”的敏感事实，应设 `task_only`。平台负责授权、数据加密、用户删除请求和保留期限。
 

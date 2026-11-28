@@ -47,6 +47,9 @@ public:
     bool apply_compression(TaskId task_id,
                            const MemoryText& recent) noexcept override;
     bool erase_task(TaskId task_id) noexcept override;
+    FactInvalidation invalidate_fact(TaskId task_id,
+                                     const Text& match,
+                                     std::uint64_t at_ms) noexcept override;
 
     std::size_t archive_size(TaskId task_id) const noexcept;
 

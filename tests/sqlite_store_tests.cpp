@@ -464,7 +464,12 @@ bool test_upgrade_from_v1() {
              ok;
     }
     Inspect inspect(db.path());
-    ok = expect(inspect.integer("PRAGMA user_version") == 2, "schema is now v2") && ok;
+    ok = expect(inspect.integer("PRAGMA user_version") == 3, "schema is now v3") && ok;
+    ok = expect(inspect.integer("SELECT COUNT(*) FROM memory WHERE invalidated_at_ms IS NOT NULL") ==
+                        0 &&
+                    inspect.integer(
+                        "SELECT COUNT(*) FROM archive WHERE invalidated_at_ms IS NOT NULL") == 0,
+                "upgraded records are all still valid") && ok;
     ok = expect(inspect.integer("SELECT COUNT(*) FROM tasks WHERE length(uuid) = 16") == 1 &&
                     inspect.integer("SELECT COUNT(*) FROM memory WHERE length(uuid) <> 16 "
                                     "OR uuid IS NULL") == 0 &&
@@ -574,6 +579,68 @@ bool test_fact_role() {
     return ok;
 }
 
+bool test_invalidate_fact() {
+    TempDb db;
+    SqliteAgentStore store;
+    bool ok = expect(store.open(db.path()), "store opens") &&
+              expect(store.save(task(1, TaskStatus::active, 1)), "task saved");
+    ok = expect(store.remember(1, entry(MemoryRole::fact, "lives in Paris", true, true, 1)) &&
+                    store.remember(1, entry(MemoryRole::fact, "lives in Paris suburbs", true,
+                                            false, 2)) &&
+                    store.remember(1, entry(MemoryRole::user, "allergic to peanuts", true,
+                                            false, 3)),
+                "facts stored") && ok;
+    auto invalidate = [&](const char* match, std::uint64_t at) {
+        Text m;
+        m.assign(match);
+        return store.invalidate_fact(1, m, at);
+    };
+    ok = expect(invalidate("Berlin", 9) == FactInvalidation::not_found,
+                "no fact contains the text") && ok;
+    ok = expect(invalidate("lives in", 9) == FactInvalidation::ambiguous,
+                "two facts contain the text and neither equals it") && ok;
+    ok = expect(invalidate("lives in Paris", 5000) == FactInvalidation::invalidated,
+                "an exact match wins over a longer fact containing it") && ok;
+    store.close();
+    ok = expect(store.open(db.path()), "store reopens") && ok;
+    MemoryContext context;
+    ok = expect(store.recall(1, Text{}, context), "recall works") && ok;
+    const std::string facts = context.protected_facts.c_str();
+    ok = expect(facts.find("fact: lives in Paris\n") == std::string::npos &&
+                    facts.find("lives in Paris suburbs") != std::string::npos &&
+                    facts.find("allergic to peanuts") != std::string::npos,
+                "only the invalidated fact leaves protected recall, across a restart") && ok;
+    Text q;
+    q.assign("Paris");
+    ArchiveResults hits;
+    ok = expect(store.search_archive(1, q, hits) && hits.count == 1 &&
+                    hits.items[0].invalidated_at_ms == 5000 &&
+                    hits.items[0].text.equals("lives in Paris"),
+                "the archive keeps the fact as history with its invalidation time") && ok;
+    ok = expect(invalidate("lives in Paris", 6000) == FactInvalidation::invalidated &&
+                    store.recall(1, Text{}, context) &&
+                    std::string(context.protected_facts.c_str()).find("suburbs") ==
+                        std::string::npos,
+                "with the exact match gone the remaining containing fact is unique") && ok;
+    ok = expect(invalidate("peanuts", 7000) == FactInvalidation::invalidated,
+                "user-protected facts can be invalidated too") && ok;
+
+    // Invalidation frees the protected quota slot.
+    SqliteStoreLimits limits;
+    limits.protected_per_task = 1;
+    TempDb small_db;
+    SqliteAgentStore small(limits);
+    Text first;
+    first.assign("first");
+    ok = expect(small.open(small_db.path()) && small.save(task(1, TaskStatus::active, 1)) &&
+                    small.remember(1, entry(MemoryRole::fact, "first", true, false, 1)) &&
+                    !small.remember(1, entry(MemoryRole::fact, "second", true, false, 2)) &&
+                    small.invalidate_fact(1, first, 1) == FactInvalidation::invalidated &&
+                    small.remember(1, entry(MemoryRole::fact, "second", true, false, 3)),
+                "an invalidated fact no longer counts against the protected quota") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_parity_with_memory_store();
     ok = test_restart_through_core() && ok;
@@ -586,6 +653,7 @@ int main() {
     ok = test_upgrade_from_v1() && ok;
     ok = test_sync_scope_and_tombstones() && ok;
     ok = test_fact_role() && ok;
+    ok = test_invalidate_fact() && ok;
     if (!ok) {
         return 1;
     }

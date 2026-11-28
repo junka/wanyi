@@ -246,6 +246,50 @@ bool LinuxAgentStore::erase_task(TaskId task_id) noexcept {
     return true;
 }
 
+FactInvalidation LinuxAgentStore::invalidate_fact(TaskId task_id,
+                                                 const Text& match,
+                                                 std::uint64_t at_ms) noexcept {
+    TaskData* task = find_task(task_id);
+    if (task == nullptr || match.empty()) {
+        return FactInvalidation::not_found;
+    }
+    std::size_t chosen = task->protected_size;
+    std::size_t containing = 0;
+    for (std::size_t i = 0; i < task->protected_size; ++i) {
+        const Text& text = task->protected_entries[i].text;
+        if (text.equals(match.c_str())) {
+            chosen = i;
+            containing = 1;
+            break;
+        }
+        if (text.contains(match.c_str(), match.size())) {
+            chosen = i;
+            ++containing;
+        }
+    }
+    if (containing == 0) {
+        return FactInvalidation::not_found;
+    }
+    if (containing > 1) {
+        return FactInvalidation::ambiguous;
+    }
+    const MemoryEntry fact = task->protected_entries[chosen];
+    for (std::size_t i = chosen + 1; i < task->protected_size; ++i) {
+        task->protected_entries[i - 1] = task->protected_entries[i];
+    }
+    task->protected_entries[--task->protected_size] = MemoryEntry{};
+    // The archive keeps the record as history, stamped with when it lapsed.
+    for (std::size_t i = 0; i < archive_size_; ++i) {
+        ArchiveHit& hit = archive_[i].hit;
+        if (archive_[i].task_id == task_id && hit.event_id == fact.event_id &&
+            hit.timestamp_ms == fact.timestamp_ms && hit.role == fact.role &&
+            hit.text.equals(fact.text.c_str())) {
+            hit.invalidated_at_ms = at_ms;
+        }
+    }
+    return FactInvalidation::invalidated;
+}
+
 bool LinuxAgentStore::recall(TaskId task_id,
                              const Text& query,
                              MemoryContext& context) noexcept {

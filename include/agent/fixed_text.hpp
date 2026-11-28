@@ -92,6 +92,23 @@ public:
         return true;
     }
 
+    // Exact, case-sensitive substring test; an empty needle never matches.
+    bool contains(const char* needle, std::size_t length) const noexcept {
+        if (needle == nullptr || length == 0 || length > size_) {
+            return false;
+        }
+        for (std::size_t start = 0; start + length <= size_; ++start) {
+            std::size_t i = 0;
+            while (i < length && data_[start + i] == needle[i]) {
+                ++i;
+            }
+            if (i == length) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     const char* c_str() const noexcept { return data_.data(); }
     char* data() noexcept { return data_.data(); }
     const char* data() const noexcept { return data_.data(); }
