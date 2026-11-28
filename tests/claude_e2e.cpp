@@ -72,7 +72,21 @@ int main() {
     BasicSensorRules rules;
     claude::ClaudeInferenceEngine inference(config);
     LoopbackNetworkClient network;
-    DemoToolExecutor tools;
+    // Delegates to the demo executor and remembers what the model asked for.
+    struct RecordingTools final : ISystemToolExecutor {
+        bool submit(const ToolRequest& request, RequestId& id) noexcept override {
+            ++calls;
+            last_args = request.args;
+            return inner.submit(request, id);
+        }
+        PollStatus poll(RequestId id, Text& result) noexcept override {
+            return inner.poll(id, result);
+        }
+        void cancel(RequestId id) noexcept override { inner.cancel(id); }
+        DemoToolExecutor inner;
+        int calls = 0;
+        ToolArgs last_args;
+    } tools;
     RecordingOutput output;
     ContextBudget budget;
     budget.max_tokens = 1024;
@@ -119,11 +133,13 @@ int main() {
 
     AgentEvent tool;
     tool.text.assign("Use the echo tool to echo exactly: hello e2e");
-    ok = expect(run_turn(tool) &&
-                    std::strncmp(output.last.text.c_str(), "tool: ", 6) == 0 &&
-                    std::strstr(output.last.text.c_str(), "hello e2e") != nullptr,
-                "a model tool call runs the local executor") &&
+    // The tool result goes back to the model, which then answers the user.
+    ok = expect(run_turn(tool) && tools.calls >= 1 &&
+                    std::strstr(tools.last_args.c_str(), "hello e2e") != nullptr &&
+                    output.last.text.size() > 0,
+                "a model tool call runs the local executor and the model replies") &&
          ok;
+    std::cout << "  tool calls: " << tools.calls << '\n';
 
     AgentEvent chinese;
     chinese.text.assign("用一句中文说你好");

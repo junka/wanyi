@@ -545,7 +545,12 @@ PollStatus StubInferenceEngine::poll(RequestId id,
 
     decision = AgentDecision{};
     const Text& input = slot->request.event.text;
-    if (input.starts_with("tool:")) {
+    const ToolSteps& steps = slot->request.steps;
+    if (steps.count > 0) {
+        // A real model would read the tool result and answer; the stub relays it.
+        decision.kind = DecisionKind::reply;
+        decision.text = steps.items[steps.count - 1].result;
+    } else if (input.starts_with("tool:")) {
         decision.kind = DecisionKind::call_tool;
         if (!decision.tool_name.assign("echo") ||
             !decision.tool_args.assign(input.c_str() + 5, input.size() - 5)) {

@@ -1,5 +1,6 @@
 #include "mini_json.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 
 namespace agent::claude::json {
@@ -295,6 +296,57 @@ void append_string(std::string& out, const char* data, std::size_t size) {
         }
     }
     out += '"';
+}
+
+void write(std::string& out, const Value& value) {
+    switch (value.kind) {
+        case Value::Kind::null:
+            out += "null";
+            break;
+        case Value::Kind::boolean:
+            out += value.boolean ? "true" : "false";
+            break;
+        case Value::Kind::number: {
+            char buffer[32];
+            const double n = value.number;
+            if (n == static_cast<double>(static_cast<long long>(n)) &&
+                n > -9.0e15 && n < 9.0e15) {
+                std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(n));
+            } else {
+                std::snprintf(buffer, sizeof(buffer), "%.17g", n);
+            }
+            out += buffer;
+            break;
+        }
+        case Value::Kind::string:
+            append_string(out, value.string);
+            break;
+        case Value::Kind::array:
+            out += '[';
+            for (std::size_t i = 0; i < value.array.size(); ++i) {
+                if (i != 0) {
+                    out += ',';
+                }
+                write(out, value.array[i]);
+            }
+            out += ']';
+            break;
+        case Value::Kind::object: {
+            out += '{';
+            bool first = true;
+            for (const auto& entry : value.object) {
+                if (!first) {
+                    out += ',';
+                }
+                first = false;
+                append_string(out, entry.first);
+                out += ':';
+                write(out, entry.second);
+            }
+            out += '}';
+            break;
+        }
+    }
 }
 
 }  // namespace agent::claude::json

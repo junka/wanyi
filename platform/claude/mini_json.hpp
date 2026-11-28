@@ -36,4 +36,9 @@ inline void append_string(std::string& out, const std::string& text) {
     append_string(out, text.data(), text.size());
 }
 
+// Serializes a value. Object keys come out sorted and numbers as integers
+// when exact; the result is semantically equal to the parsed input, which is
+// what replaying a response's content blocks needs.
+void write(std::string& out, const Value& value);
+
 }  // namespace agent::claude::json

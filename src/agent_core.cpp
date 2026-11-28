@@ -33,6 +33,9 @@ constexpr const char* kInferenceTimedOut = "inference timed out";
 constexpr const char* kNetworkTimedOut = "remote request timed out";
 constexpr const char* kToolTimedOut = "tool execution timed out";
 constexpr const char* kTurnCancelled = "turn cancelled";
+constexpr const char* kToolStepLimit = "tool step limit reached";
+constexpr const char* kToolResultFailed = "tool failed";
+constexpr const char* kToolResultTimedOut = "tool timed out";
 
 std::uint32_t percent_of(std::uint32_t value, std::uint8_t percent) noexcept {
     return static_cast<std::uint32_t>(
@@ -79,7 +82,8 @@ AgentCore::AgentCore(IEventQueue& events,
                      INetworkClient* network,
                      ISystemToolExecutor* tools,
                      ContextBudget context_budget,
-                     AgentTimeouts timeouts) noexcept
+                     AgentTimeouts timeouts,
+                     AgentLimits limits) noexcept
     : events_(events),
       task_router_(task_router),
       memory_(memory),
@@ -92,7 +96,12 @@ AgentCore::AgentCore(IEventQueue& events,
       tools_(tools),
       tasks_(task_store),
       context_budget_(context_budget),
-      timeouts_(timeouts) {}
+      timeouts_(timeouts),
+      limits_(limits) {
+    if (limits_.max_tool_steps > kToolStepCapacity) {
+        limits_.max_tool_steps = static_cast<std::uint8_t>(kToolStepCapacity);
+    }
+}
 
 bool AgentCore::restore_task(TaskId id) noexcept {
     return state_ == AgentState::idle && tasks_.restore(id);
@@ -138,18 +147,22 @@ TickResult AgentCore::enter_wait(AgentState state) noexcept {
     return TickResult::progress;
 }
 
-TickResult AgentCore::on_pending(const char* timeout_message) noexcept {
+bool AgentCore::wait_expired() noexcept {
     if (!clock_valid_ || timeouts_.wait_timeout_ms == 0) {
-        return TickResult::waiting;
+        return false;
     }
     if (!wait_started_valid_) {
         // The wait began under the clockless tick(); start timing it now.
         wait_started_ms_ = now_ms_;
         wait_started_valid_ = true;
-        return TickResult::waiting;
+        return false;
     }
     const std::uint32_t elapsed = now_ms_ - wait_started_ms_;
-    if (elapsed < timeouts_.wait_timeout_ms) {
+    return elapsed >= timeouts_.wait_timeout_ms;
+}
+
+TickResult AgentCore::on_pending(const char* timeout_message) noexcept {
+    if (!wait_expired()) {
         return TickResult::waiting;
     }
     cancel_backend();
@@ -238,6 +251,7 @@ TickResult AgentCore::advance() noexcept {
             return fail(kInferenceFailed);
         }
         state_ = AgentState::idle;
+        tool_from_model_ = true;
         return dispatch(decision);
     }
 
@@ -255,15 +269,34 @@ TickResult AgentCore::advance() noexcept {
     }
 
     Text result;
-    const PollStatus status = tools_->poll(request_id_, result);
+    PollStatus status = tools_->poll(request_id_, result);
     if (status == PollStatus::pending) {
-        return on_pending(kToolTimedOut);
+        if (!tool_from_model_) {
+            return on_pending(kToolTimedOut);
+        }
+        if (!wait_expired()) {
+            return TickResult::waiting;
+        }
+        // The model gets an explicit failed result and may try something else.
+        tools_->cancel(request_id_);
+        result.assign(kToolResultTimedOut);
+        status = PollStatus::failed;
+    } else if (status == PollStatus::failed) {
+        result.assign(kToolResultFailed);
     }
-    if (status == PollStatus::failed) {
-        return fail(kToolFailed);
-    }
+    return on_tool_result(status, result);
+}
+
+TickResult AgentCore::on_tool_result(PollStatus status, const Text& result) noexcept {
     state_ = AgentState::idle;
-    return finish(result, false);
+    if (!tool_from_model_) {
+        return status == PollStatus::ready ? finish(result, false) : fail(kToolFailed);
+    }
+    ToolStep& step = steps_.items[steps_.count];
+    step.failed = status != PollStatus::ready;
+    step.result = result;
+    ++steps_.count;
+    return submit_inference();
 }
 
 TickResult AgentCore::start_next_event() noexcept {
@@ -272,10 +305,12 @@ TickResult AgentCore::start_next_event() noexcept {
     }
 
     current_memory_ = MemoryContext{};
+    steps_ = ToolSteps{};
     search_archive_ = current_event_.search_archive;
 
     AgentDecision rule_decision;
     if (rules_.evaluate(current_event_, rule_decision)) {
+        tool_from_model_ = false;
         return dispatch(rule_decision);
     }
 
@@ -395,6 +430,7 @@ TickResult AgentCore::submit_inference() noexcept {
     request.task = tasks_.active_task();
     request.event = current_event_;
     request.memory = current_memory_;
+    request.steps = steps_;
     if (!inference_->submit(request, request_id_)) {
         return fail(kInferenceSubmitFailed);
     }
@@ -415,6 +451,7 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
         request.task_id = tasks_.has_active_task() ? tasks_.active_task().id : 0;
         request.event = current_event_;
         request.memory = current_memory_;
+        request.steps = steps_;
         if (!network_->submit(request, request_id_)) {
             return fail(kNetworkSubmitFailed);
         }
@@ -424,6 +461,16 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
     if (decision.kind == DecisionKind::call_tool) {
         if (tools_ == nullptr) {
             return fail(kToolUnavailable);
+        }
+        if (tool_from_model_) {
+            if (steps_.count >= limits_.max_tool_steps) {
+                return fail(kToolStepLimit);
+            }
+            ToolStep& step = steps_.items[steps_.count];
+            step = ToolStep{};
+            step.name = decision.tool_name;
+            step.args = decision.tool_args;
+            step.continuation = decision.continuation;
         }
         ToolRequest request;
         request.name = decision.tool_name;
@@ -476,6 +523,7 @@ TickResult AgentCore::finish(const Text& text, bool is_error) noexcept {
     state_ = AgentState::idle;
     const bool published = output_.publish(response);
     current_memory_ = MemoryContext{};
+    steps_ = ToolSteps{};
     current_event_ = AgentEvent{};
     archive_query_.clear();
     search_archive_ = false;
@@ -495,6 +543,7 @@ TickResult AgentCore::fail(const char* message) noexcept {
     state_ = AgentState::idle;
     output_.publish(response);
     current_memory_ = MemoryContext{};
+    steps_ = ToolSteps{};
     current_event_ = AgentEvent{};
     archive_query_.clear();
     search_archive_ = false;

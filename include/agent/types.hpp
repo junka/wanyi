@@ -16,6 +16,8 @@ constexpr std::size_t kToolNameCapacity = 32;
 constexpr std::size_t kToolArgsCapacity = 128;
 constexpr std::size_t kTaskCatalogCapacity = 8;
 constexpr std::size_t kArchiveResultsCapacity = 4;
+// Tool calls the model may chain within one turn before it must reply.
+constexpr std::size_t kToolStepCapacity = 4;
 
 using Text = FixedText<kTextCapacity>;
 using MemoryText = FixedText<kMemoryContextCapacity>;
@@ -191,6 +193,27 @@ struct AgentDecision {
     Text text;
     ToolName tool_name;
     ToolArgs tool_args;
+    // Opaque backend handle for a call_tool decision, echoed back in the
+    // ToolStep of the next request. A backend that must replay its own record
+    // of the model turn (for example Claude thinking blocks) keys it by this.
+    // 0 means none; the core never interprets it.
+    std::uint32_t continuation = 0;
+};
+
+// One tool call the model made earlier in the current turn, with its result.
+// Steps are turn-local scratch state: they are not written to task memory.
+struct ToolStep {
+    ToolName name;
+    ToolArgs args;
+    Text result;
+    // The tool failed or timed out; result holds a short diagnostic.
+    bool failed = false;
+    std::uint32_t continuation = 0;
+};
+
+struct ToolSteps {
+    std::array<ToolStep, kToolStepCapacity> items{};
+    std::size_t count = 0;
 };
 
 struct InferenceRequest {
@@ -198,12 +221,17 @@ struct InferenceRequest {
     TaskSnapshot task;
     AgentEvent event;
     MemoryContext memory;
+    // Tool calls already made this turn, oldest first. Empty on the first
+    // inference of a turn; the backend shows them to the model as its own
+    // earlier calls and their results.
+    ToolSteps steps;
 };
 
 struct RemoteRequest {
     TaskId task_id = 0;
     AgentEvent event;
     MemoryContext memory;
+    ToolSteps steps;
 };
 
 struct ToolRequest {

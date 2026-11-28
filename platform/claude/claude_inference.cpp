@@ -57,7 +57,8 @@ std::size_t on_write(char* data, std::size_t size, std::size_t count, void* user
 }  // namespace
 
 std::string build_request_body(const ClaudeConfig& config,
-                               const InferenceRequest& request) {
+                               const InferenceRequest& request,
+                               const std::vector<RecordedToolTurn>& turns) {
     std::string body = "{\"model\":";
     json::append_string(body, config.model);
     body += ",\"max_tokens\":" + std::to_string(config.max_tokens);
@@ -87,6 +88,8 @@ std::string build_request_body(const ClaudeConfig& config,
             body += "}},\"required\":[\"text\"],\"additionalProperties\":false}}";
         }
         body += ']';
+        // The core runs one tool per step, so ask for at most one call.
+        body += ",\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}";
     }
 
     // Volatile per-turn context goes in the user message so the system prompt
@@ -106,16 +109,35 @@ std::string build_request_body(const ClaudeConfig& config,
     content += "User: ";
     content.append(request.event.text.c_str(), request.event.text.size());
 
+    // The first user message is rebuilt identically on every step of a turn,
+    // so the history only ever grows by appending.
     body += ",\"messages\":[{\"role\":\"user\",\"content\":";
     json::append_string(body, content);
-    body += "}]}";
+    body += '}';
+    const ToolSteps& steps = request.steps;
+    for (std::size_t i = 0; i < steps.count && i < turns.size(); ++i) {
+        const ToolStep& step = steps.items[i];
+        body += ",{\"role\":\"assistant\",\"content\":";
+        body += turns[i].content_json;
+        body += "},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\","
+                "\"tool_use_id\":";
+        json::append_string(body, turns[i].tool_use_id);
+        body += ",\"content\":";
+        json::append_string(body, step.result.c_str(), step.result.size());
+        if (step.failed) {
+            body += ",\"is_error\":true";
+        }
+        body += "}]}";
+    }
+    body += "]}";
     return body;
 }
 
 bool parse_response(long http_status,
                     const std::string& body,
                     AgentDecision& decision,
-                    std::string& error) {
+                    std::string& error,
+                    RecordedToolTurn* turn) {
     json::Value root;
     std::string parse_error;
     const bool parsed = json::parse(body, root, parse_error);
@@ -177,6 +199,16 @@ bool parse_response(long http_status,
             if (!decision.tool_args.assign(args.c_str(), args.size())) {
                 error = "tool arguments exceed ToolArgs capacity";
                 return false;
+            }
+            const json::Value* id = block.get("id");
+            if (id == nullptr || id->str().empty()) {
+                error = "tool_use block has no id";
+                return false;
+            }
+            if (turn != nullptr) {
+                turn->content_json.clear();
+                json::write(turn->content_json, *content);
+                turn->tool_use_id = id->str();
             }
             return true;
         }
@@ -261,6 +293,17 @@ bool ClaudeInferenceEngine::submit(const InferenceRequest& request,
         return false;
     }
 
+    std::vector<RecordedToolTurn> turns;
+    turns.reserve(request.steps.count);
+    for (std::size_t i = 0; i < request.steps.count; ++i) {
+        const RecordedToolTurn* turn = recorded(request.steps.items[i].continuation);
+        if (turn == nullptr) {
+            last_error_ = "tool step has no recorded assistant turn";
+            return false;
+        }
+        turns.push_back(*turn);
+    }
+
     CURL* easy = curl_easy_init();
     if (easy == nullptr) {
         last_error_ = "curl_easy_init failed";
@@ -269,7 +312,7 @@ bool ClaudeInferenceEngine::submit(const InferenceRequest& request,
     next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
     slot->id = next_id_;
     slot->easy = easy;
-    slot->body = build_request_body(config_, request);
+    slot->body = build_request_body(config_, request, turns);
 
     const std::string key_header = "x-api-key: " + config_.api_key;
     curl_slist* headers = nullptr;
@@ -340,10 +383,29 @@ PollStatus ClaudeInferenceEngine::poll(RequestId id, AgentDecision& decision) no
         last_error_ = std::string("transport: ") +
                       curl_easy_strerror(static_cast<CURLcode>(slot->curl_code));
     } else {
-        ok = parse_response(slot->http_status, slot->response, decision, last_error_);
+        RecordedToolTurn turn;
+        ok = parse_response(slot->http_status, slot->response, decision, last_error_,
+                            &turn);
+        if (ok && decision.kind == DecisionKind::call_tool) {
+            // Overwrite the oldest record; handles are never 0 and not reused
+            // until the 32-bit counter wraps.
+            next_handle_ = next_handle_ == UINT32_MAX ? 1 : next_handle_ + 1;
+            Recorded& entry = recorded_[next_handle_ % kRecordedTurns];
+            entry.handle = next_handle_;
+            entry.turn = std::move(turn);
+            decision.continuation = next_handle_;
+        }
     }
     release(*slot);
     return ok ? PollStatus::ready : PollStatus::failed;
+}
+
+const RecordedToolTurn* ClaudeInferenceEngine::recorded(std::uint32_t handle) const noexcept {
+    if (handle == 0) {
+        return nullptr;
+    }
+    const Recorded& entry = recorded_[handle % kRecordedTurns];
+    return entry.handle == handle ? &entry.turn : nullptr;
 }
 
 void ClaudeInferenceEngine::cancel(RequestId id) noexcept {

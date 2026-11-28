@@ -1619,6 +1619,209 @@ bool test_task_sync_scope() {
 
 }  // namespace
 
+
+// Inference engine that plays back a fixed script of decisions and records
+// every request, so tests can see what the model was shown at each step.
+struct ScriptedEngine final : agent::IInferenceEngine {
+    bool submit(const agent::InferenceRequest& request, agent::RequestId& id) noexcept override {
+        if (request_count == requests.size()) {
+            return false;
+        }
+        requests[request_count++] = request;
+        id = ++next_;
+        active_ = id;
+        return true;
+    }
+    agent::PollStatus poll(agent::RequestId id, agent::AgentDecision& decision) noexcept override {
+        if (id != active_ || script_pos == script_count) {
+            return agent::PollStatus::failed;
+        }
+        active_ = 0;
+        decision = script[script_pos++];
+        return agent::PollStatus::ready;
+    }
+    void push_tool(const char* args, std::uint32_t continuation) {
+        agent::AgentDecision& d = script[script_count++];
+        d.kind = agent::DecisionKind::call_tool;
+        d.tool_name.assign("echo");
+        d.tool_args.assign(args);
+        d.continuation = continuation;
+    }
+    void push_reply(const char* text) {
+        agent::AgentDecision& d = script[script_count++];
+        d.kind = agent::DecisionKind::reply;
+        d.text.assign(text);
+    }
+    std::array<agent::AgentDecision, 8> script{};
+    std::size_t script_count = 0;
+    std::size_t script_pos = 0;
+    std::array<agent::InferenceRequest, 8> requests{};
+    std::size_t request_count = 0;
+    agent::RequestId next_ = 0;
+    agent::RequestId active_ = 0;
+};
+
+template <typename Tools>
+struct LoopHarness {
+    agent::linux_port::FixedEventQueue events;
+    agent::linux_port::LinuxAgentStore store;
+    agent::linux_port::StubTaskRouter router;
+    agent::linux_port::ApproxTokenCounter counter;
+    agent::linux_port::BoundedExtractiveCompressor compressor;
+    agent::BasicSensorRules rules;
+    ScriptedEngine engine;
+    agent::linux_port::LoopbackNetworkClient network;
+    Tools tools;
+    CapturingOutput output;
+    agent::AgentCore core;
+
+    explicit LoopHarness(agent::AgentLimits limits = {}, std::uint32_t timeout_ms = 0)
+        : core(events, store, router, store, counter, &compressor, rules, output,
+               &engine, &network, &tools, agent::ContextBudget{},
+               agent::AgentTimeouts{timeout_ms}, limits) {}
+
+    // Tick with a clock until the core is idle again (or give up).
+    bool run(std::uint32_t now_ms = 0) {
+        for (int i = 0; i < 64; ++i) {
+            if (core.tick(now_ms) == agent::TickResult::idle) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+bool test_tool_results_loop_back_to_the_model() {
+    using namespace agent;
+
+    LoopHarness<linux_port::DemoToolExecutor> h;
+    h.engine.push_tool("first", 7);
+    h.engine.push_tool("second", 8);
+    h.engine.push_reply("both done");
+    bool ok = expect(h.events.try_push(text_event(1, "do two things")), "queue accepts input") &&
+              expect(h.run(), "tool loop returns to idle");
+    ok = expect(h.engine.request_count == 3, "the model is asked again after each tool") && ok;
+    const InferenceRequest& r0 = h.engine.requests[0];
+    const InferenceRequest& r1 = h.engine.requests[1];
+    const InferenceRequest& r2 = h.engine.requests[2];
+    ok = expect(r0.steps.count == 0, "the first inference of a turn has no steps") && ok;
+    ok = expect(r1.steps.count == 1 && r1.steps.items[0].name.equals("echo") &&
+                    r1.steps.items[0].args.equals("first") &&
+                    r1.steps.items[0].result.equals("tool: first") &&
+                    !r1.steps.items[0].failed && r1.steps.items[0].continuation == 7,
+                "the second inference sees the first call, its result and handle") && ok;
+    ok = expect(r2.steps.count == 2 && r2.steps.items[1].result.equals("tool: second") &&
+                    r2.steps.items[1].continuation == 8 &&
+                    r2.steps.items[0].result.equals("tool: first"),
+                "steps accumulate oldest first") && ok;
+    ok = expect(r2.event.text.equals("do two things") && r2.task_id == r0.task_id &&
+                    r2.memory.recent.equals(r0.memory.recent.c_str()),
+                "every step resends the same event, task and memory") && ok;
+    ok = expect(h.output.count() == 1 && !h.output.at(0).is_error &&
+                    h.output.at(0).text.equals("both done"),
+                "only the final reply is published") && ok;
+
+    // Steps are turn-local: the next turn starts clean and memory holds
+    // the user input and the final reply, not the tool traffic.
+    h.engine.push_reply("next");
+    ok = expect(h.events.try_push(text_event(2, "again")) && h.run(), "second turn runs") && ok;
+    ok = expect(h.engine.request_count == 4 && h.engine.requests[3].steps.count == 0,
+                "a new turn starts with no steps") && ok;
+    ok = expect(contains(h.engine.requests[3].memory.recent, "both done") &&
+                    !contains(h.engine.requests[3].memory.recent, "tool: first"),
+                "memory keeps the final reply but not tool results") && ok;
+    return ok;
+}
+
+bool test_tool_step_limit() {
+    using namespace agent;
+
+    LoopHarness<linux_port::DemoToolExecutor> h(AgentLimits{2});
+    h.engine.push_tool("a", 0);
+    h.engine.push_tool("b", 0);
+    h.engine.push_tool("c", 0);
+    h.engine.push_reply("never");
+    bool ok = expect(h.events.try_push(text_event(1, "loop")), "queue accepts input");
+    h.run();
+    ok = expect(h.core.state() == AgentState::idle && h.engine.request_count == 3,
+                "the model is consulted until it exceeds the limit") && ok;
+    ok = expect(h.output.count() == 1 && h.output.at(0).is_error &&
+                    h.output.at(0).text.equals("tool step limit reached"),
+                "a third tool call over a limit of two fails the turn") && ok;
+
+    LoopHarness<linux_port::DemoToolExecutor> none(AgentLimits{0});
+    none.engine.push_tool("a", 0);
+    ok = expect(none.events.try_push(text_event(1, "x")), "queue accepts input") && ok;
+    none.run();
+    ok = expect(none.output.count() == 1 && none.output.at(0).is_error &&
+                    none.output.at(0).text.equals("tool step limit reached"),
+                "a limit of zero forbids model tool calls") && ok;
+
+    // Limits above the fixed capacity are clamped, never overflow the array.
+    LoopHarness<linux_port::DemoToolExecutor> big(AgentLimits{200});
+    for (std::size_t i = 0; i <= kToolStepCapacity; ++i) {
+        big.engine.push_tool("x", 0);
+    }
+    ok = expect(big.events.try_push(text_event(1, "x")), "queue accepts input") && ok;
+    big.run();
+    ok = expect(big.engine.request_count == kToolStepCapacity + 1 &&
+                    big.output.count() == 1 && big.output.at(0).is_error,
+                "an oversized limit is clamped to kToolStepCapacity") && ok;
+    return ok;
+}
+
+struct FailingTools final : agent::ISystemToolExecutor {
+    bool submit(const agent::ToolRequest&, agent::RequestId& id) noexcept override {
+        id = ++next_;
+        return true;
+    }
+    agent::PollStatus poll(agent::RequestId, agent::Text& result) noexcept override {
+        result.assign("partial garbage");
+        return agent::PollStatus::failed;
+    }
+    agent::RequestId next_ = 0;
+};
+
+bool test_tool_failures_reach_the_model() {
+    using namespace agent;
+
+    LoopHarness<FailingTools> failing;
+    failing.engine.push_tool("x", 0);
+    failing.engine.push_reply("sorry, the lamp is offline");
+    bool ok = expect(failing.events.try_push(text_event(1, "lamp on")) && failing.run(),
+                     "failed tool turn returns to idle");
+    const ToolStep& step = failing.engine.requests[1].steps.items[0];
+    ok = expect(failing.engine.request_count == 2 && step.failed &&
+                    step.result.equals("tool failed"),
+                "a failed tool becomes a failed step with a fixed diagnostic") && ok;
+    ok = expect(failing.output.count() == 1 && !failing.output.at(0).is_error &&
+                    failing.output.at(0).text.equals("sorry, the lamp is offline"),
+                "the model answers after a tool failure") && ok;
+
+    LoopHarness<HangingTools> hanging(AgentLimits{}, 100);
+    hanging.engine.push_tool("x", 0);
+    hanging.engine.push_reply("it took too long");
+    ok = expect(hanging.events.try_push(text_event(1, "slow")), "queue accepts input") && ok;
+    for (int i = 0; i < 8 && hanging.core.state() != AgentState::waiting_tool; ++i) {
+        hanging.core.tick(1000);
+    }
+    ok = expect(hanging.core.state() == AgentState::waiting_tool &&
+                    hanging.core.tick(1099) == TickResult::waiting,
+                "a tool within the limit keeps waiting") && ok;
+    ok = expect(hanging.core.tick(1100) == TickResult::progress &&
+                    hanging.tools.cancel_count == 1 &&
+                    hanging.core.state() == AgentState::waiting_inference,
+                "a timed-out model tool is cancelled and the model asked again") && ok;
+    ok = expect(hanging.run(1100) && hanging.engine.request_count == 2 &&
+                    hanging.engine.requests[1].steps.items[0].failed &&
+                    hanging.engine.requests[1].steps.items[0].result.equals("tool timed out"),
+                "the model sees the timeout as a failed step") && ok;
+    ok = expect(hanging.output.count() == 1 &&
+                    hanging.output.at(0).text.equals("it took too long"),
+                "the turn ends with the model's reply") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -1641,6 +1844,9 @@ int main() {
     ok = test_cancel_turn_releases_backend() && ok;
     ok = test_realtime_bridge_wait_timeouts() && ok;
     ok = test_realtime_bridge_reset_releases_backends() && ok;
+    ok = test_tool_results_loop_back_to_the_model() && ok;
+    ok = test_tool_step_limit() && ok;
+    ok = test_tool_failures_reach_the_model() && ok;
     if (!ok) {
         return 1;
     }

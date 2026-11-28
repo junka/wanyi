@@ -29,6 +29,14 @@ struct AgentTimeouts {
     std::uint32_t wait_timeout_ms = 0;
 };
 
+// Bound the model-driven tool loop. After each tool result the core asks the
+// model again; a turn that wants more than max_tool_steps tool calls fails.
+// Values above kToolStepCapacity are clamped; 0 forbids model tool calls
+// (rule-engine tool calls are unaffected).
+struct AgentLimits {
+    std::uint8_t max_tool_steps = kToolStepCapacity;
+};
+
 class AgentCore {
 public:
     AgentCore(IEventQueue& events,
@@ -43,7 +51,8 @@ public:
               INetworkClient* network,
               ISystemToolExecutor* tools,
               ContextBudget context_budget = {},
-              AgentTimeouts timeouts = {}) noexcept;
+              AgentTimeouts timeouts = {},
+              AgentLimits limits = {}) noexcept;
 
     // Advance without a clock; backend waits never time out.
     TickResult tick() noexcept;
@@ -70,7 +79,9 @@ public:
 private:
     TickResult advance() noexcept;
     TickResult enter_wait(AgentState state) noexcept;
+    bool wait_expired() noexcept;
     TickResult on_pending(const char* timeout_message) noexcept;
+    TickResult on_tool_result(PollStatus status, const Text& result) noexcept;
     void cancel_backend() noexcept;
     TickResult start_next_event() noexcept;
     TickResult apply_task_route(const TaskRouteDecision& decision) noexcept;
@@ -94,10 +105,15 @@ private:
     TaskStack tasks_;
     ContextBudget context_budget_;
     AgentTimeouts timeouts_;
+    AgentLimits limits_;
 
     AgentState state_ = AgentState::idle;
     AgentEvent current_event_;
     MemoryContext current_memory_;
+    ToolSteps steps_;
+    // The in-flight tool call came from the model (loop back to inference)
+    // rather than from the rule engine (its result is the reply).
+    bool tool_from_model_ = false;
     RequestId task_route_id_ = 0;
     RequestId compression_id_ = 0;
     RequestId request_id_ = 0;

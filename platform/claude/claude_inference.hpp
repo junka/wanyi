@@ -31,28 +31,50 @@ struct ClaudeConfig {
     std::vector<ToolSpec> tools;
 };
 
-// Pure request/response mapping, exposed for offline tests.
+// One assistant turn that ended in a tool call, kept so the next request of
+// the same agent turn can replay it. Claude requires the assistant content to
+// come back unchanged (thinking blocks included), followed by a tool_result
+// that names the tool_use id.
+struct RecordedToolTurn {
+    std::string content_json;  // The response's "content" array.
+    std::string tool_use_id;
+};
+
+// Pure request/response mapping, exposed for offline tests. turns[i] is the
+// recorded assistant turn for request.steps.items[i]; it must hold exactly
+// request.steps.count entries.
 std::string build_request_body(const ClaudeConfig& config,
-                               const InferenceRequest& request);
+                               const InferenceRequest& request,
+                               const std::vector<RecordedToolTurn>& turns = {});
 // Maps a Messages API response to an AgentDecision. A tool_use block becomes
 // call_tool; otherwise text blocks become a reply. A reply longer than Text
 // is cut at a UTF-8 boundary and ends with "…" (visible, never silent).
 // Returns false with a diagnostic in error (no secrets) on refusal, malformed
 // JSON, empty output or tool arguments that do not fit ToolArgs.
+// When turn is not null and the decision is call_tool, it receives the
+// assistant content and tool_use id to replay on the next step.
 bool parse_response(long http_status,
                     const std::string& body,
                     AgentDecision& decision,
-                    std::string& error);
+                    std::string& error,
+                    RecordedToolTurn* turn = nullptr);
 
 // IInferenceEngine over the Claude Messages API using libcurl's multi
 // interface: submit() enqueues an HTTP request and poll() advances transfers
 // without blocking. cancel() aborts the transfer.
+//
+// Tool loop: a call_tool decision carries a continuation handle that indexes
+// a bounded store of recorded assistant turns. When the core asks again with
+// ToolSteps, the engine replays those turns and their results. A step whose
+// record was evicted (more than kRecordedTurns tool calls since) fails the
+// submit rather than replaying an edited history.
 //
 // Host-platform adapter: it allocates (std::string/vector) and is meant for
 // Linux/macOS/Android/iOS hosts, not MCUs. Single-threaded like the core.
 class ClaudeInferenceEngine final : public IInferenceEngine {
 public:
     static constexpr std::size_t kMaxInFlight = 4;
+    static constexpr std::size_t kRecordedTurns = 16;
 
     explicit ClaudeInferenceEngine(ClaudeConfig config) noexcept;
     ~ClaudeInferenceEngine() override;
@@ -79,7 +101,13 @@ private:
         long http_status = 0;
     };
 
+    struct Recorded {
+        std::uint32_t handle = 0;
+        RecordedToolTurn turn;
+    };
+
     Slot* find(RequestId id) noexcept;
+    const RecordedToolTurn* recorded(std::uint32_t handle) const noexcept;
     void release(Slot& slot) noexcept;
     void drive() noexcept;
 
@@ -87,6 +115,8 @@ private:
     void* multi_ = nullptr;  // CURLM*
     std::array<Slot, kMaxInFlight> slots_{};
     RequestId next_id_ = 0;
+    std::array<Recorded, kRecordedTurns> recorded_{};
+    std::uint32_t next_handle_ = 0;
     std::string last_error_;
 };
 

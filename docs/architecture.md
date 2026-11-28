@@ -67,7 +67,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 | `waiting_task_route` | 等待 `ITaskRouter` 返回任务动作 | `clarify` 发布澄清；其他动作更新任务栈并装配上下文 |
 | `waiting_compression` | 等待 `IContextCompressor` 返回摘要与近期记忆 | 重新计数并持久化压缩结果，然后提交推理 |
 | `waiting_inference` | 等待本地/云端推理决策 | 直接回复、调用工具或委派网络 |
-| `waiting_tool` | 等待系统工具结果 | 结束本轮并写入任务记忆 |
+| `waiting_tool` | 等待系统工具结果 | 模型发起的调用：结果作为工具步骤交回推理；规则发起的调用：结果即回复，结束本轮 |
 | `waiting_network` | 等待远端处理结果 | 结束本轮并写入任务记忆 |
 
 同步流转概览：
@@ -79,8 +79,20 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
   -> 回忆任务上下文 -> 可选归档检索 -> token 预算判断
   -> 可选：压缩前归档 -> 压缩 -> 复核 token -> 持久化压缩结果
   -> 推理 -> reply / tool / remote
+       tool -> 执行工具 -> 结果追加为工具步骤 -> 再次推理（至多 max_tool_steps 次）
   -> 写入本轮记忆 -> 发布 AgentResponse
 ```
+
+### 工具循环
+
+模型返回 `call_tool` 时，核心执行工具，把调用与结果追加到本轮的 `ToolSteps`，再带着它重新提交推理，直到模型给出 `reply` 或 `delegate_remote`。设计要点：
+
+- **有界**：`ToolSteps` 是固定容量数组（`kToolStepCapacity = 4`）。`AgentLimits{max_tool_steps}` 设定上限，超过时本轮以 `"tool step limit reached"` 失败；大于容量的值被截到容量，`0` 禁止模型调用工具。单步等待超时仍由 `AgentTimeouts` 负责，二者合起来限制一轮的总耗时。
+- **失败交给模型**：模型发起的工具失败或超时不会直接结束本轮，而是作为 `failed = true` 的步骤（结果固定为 `"tool failed"` / `"tool timed out"`）交回模型，由模型决定换个办法或向用户说明。这与实时 bridge 的工具超时语义一致。规则引擎发起的工具调用不经过模型，仍是"结果即回复、失败即报错"。
+- **请求只追加**：同一轮的每次推理都带着相同的事件、任务快照和记忆，只是 `steps` 变长。这让后端可以把历史构造成只追加的对话（Claude 的 thinking 块校验与提示缓存都依赖这一点）。
+- **续接句柄**：`AgentDecision::continuation` 是后端自定义的不透明句柄，核心原样放回对应 `ToolStep`。Claude 适配器用它找回自己记录的 assistant 原始内容（含 thinking 块），下一步原样回放并附上 `tool_result`；记录已被淘汰时 `submit` 失败，不会回放被改动过的历史。
+- **步骤不入记忆**：工具步骤是本轮的临时状态，结束后丢弃；任务记忆只写用户输入和最终回复。
+- **token 预算**：`ITokenCounter` 只在第一次推理前统计上下文，不包含工具步骤。`ContextBudget::max_tokens` 需要为最多 `kToolStepCapacity` 个步骤（每步约 名称 32 + 参数 128 + 结果 192 字节）预留空间。
 
 `TickResult` 的意义：
 

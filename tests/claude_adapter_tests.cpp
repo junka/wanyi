@@ -16,6 +16,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -186,11 +187,14 @@ bool test_parse_response() {
     return ok;
 }
 
-// One-shot HTTP server on 127.0.0.1 that records the request and answers
-// with a canned response.
+// HTTP server on 127.0.0.1 that answers one connection per canned response,
+// in order, and records each request.
 class FakeServer {
 public:
-    explicit FakeServer(std::string response) : response_(std::move(response)) {
+    explicit FakeServer(std::string response)
+        : FakeServer(std::vector<std::string>{std::move(response)}) {}
+    explicit FakeServer(std::vector<std::string> responses)
+        : responses_(std::move(responses)) {
         fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -209,13 +213,23 @@ public:
         thread_.join();
     }
     std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
-    const std::string& request() const { return request_; }
+    const std::string& request() const { return requests_.front(); }
+    const std::vector<std::string>& requests() const { return requests_; }
 
 private:
     void serve() {
+        for (const std::string& response : responses_) {
+            requests_.emplace_back();
+            if (!serve_one(response, requests_.back())) {
+                return;
+            }
+        }
+    }
+
+    bool serve_one(const std::string& response_, std::string& request_) {
         const int client = ::accept(fd_, nullptr, nullptr);
         if (client < 0) {
-            return;
+            return false;
         }
         char buffer[8192];
         std::size_t expected = std::string::npos;
@@ -239,14 +253,20 @@ private:
                                   "\r\nConnection: close\r\n\r\n" + response_;
         ::send(client, reply.data(), reply.size(), 0);
         ::close(client);
+        return true;
     }
 
-    std::string response_;
+    std::vector<std::string> responses_;
     int fd_ = -1;
     unsigned short port_ = 0;
     std::thread thread_;
-    std::string request_;
+    std::vector<std::string> requests_;
 };
+
+std::string http_body(const std::string& raw) {
+    const std::size_t end = raw.find("\r\n\r\n");
+    return end == std::string::npos ? std::string() : raw.substr(end + 4);
+}
 
 PollStatus wait_for(claude::ClaudeInferenceEngine& engine, RequestId id,
                     AgentDecision& decision) {
@@ -321,6 +341,133 @@ bool test_engine_failures() {
     return ok;
 }
 
+
+bool test_json_write() {
+    json::Value v;
+    std::string error;
+    const char* doc = R"({"z":[1,-2.5,true,null,"a\"\n"],"a":{"n":12345678901}})";
+    bool ok = expect(json::parse(doc, v, error), "json write: input parses");
+    std::string out;
+    json::write(out, v);
+    ok = expect(out == R"({"a":{"n":12345678901},"z":[1,-2.5,true,null,"a\"\n"]})",
+                "json write sorts keys, keeps integers exact and escapes strings") && ok;
+    json::Value again;
+    ok = expect(json::parse(out, again, error), "written json parses again") && ok;
+    return ok;
+}
+
+// A tool_use response with a thinking block, as Claude Opus 5.5 returns it.
+const char* kToolUseResponse =
+    R"({"stop_reason":"tool_use","content":[)"
+    R"({"type":"thinking","thinking":"","signature":"sig-abc"},)"
+    R"({"type":"tool_use","id":"toolu_01","name":"echo","input":{"text":"lamp on"}}]})";
+
+bool test_tool_loop_request_body() {
+    AgentDecision d;
+    std::string error;
+    claude::RecordedToolTurn turn;
+    bool ok = expect(claude::parse_response(200, kToolUseResponse, d, error, &turn) &&
+                         d.kind == DecisionKind::call_tool && d.tool_args.equals("lamp on"),
+                     "tool_use response parses");
+    ok = expect(turn.tool_use_id == "toolu_01" &&
+                    turn.content_json.find("\"signature\":\"sig-abc\"") != std::string::npos,
+                "the recorded turn keeps the tool_use id and the thinking block") && ok;
+    ok = expect(!claude::parse_response(200,
+                    R"({"stop_reason":"tool_use","content":[{"type":"tool_use",)"
+                    R"("name":"echo","input":{"text":"x"}}]})",
+                    d, error) && error == "tool_use block has no id",
+                "a tool_use block without an id is rejected") && ok;
+
+    agent::InferenceRequest request = sample_request();
+    const std::string first = claude::build_request_body(test_config(), request);
+    request.steps.count = 2;
+    request.steps.items[0].result.assign("tool: lamp on");
+    request.steps.items[1].result.assign("tool failed");
+    request.steps.items[1].failed = true;
+    claude::RecordedToolTurn second = turn;
+    second.tool_use_id = "toolu_02";
+    const std::string body =
+        claude::build_request_body(test_config(), request, {turn, second});
+
+    json::Value v;
+    json::Value original;
+    ok = expect(json::parse(body, v, error) && json::parse(kToolUseResponse, original, error),
+                "tool loop body is valid JSON") && ok;
+    const json::Value* choice = v.get("tool_choice");
+    ok = expect(choice != nullptr && choice->get("type")->str() == "auto" &&
+                    choice->get("disable_parallel_tool_use")->boolean,
+                "tools are offered one call at a time") && ok;
+    const auto& messages = v.get("messages")->array;
+    ok = expect(messages.size() == 5, "user, then assistant/tool_result per step") && ok;
+    if (messages.size() != 5) {
+        return false;
+    }
+    json::Value first_v;
+    json::parse(first, first_v, error);
+    ok = expect(messages[0].get("content")->str() ==
+                    first_v.get("messages")->array[0].get("content")->str(),
+                "the first user message is identical on every step") && ok;
+    std::string replayed;
+    std::string expected;
+    json::write(replayed, *messages[1].get("content"));
+    json::write(expected, *original.get("content"));
+    ok = expect(messages[1].get("role")->str() == "assistant" && replayed == expected,
+                "the assistant turn is replayed unchanged, thinking included") && ok;
+    const json::Value& result = messages[2].get("content")->array.at(0);
+    ok = expect(messages[2].get("role")->str() == "user" &&
+                    result.get("type")->str() == "tool_result" &&
+                    result.get("tool_use_id")->str() == "toolu_01" &&
+                    result.get("content")->str() == "tool: lamp on" &&
+                    result.get("is_error") == nullptr,
+                "a successful step answers its tool_use id") && ok;
+    const json::Value& failed = messages[4].get("content")->array.at(0);
+    ok = expect(failed.get("tool_use_id")->str() == "toolu_02" &&
+                    failed.get("is_error") != nullptr && failed.get("is_error")->boolean,
+                "a failed step is sent with is_error") && ok;
+    return ok;
+}
+
+bool test_engine_tool_loop() {
+    FakeServer server(std::vector<std::string>{
+        kToolUseResponse,
+        R"({"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]})"});
+    claude::ClaudeConfig config = test_config();
+    config.base_url = server.url();
+    claude::ClaudeInferenceEngine engine(config);
+
+    agent::InferenceRequest request = sample_request();
+    RequestId id = 0;
+    AgentDecision decision;
+    bool ok = expect(engine.submit(request, id) &&
+                         wait_for(engine, id, decision) == PollStatus::ready &&
+                         decision.kind == DecisionKind::call_tool &&
+                         decision.continuation != 0,
+                     "a tool call carries a continuation handle");
+
+    request.steps.count = 1;
+    request.steps.items[0].name = decision.tool_name;
+    request.steps.items[0].args = decision.tool_args;
+    request.steps.items[0].result.assign("tool: lamp on");
+    request.steps.items[0].continuation = decision.continuation;
+    ok = expect(engine.submit(request, id) &&
+                    wait_for(engine, id, decision) == PollStatus::ready &&
+                    decision.text.equals("done"),
+                "the next step replays the recorded turn and gets the reply") && ok;
+    ok = expect(server.requests().size() == 2, "two requests reached the server") && ok;
+    if (server.requests().size() == 2) {
+        const std::string body = http_body(server.requests()[1]);
+        ok = expect(body.find("\"signature\":\"sig-abc\"") != std::string::npos &&
+                        body.find("\"tool_use_id\":\"toolu_01\"") != std::string::npos,
+                    "the second request carries the thinking block and tool_result") && ok;
+    }
+
+    request.steps.items[0].continuation = 999;
+    ok = expect(!engine.submit(request, id) &&
+                    engine.last_error() == "tool step has no recorded assistant turn",
+                "a step without a recorded turn is refused, not replayed edited") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +476,9 @@ int main() {
     ok = test_parse_response() && ok;
     ok = test_engine_over_local_http() && ok;
     ok = test_engine_failures() && ok;
+    ok = test_json_write() && ok;
+    ok = test_tool_loop_request_body() && ok;
+    ok = test_engine_tool_loop() && ok;
     if (!ok) {
         return 1;
     }

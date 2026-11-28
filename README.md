@@ -24,6 +24,10 @@ event -> task router -> TaskStack -> task memory/archive
 
 `AgentCore::tick()` advances one explicit asynchronous state at a time. Task
 routing, compression, inference, network, and tools all use submit/poll APIs.
+A model tool call loops: its result goes back to inference as a `ToolStep`
+until the model replies, bounded by `AgentLimits::max_tool_steps` (at most
+`kToolStepCapacity` = 4); failed or timed-out tools reach the model as failed
+steps.
 The UI can remain a single conversation stream: `AgentResponse` carries an
 internal task ID for rendering or diagnostics, while the UI decides whether to
 show it.
@@ -130,8 +134,10 @@ erasure writes tombstones. Design and measurements:
 `platform/claude/` holds a real `IInferenceEngine` over the Claude Messages
 API (raw HTTPS through libcurl's non-blocking multi interface; it builds only
 when CMake finds libcurl, and `agent_core` stays dependency-free). Local
-tools are offered to Claude as strict client tools: a `tool_use` answer
-becomes `call_tool`, text becomes `reply`. The model defaults to
+tools are offered to Claude as strict client tools, one call per step: a
+`tool_use` answer becomes `call_tool`, text becomes `reply`. On the next step
+the adapter replays the recorded assistant turn unchanged (thinking blocks
+included) followed by the `tool_result`. The model defaults to
 `claude-opus-5-5` at effort `medium` (override with `AGENT_CLAUDE_MODEL`), and
 server-side refusal fallback (`fallbacks: "default"`, beta
 `server-side-fallback-2026-07-01`) is enabled; set
