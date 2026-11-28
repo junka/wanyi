@@ -102,7 +102,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - **单步等待超时**。构造时传入 `AgentTimeouts{wait_timeout_ms}` 并使用 `tick(now_ms)`（单调毫秒时钟，`uint32_t` 回绕安全）。任一后端等待持续 `pending` 达到上限时，核心取消该请求并发布 `"<阶段> timed out"` 错误。上限按单个等待计时，不是整轮总时长；`0` 关闭超时。无参 `tick()` 没有时钟，永不超时；在 `tick()` 下开始的等待从第一次 `tick(now_ms)` 起计时。由 `test_wait_timeout_cancels_backend`、`test_cancel_turn_releases_backend` 固定。
 - **线程边界在 `IEventQueue` 和 `IAgentOutput`**。传感器/网络/UI 线程只应通过线程安全队列投递事件、通过输出接口取响应，绝不并发调用 `tick()`。
 
-实时多模态通道（`IRealtimeSession` + `RealtimeAgentBridge`）与上述模型并列且互不阻塞：实时 session 由自己的 owner 驱动 `pump()`，bridge 借用 `TaskStack`/`ITaskMemory` 但不进入 `tick()` 的状态机。若同一任务既有实时 turn 又有文本 turn，二者对任务快照/记忆的写入需要应用层串行化——核心不提供跨两者的事务。
+实时多模态通道（`IRealtimeSession` + `RealtimeAgentBridge`）与上述模型并列且互不阻塞：实时 session 由自己的 owner 驱动 `pump()`，bridge 借用 `TaskStack`/`ITaskMemory` 但不进入 `tick()` 的状态机。bridge 有自己的等待上限（`set_wait_timeout_ms`）和 `reset()`，语义见 [realtime-api.md](realtime-api.md) 第 6 点。若同一任务既有实时 turn 又有文本 turn，二者对任务快照/记忆的写入需要应用层串行化——核心不提供跨两者的事务。
 
 规则引擎在任务路由之前运行。当前 `BasicSensorRules` 可对唤醒词、手势直接回复，并把阈值事件转成工具调用；它不创建任务，也不经过推理。没有规则处理的非文本传感器事件会产生错误。
 

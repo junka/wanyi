@@ -35,7 +35,7 @@ bool RealtimeAgentBridge::pump(RealtimeSessionId session_id,
 
     // Finish any local tool call first so its result re-enters the same turn.
     if (tool_pending_) {
-        if (!poll_tool_result()) {
+        if (!poll_tool_result(now_ms)) {
             return false;
         }
     }
@@ -169,7 +169,7 @@ bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
             return true;
 
         case RealtimeEventKind::tool_call:
-            return submit_tool_call(event);
+            return submit_tool_call(event, now_ms);
 
         case RealtimeEventKind::response_completed: {
             if (tool_pending_) {
@@ -204,9 +204,30 @@ bool RealtimeAgentBridge::handle_event(const RealtimeEvent& event,
     }
 }
 
+void RealtimeAgentBridge::reset() noexcept {
+    if (route_pending_) {
+        router_.cancel(route_id_);
+        route_pending_ = false;
+    }
+    if (tool_pending_ && tools_ != nullptr) {
+        tools_->cancel(tool_request_);
+    }
+    tool_pending_ = false;
+    transcript_buffered_ = false;
+    deferred_completion_ = false;
+    reply_active_ = false;
+    reply_.clear();
+    reply_overflow_ = false;
+}
+
+bool RealtimeAgentBridge::wait_expired(std::uint32_t started_ms,
+                                       std::uint32_t now_ms) const noexcept {
+    return wait_timeout_ms_ != 0 &&
+           static_cast<std::uint32_t>(now_ms - started_ms) >= wait_timeout_ms_;
+}
+
 bool RealtimeAgentBridge::begin_route(const AgentEvent& event,
                                       std::uint32_t now_ms) noexcept {
-    (void)now_ms;
     TaskRouteRequest request;
     if (!tasks_.build_route_request(event, request)) {
         last_error_ = true;
@@ -217,6 +238,7 @@ bool RealtimeAgentBridge::begin_route(const AgentEvent& event,
         return false;
     }
     route_pending_ = true;
+    route_started_ms_ = now_ms;
     return true;
 }
 
@@ -224,7 +246,17 @@ bool RealtimeAgentBridge::apply_route(std::uint32_t now_ms) noexcept {
     TaskRouteDecision decision;
     const PollStatus status = router_.poll(route_id_, decision);
     if (status == PollStatus::pending) {
-        return true;
+        if (!wait_expired(route_started_ms_, now_ms)) {
+            return true;
+        }
+        // The router is stuck: release it and route locally rather than
+        // stall or drop the user's turn.
+        router_.cancel(route_id_);
+        route_pending_ = false;
+        ++route_timeouts_;
+        TaskRouteDecision fallback;
+        fallback.action = TaskRouteAction::continue_active;
+        return commit_route(fallback, now_ms);
     }
     if (status == PollStatus::failed) {
         route_pending_ = false;
@@ -232,7 +264,11 @@ bool RealtimeAgentBridge::apply_route(std::uint32_t now_ms) noexcept {
         return false;
     }
     route_pending_ = false;
+    return commit_route(decision, now_ms);
+}
 
+bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision,
+                                       std::uint32_t now_ms) noexcept {
     if (decision.action == TaskRouteAction::clarify) {
         // Voice flow has no modal prompt; treat as continuation so the turn is
         // never lost. A product can instead speak the clarification.
@@ -351,7 +387,8 @@ bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
     return true;
 }
 
-bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event) noexcept {
+bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event,
+                                           std::uint32_t now_ms) noexcept {
     if (tools_ == nullptr) {
         last_error_ = true;
         return false;
@@ -370,6 +407,7 @@ bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event) noexcept 
         return false;
     }
     tool_pending_ = true;
+    tool_started_ms_ = now_ms;
     tool_session_ = event.session_id;
     tool_turn_ = event.turn_id;
     tool_call_ = event.call_id;
@@ -377,11 +415,21 @@ bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event) noexcept 
     return true;
 }
 
-bool RealtimeAgentBridge::poll_tool_result() noexcept {
+bool RealtimeAgentBridge::poll_tool_result(std::uint32_t now_ms) noexcept {
     Text result;
     const PollStatus status = tools_->poll(tool_request_, result);
     if (status == PollStatus::pending) {
-        return true;
+        if (!wait_expired(tool_started_ms_, now_ms)) {
+            return true;
+        }
+        // Release the executor and answer the model so its response, which
+        // cannot complete while a tool result is owed, can proceed.
+        tools_->cancel(tool_request_);
+        tool_pending_ = false;
+        ++tool_timeouts_;
+        Text timed_out;
+        timed_out.assign("tool timed out");
+        return return_tool_result(timed_out);
     }
     if (status == PollStatus::failed) {
         tool_pending_ = false;
@@ -389,6 +437,10 @@ bool RealtimeAgentBridge::poll_tool_result() noexcept {
         return false;
     }
     tool_pending_ = false;
+    return return_tool_result(result);
+}
+
+bool RealtimeAgentBridge::return_tool_result(const Text& result) noexcept {
     const RealtimeResult submitted = session_.submit_tool_result(
         tool_session_, tool_turn_, tool_call_, result);
     if (submitted != RealtimeResult::accepted) {

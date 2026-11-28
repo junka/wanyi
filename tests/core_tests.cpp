@@ -1353,6 +1353,167 @@ bool test_cancel_turn_releases_backend() {
     return ok;
 }
 
+// Router and tool executor that never finish on their own; they count cancels.
+struct HangingRouter final : agent::ITaskRouter {
+    bool submit(const agent::TaskRouteRequest&, agent::RequestId& id) noexcept override {
+        id = ++next_;
+        active_ = id;
+        return true;
+    }
+    agent::PollStatus poll(agent::RequestId id, agent::TaskRouteDecision&) noexcept override {
+        return id == active_ ? agent::PollStatus::pending : agent::PollStatus::failed;
+    }
+    void cancel(agent::RequestId id) noexcept override {
+        if (id == active_) {
+            active_ = 0;
+            ++cancel_count;
+        }
+    }
+    agent::RequestId next_ = 0;
+    agent::RequestId active_ = 0;
+    int cancel_count = 0;
+};
+
+struct HangingTools final : agent::ISystemToolExecutor {
+    bool submit(const agent::ToolRequest&, agent::RequestId& id) noexcept override {
+        id = ++next_;
+        active_ = id;
+        return true;
+    }
+    agent::PollStatus poll(agent::RequestId id, agent::Text&) noexcept override {
+        return id == active_ ? agent::PollStatus::pending : agent::PollStatus::failed;
+    }
+    void cancel(agent::RequestId id) noexcept override {
+        if (id == active_) {
+            active_ = 0;
+            ++cancel_count;
+        }
+    }
+    agent::RequestId next_ = 0;
+    agent::RequestId active_ = 0;
+    int cancel_count = 0;
+};
+
+bool open_bridge_session(agent::linux_port::LoopbackRealtimeSession& session,
+                         agent::RealtimeSessionId id) {
+    agent::RealtimeSessionConfig config;
+    config.model.assign("loopback-realtime");
+    config.endpoint_mode = agent::RealtimeEndpointMode::manual;
+    if (session.open(id, config) != agent::RealtimeResult::accepted) {
+        return false;
+    }
+    agent::RealtimeEvent drained;
+    while (session.poll(drained) == agent::RealtimePollStatus::ready) {
+    }
+    return session.begin_turn(id, 1, agent::RealtimeTurnOptions{}) ==
+           agent::RealtimeResult::accepted;
+}
+
+bool inject(agent::linux_port::LoopbackRealtimeSession& session,
+            agent::RealtimeEventKind kind,
+            const char* text) {
+    agent::RealtimeEvent e;
+    e.kind = kind;
+    e.turn_id = 1;
+    if (kind == agent::RealtimeEventKind::tool_call) {
+        e.tool_name.assign("echo");
+        e.tool_args.assign(text);
+    } else if (kind == agent::RealtimeEventKind::output_text_delta) {
+        e.payload.text.assign(text);
+    } else {
+        e.message.assign(text);
+    }
+    return session.inject_server_event(e) == agent::RealtimeResult::accepted;
+}
+
+bool test_realtime_bridge_wait_timeouts() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+    HangingRouter router;
+    HangingTools tools;
+    LoopbackRealtimeSession session;
+    RealtimeAgentBridge bridge(session, tasks, router, store, &tools, nullptr);
+    bridge.set_wait_timeout_ms(500);
+
+    bool ok = expect(open_bridge_session(session, 93), "timeout session opens");
+
+    // A stuck router is cancelled at the limit and the transcript falls back
+    // to a locally created task instead of being lost.
+    ok = expect(inject(session, RealtimeEventKind::input_transcript_final, "plan a trip") &&
+                    bridge.pump(93, 1, 0xFFFFFF00U) && bridge.routing_pending(),
+                "transcript waits on the router") && ok;
+    ok = expect(bridge.pump(93, 1, 0x000000F3U) && bridge.routing_pending() &&
+                    router.cancel_count == 0,
+                "499 ms across the clock wrap is still within the limit") && ok;
+    ok = expect(bridge.pump(93, 1, 0x000000F4U) && !bridge.routing_pending() &&
+                    router.cancel_count == 1 && bridge.route_timeouts() == 1,
+                "router is cancelled once the limit is reached") && ok;
+    TaskSnapshot snapshot;
+    ok = expect(bridge.bound_task() == 1 && bridge.transcripts_recorded() == 1 &&
+                    store.load(1, snapshot) && snapshot.title.equals("plan a trip"),
+                "timed-out route falls back to a local task and keeps the transcript") &&
+         ok;
+
+    // A stuck tool is cancelled and the model receives an explicit result,
+    // so the response can still complete and be recorded.
+    ok = expect(inject(session, RealtimeEventKind::tool_call, "x") &&
+                    bridge.pump(93, 1, 1000) && bridge.tool_pending(),
+                "tool call waits on the executor") && ok;
+    ok = expect(bridge.pump(93, 1, 1499) && bridge.tool_pending(),
+                "tool within the limit keeps waiting") && ok;
+    RealtimeCallId call_id = 0;
+    Text tool_result;
+    ok = expect(bridge.pump(93, 1, 1500) && !bridge.tool_pending() &&
+                    tools.cancel_count == 1 && bridge.tool_timeouts() == 1 &&
+                    session.take_tool_result(call_id, tool_result) &&
+                    tool_result.equals("tool timed out"),
+                "timed-out tool is cancelled and reported to the realtime turn") && ok;
+    ok = expect(inject(session, RealtimeEventKind::output_text_delta, "sorry, try later") &&
+                    inject(session, RealtimeEventKind::response_completed, "") &&
+                    bridge.pump(93, 1, 1600) && bridge.replies_recorded() == 1,
+                "the response completes after a tool timeout") && ok;
+    return ok;
+}
+
+bool test_realtime_bridge_reset_releases_backends() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+    HangingRouter router;
+    HangingTools tools;
+    LoopbackRealtimeSession session;
+    RealtimeAgentBridge bridge(session, tasks, router, store, &tools, nullptr);
+
+    bool ok = expect(open_bridge_session(session, 94), "reset session opens");
+    ok = expect(inject(session, RealtimeEventKind::input_transcript_final, "first") &&
+                    inject(session, RealtimeEventKind::input_transcript_final, "second") &&
+                    inject(session, RealtimeEventKind::tool_call, "x") &&
+                    bridge.pump(94, 1, 0) && bridge.routing_pending() &&
+                    bridge.tool_pending(),
+                "route, buffered transcript and tool are all in flight") && ok;
+    // No timeout configured: nothing is abandoned implicitly.
+    ok = expect(bridge.pump(94, 1, 0xFFFFFFFFU) && bridge.routing_pending() &&
+                    router.cancel_count == 0 && tools.cancel_count == 0,
+                "with the limit disabled waits never expire") && ok;
+
+    bridge.reset();
+    ok = expect(!bridge.routing_pending() && !bridge.tool_pending() &&
+                    router.cancel_count == 1 && tools.cancel_count == 1,
+                "reset cancels the pending route and tool") && ok;
+    ok = expect(bridge.pump(94, 1, 10) && !bridge.routing_pending() &&
+                    bridge.transcripts_recorded() == 0,
+                "reset also drops the buffered transcript") && ok;
+    bridge.reset();
+    ok = expect(router.cancel_count == 1 && tools.cancel_count == 1,
+                "reset with nothing in flight cancels nothing") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1373,6 +1534,8 @@ int main() {
     ok = test_backends_host_multiple_requests() && ok;
     ok = test_wait_timeout_cancels_backend() && ok;
     ok = test_cancel_turn_releases_backend() && ok;
+    ok = test_realtime_bridge_wait_timeouts() && ok;
+    ok = test_realtime_bridge_reset_releases_backends() && ok;
     if (!ok) {
         return 1;
     }

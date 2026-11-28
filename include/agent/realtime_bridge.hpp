@@ -64,12 +64,32 @@ public:
         protected_fact_ = protected_fact;
     }
 
+    // Bound each backend wait, measured with pump()'s now_ms (wrap-safe);
+    // 0 (the default) disables the limit.
+    //   * A route still pending at the limit is cancelled and the transcript
+    //     falls back to the active task (or a new one), exactly like a
+    //     clarify decision, so the turn is never lost.
+    //   * A tool still pending at the limit is cancelled and "tool timed out"
+    //     is returned to the realtime turn so the model can finish its reply.
+    void set_wait_timeout_ms(std::uint32_t timeout_ms) noexcept {
+        wait_timeout_ms_ = timeout_ms;
+    }
+
+    // Abandon all in-flight work: cancel any pending route and tool request
+    // on their backends and drop buffered/deferred turn state. Call this
+    // before rebuilding a session after pump() returned false so backend
+    // capacity is released. Task binding and memory already written are kept.
+    void reset() noexcept;
+
     // Diagnostics for tests and metrics.
     std::size_t transcripts_recorded() const noexcept { return transcripts_recorded_; }
     std::size_t replies_recorded() const noexcept { return replies_recorded_; }
     std::size_t tool_calls_forwarded() const noexcept { return tool_calls_forwarded_; }
     std::size_t text_deltas_forwarded() const noexcept { return text_deltas_forwarded_; }
     bool routing_pending() const noexcept { return route_pending_; }
+    bool tool_pending() const noexcept { return tool_pending_; }
+    std::size_t route_timeouts() const noexcept { return route_timeouts_; }
+    std::size_t tool_timeouts() const noexcept { return tool_timeouts_; }
     TaskId bound_task() const noexcept { return bound_task_; }
     bool last_error() const noexcept { return last_error_; }
 
@@ -80,12 +100,15 @@ private:
                       std::uint32_t now_ms) noexcept;
     bool begin_route(const AgentEvent& event, std::uint32_t now_ms) noexcept;
     bool apply_route(std::uint32_t now_ms) noexcept;
+    bool commit_route(TaskRouteDecision decision, std::uint32_t now_ms) noexcept;
+    bool wait_expired(std::uint32_t started_ms, std::uint32_t now_ms) const noexcept;
     bool record_turn(std::uint32_t now_ms) noexcept;
     bool finalize_turn(RealtimeSessionId session_id,
                        RealtimeTurnId turn_id,
                        std::uint32_t now_ms) noexcept;
-    bool submit_tool_call(const RealtimeEvent& event) noexcept;
-    bool poll_tool_result() noexcept;
+    bool submit_tool_call(const RealtimeEvent& event, std::uint32_t now_ms) noexcept;
+    bool poll_tool_result(std::uint32_t now_ms) noexcept;
+    bool return_tool_result(const Text& result) noexcept;
     bool effective_task(TaskId& task_id) noexcept;
 
     IRealtimeSession& session_;
@@ -99,6 +122,7 @@ private:
     // Pending transcript awaiting an async routing decision.
     RequestId route_id_ = 0;
     bool route_pending_ = false;
+    std::uint32_t route_started_ms_ = 0;
     AgentEvent pending_event_;
     RealtimeSessionId pending_session_ = 0;
     RealtimeTurnId pending_turn_ = 0;
@@ -128,6 +152,11 @@ private:
     RealtimeCallId tool_call_ = 0;
     RequestId tool_request_ = 0;
     bool tool_pending_ = false;
+    std::uint32_t tool_started_ms_ = 0;
+
+    std::uint32_t wait_timeout_ms_ = 0;
+    std::size_t route_timeouts_ = 0;
+    std::size_t tool_timeouts_ = 0;
 
     TaskId bound_task_ = 0;
     std::uint32_t next_event_id_ = 1;

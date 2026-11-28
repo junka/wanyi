@@ -30,7 +30,8 @@ Live audio/image/video uses the separate `IRealtimeSession` event API described
 in [the realtime guide](docs/realtime-api.md). `RealtimeAgentBridge` routes
 realtime turns into `TaskStack` and task memory without going through the
 `AgentCore::tick()` state machine (the realtime provider's reply is the final
-output).
+output). The bridge has its own wait limit (`set_wait_timeout_ms`) and a
+`reset()` that releases in-flight backend requests before a session rebuild.
 
 Call `tick(now_ms)` with a monotonic millisecond clock and pass
 `AgentTimeouts{wait_timeout_ms}` to bound each backend wait: a wait that stays
