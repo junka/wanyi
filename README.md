@@ -43,8 +43,11 @@ example when the user barges in). The clockless `tick()` never times out.
 `ITaskSnapshotStore`. New-task routing snapshots and suspends the active task;
 resume routing restores a suspended snapshot. The task router receives the
 active snapshot and a bounded catalog of suspended tasks, and may choose to
-search the task archive. Applications can call `TaskStack::restore(id)` during
-startup to restore a persisted task.
+search the task archive. The catalog holds at most the eight most recently
+suspended tasks (`truncated` marks more), and the store allocates task ids so
+they are never reused. At startup call `AgentCore::restore_active_task()` to
+re-adopt the persisted active task; `AgentCore::erase_task(id)` deletes a
+task's memory, archive and snapshot.
 
 ## Memory and context budget
 

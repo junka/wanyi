@@ -13,6 +13,11 @@ public:
     bool apply_route(const TaskRouteDecision& decision,
                      const AgentEvent& event) noexcept;
     bool restore(TaskId id) noexcept;
+    // Re-adopt the task the store marks active, e.g. after a restart.
+    // Succeeds with no active task when the store has none.
+    bool restore_active() noexcept;
+    // Delete a task snapshot; clears the active task if it is the one erased.
+    bool erase(TaskId id) noexcept;
     bool update_summary(const TaskSummary& summary) noexcept;
     bool record_turn(std::uint32_t timestamp_ms) noexcept;
 
@@ -23,7 +28,6 @@ private:
     bool suspend_active(std::uint32_t timestamp_ms) noexcept;
     bool create_task(const TaskRouteDecision& decision,
                      const AgentEvent& event) noexcept;
-    bool allocate_id(TaskId& id) noexcept;
 
     ITaskSnapshotStore& store_;
     TaskSnapshot active_;

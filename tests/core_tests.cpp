@@ -320,7 +320,10 @@ bool test_ambiguous_route_requests_clarification() {
                          output.at(0).task_id == 0,
                      "ambiguous intent should ask instead of silently creating a task");
     TaskSnapshotList snapshots;
-    ok = expect(store.list_snapshots(snapshots) && snapshots.count == 0,
+    TaskSnapshot active;
+    bool found = true;
+    ok = expect(store.list_suspended(snapshots) && snapshots.count == 0 &&
+                    store.load_active(active, found) && !found,
                 "clarification should not mutate task snapshots") && ok;
     return ok;
 }
@@ -1514,6 +1517,71 @@ bool test_realtime_bridge_reset_releases_backends() {
     return ok;
 }
 
+bool test_task_restart_and_erase() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    // First "process": three tasks, the third left active.
+    Harness harness;
+    bool ok = true;
+    for (std::uint32_t i = 1; i <= 3; ++i) {
+        AgentEvent event = text_event(i, i == 1 ? "alpha task" : i == 2 ? "beta task"
+                                                                         : "gamma task");
+        event.task_route_hint = TaskRouteHint::new_task;
+        ok = expect(harness.events.try_push(event) && run_until_idle(harness.core),
+                    "task turn completes") && ok;
+    }
+    TaskSnapshotList suspended;
+    ok = expect(harness.store.list_suspended(suspended) && suspended.count == 2 &&
+                    !suspended.truncated && suspended.items[0].id == 2 &&
+                    suspended.items[1].id == 1,
+                "suspended tasks are listed newest first") && ok;
+
+    // Second "process" over the same store: the active task comes back and
+    // new ids never collide with stored tasks.
+    TaskStack restarted(harness.store);
+    ok = expect(restarted.restore_active() && restarted.has_active_task() &&
+                    restarted.active_task().id == 3,
+                "restore_active re-adopts the stored active task") && ok;
+    TaskRouteDecision fresh;
+    fresh.action = TaskRouteAction::new_task;
+    ok = expect(restarted.apply_route(fresh, text_event(9, "delta task")) &&
+                    restarted.active_task().id == 4,
+                "a new task after restart gets an unused id") && ok;
+    LinuxAgentStore empty_store;
+    TaskStack nothing(empty_store);
+    ok = expect(nothing.restore_active() && !nothing.has_active_task(),
+                "restore_active with no active task succeeds and stays empty") && ok;
+
+    // Erasure removes memory, archive and snapshot, and only while idle.
+    // A separate harness: the one above now has a second stack on its store.
+    Harness eraser;
+    AgentEvent fact = text_event(10, "my badge number is 5150");
+    fact.retention = RetentionPolicy::archive_allowed;
+    ok = expect(eraser.events.try_push(fact) && run_until_idle(eraser.core),
+                "archiveable fact recorded") && ok;
+    const TaskId target = eraser.core.tasks().active_task().id;
+    ok = expect(eraser.store.archive_size(target) > 0, "fact reached the archive") && ok;
+    ok = expect(eraser.core.erase_task(target), "erase_task succeeds while idle") && ok;
+    TaskSnapshot gone;
+    MemoryContext context;
+    ok = expect(!eraser.store.load(target, gone) &&
+                    eraser.store.archive_size(target) == 0 &&
+                    !eraser.store.recall(target, Text{}, context) &&
+                    !eraser.core.tasks().has_active_task(),
+                "erasure removes the snapshot, memory and archive") && ok;
+    ok = expect(eraser.core.erase_task(target) && !eraser.core.erase_task(0),
+                "erasing an unknown task succeeds; id 0 is rejected") && ok;
+
+    ok = expect(eraser.events.try_push(text_event(11, "epsilon task")), "queue accepts") &&
+         ok;
+    eraser.core.tick();
+    ok = expect(eraser.core.state() != AgentState::idle && !eraser.core.erase_task(1),
+                "erase_task is refused while a turn is in flight") && ok;
+    ok = expect(run_until_idle(eraser.core), "the in-flight turn still completes") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1521,6 +1589,7 @@ int main() {
     ok = test_archive_opt_in_policy() && ok;
     ok = test_reply_tools_and_remote_routing() && ok;
     ok = test_task_stack_snapshot_and_resume() && ok;
+    ok = test_task_restart_and_erase() && ok;
     ok = test_core_restores_persisted_task() && ok;
     ok = test_ambiguous_route_requests_clarification() && ok;
     ok = test_sensor_rules_without_inference() && ok;

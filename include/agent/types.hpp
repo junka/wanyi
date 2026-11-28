@@ -90,6 +90,8 @@ struct TaskSnapshot {
 struct TaskSnapshotList {
     std::array<TaskSnapshot, kTaskCatalogCapacity> items{};
     std::size_t count = 0;
+    // More matching snapshots exist than fit in items.
+    bool truncated = false;
 };
 
 struct TaskRouteRequest {

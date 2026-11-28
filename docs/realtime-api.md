@@ -234,7 +234,7 @@ RTC 模式使用控制连接协商 ICE/DTLS-SRTP 与媒体能力；音频和视�
 `IRealtimeSession` 是通信层；`RealtimeAgentBridge`（`include/agent/realtime_bridge.hpp`、`src/realtime_bridge.cpp`）是二者之间的应用层桥。核心设计是**不把实时事件灌进 `AgentCore::tick()`**：实时是 provider 生成回复的连续事件流，而 `AgentCore` 是本地推理的单消费者状态机；若把 transcript 变成 `AgentEvent` 再推理，会重复作答。因此 bridge 自己拥有实时流程需要的少量逻辑：
 
 1. **路由**：把 `input_transcript_final` 翻译成内部 `AgentEvent`，复用 `ITaskRouter` + `TaskStack` 异步判定 continue/new/resume。可透传 `RealtimeEvent::task_route_hint` / `requested_task_id` 强制或禁止切换。路由是异步的，`pump()` 每次推进一点；路由期间到达的新 transcript 只保留最新一条（避免重复 turn）。
-2. **记忆**：用户 transcript 在路由确定目标 task 后写入；assistant 文本按 `output_text_delta` 累积，仅在 `response_completed` 时提交。分配 bridge 本地单调 id（不直接用 turn id，因它按 session 重启），user/agent 两条共享同一 id、以 role 区分，便于幂等 store 去重。`response_interrupted` 丢弃未完成回复，不写入。
+2. **记忆**：用户 transcript 在路由确定目标 task 后写入；assistant 文本按 `output_text_delta` 累积，仅在 `response_completed` 时提交。分配 bridge 本地单调 id（不直接用 turn id，因它按 session 重启），user/agent 两条共享同一 id、以 role 区分，用于关联；该 id 随进程重启归零，store 不得把它当作跨重启的去重键。`response_interrupted` 丢弃未完成回复，不写入。
 3. **流式输出**：`output_text_delta` / `output_audio` 直接投递 `IOutputSink`，不等待整轮；音频仅在 sink 接受后才 `acknowledge()`，sink 为空时归还窗口的责任明确交回调用方。
 4. **工具**：`tool_call` 交给 `ISystemToolExecutor`（本地 allowlist/授权），完成后调用 `submit_tool_result(session, turn, call_id, result)` 送回同一 turn。`call_id` 由 adapter 保证稳定且去重，重试安全。`response_completed` 在工具结果未返回前到达视为错误。
 5. **竞态**：完成事件早于路由完成时暂存（`deferred`），路由落地后再提交；打断立即丢弃累积回复。

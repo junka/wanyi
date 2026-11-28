@@ -21,19 +21,17 @@ bool TaskStack::build_route_request(const AgentEvent& event,
     if (has_active_) {
         request.active_task = active_;
     }
-    TaskSnapshotList all_tasks;
-    if (!store_.list_snapshots(all_tasks) || all_tasks.count > all_tasks.items.size()) {
+    TaskSnapshotList suspended;
+    if (!store_.list_suspended(suspended) || suspended.count > suspended.items.size()) {
         return false;
     }
-    for (std::size_t i = 0; i < all_tasks.count; ++i) {
-        if (all_tasks.items[i].status != TaskStatus::suspended) {
-            continue;
+    for (std::size_t i = 0; i < suspended.count; ++i) {
+        if (suspended.items[i].status == TaskStatus::suspended) {
+            request.suspended_tasks.items[request.suspended_tasks.count++] =
+                suspended.items[i];
         }
-        if (request.suspended_tasks.count == request.suspended_tasks.items.size()) {
-            return false;
-        }
-        request.suspended_tasks.items[request.suspended_tasks.count++] = all_tasks.items[i];
     }
+    request.suspended_tasks.truncated = suspended.truncated;
     return true;
 }
 
@@ -119,17 +117,16 @@ bool TaskStack::restore(TaskId id) noexcept {
     }
 
     if (!has_active_) {
-        TaskSnapshotList all_tasks;
-        if (!store_.list_snapshots(all_tasks) || all_tasks.count > all_tasks.items.size()) {
+        // A stale active task (e.g. from before a restart) must not stay
+        // active alongside the restored one.
+        TaskSnapshot stale;
+        bool found = false;
+        if (!store_.load_active(stale, found)) {
             return false;
         }
-        for (std::size_t i = 0; i < all_tasks.count; ++i) {
-            TaskSnapshot& snapshot = all_tasks.items[i];
-            if (snapshot.id == id || snapshot.status != TaskStatus::active) {
-                continue;
-            }
-            snapshot.status = TaskStatus::suspended;
-            if (!store_.save(snapshot)) {
+        if (found && stale.id != id) {
+            stale.status = TaskStatus::suspended;
+            if (!store_.save(stale)) {
                 return false;
             }
         }
@@ -140,6 +137,30 @@ bool TaskStack::restore(TaskId id) noexcept {
     }
     active_ = restored;
     has_active_ = true;
+    return true;
+}
+
+bool TaskStack::restore_active() noexcept {
+    TaskSnapshot stored;
+    bool found = false;
+    if (!store_.load_active(stored, found)) {
+        return false;
+    }
+    if (found) {
+        active_ = stored;
+        has_active_ = true;
+    }
+    return true;
+}
+
+bool TaskStack::erase(TaskId id) noexcept {
+    if (id == 0 || !store_.erase(id)) {
+        return false;
+    }
+    if (has_active_ && active_.id == id) {
+        active_ = TaskSnapshot{};
+        has_active_ = false;
+    }
     return true;
 }
 
@@ -190,7 +211,7 @@ bool TaskStack::suspend_active(std::uint32_t timestamp_ms) noexcept {
 bool TaskStack::create_task(const TaskRouteDecision& decision,
                             const AgentEvent& event) noexcept {
     TaskId id = 0;
-    if (!allocate_id(id)) {
+    if (!store_.allocate_task_id(id) || id == 0) {
         return false;
     }
 
@@ -209,26 +230,6 @@ bool TaskStack::create_task(const TaskRouteDecision& decision,
     active_ = created;
     has_active_ = true;
     return true;
-}
-
-bool TaskStack::allocate_id(TaskId& id) noexcept {
-    TaskId candidate = has_active_ ? active_.id + 1 : 1;
-    if (candidate == 0) {
-        candidate = 1;
-    }
-
-    for (std::size_t attempt = 0; attempt <= kTaskCatalogCapacity; ++attempt) {
-        TaskSnapshot existing;
-        if (!store_.load(candidate, existing)) {
-            id = candidate;
-            return true;
-        }
-        ++candidate;
-        if (candidate == 0) {
-            candidate = 1;
-        }
-    }
-    return false;
 }
 
 }  // namespace agent

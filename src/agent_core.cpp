@@ -98,6 +98,15 @@ bool AgentCore::restore_task(TaskId id) noexcept {
     return state_ == AgentState::idle && tasks_.restore(id);
 }
 
+bool AgentCore::restore_active_task() noexcept {
+    return state_ == AgentState::idle && tasks_.restore_active();
+}
+
+bool AgentCore::erase_task(TaskId id) noexcept {
+    return state_ == AgentState::idle && id != 0 && memory_.erase_task(id) &&
+           tasks_.erase(id);
+}
+
 TickResult AgentCore::tick() noexcept {
     clock_valid_ = false;
     return advance();

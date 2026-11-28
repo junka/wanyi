@@ -22,7 +22,18 @@ public:
     // Store value snapshots; implementations may persist them across restarts.
     virtual bool save(const TaskSnapshot& snapshot) noexcept = 0;
     virtual bool load(TaskId id, TaskSnapshot& snapshot) noexcept = 0;
-    virtual bool list_snapshots(TaskSnapshotList& snapshots) noexcept = 0;
+    // The most recently updated suspended tasks, newest first, at most
+    // kTaskCatalogCapacity; set truncated when more exist. Must not fail just
+    // because many tasks are stored.
+    virtual bool list_suspended(TaskSnapshotList& snapshots) noexcept = 0;
+    // Hand out a task id never used by a stored task. Persistent stores keep
+    // the counter durable so ids are not reused across restarts.
+    virtual bool allocate_task_id(TaskId& id) noexcept = 0;
+    // The task whose status is active, if any (found=false when none).
+    // Returns false only on a storage error.
+    virtual bool load_active(TaskSnapshot& snapshot, bool& found) noexcept = 0;
+    // Delete a snapshot. Deleting an unknown id succeeds.
+    virtual bool erase(TaskId id) noexcept = 0;
 };
 
 class ITaskRouter {
@@ -59,6 +70,9 @@ public:
                                ArchiveResults& results) noexcept = 0;
     virtual bool apply_compression(TaskId task_id,
                                    const MemoryText& recent) noexcept = 0;
+    // Delete every memory and archive record of a task (data erasure).
+    // Erasing a task with no records succeeds.
+    virtual bool erase_task(TaskId task_id) noexcept = 0;
 };
 
 class ITokenCounter {

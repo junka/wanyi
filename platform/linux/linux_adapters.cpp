@@ -175,16 +175,74 @@ bool LinuxAgentStore::load(TaskId id, TaskSnapshot& snapshot) noexcept {
     return true;
 }
 
-bool LinuxAgentStore::list_snapshots(TaskSnapshotList& snapshots) noexcept {
+bool LinuxAgentStore::list_suspended(TaskSnapshotList& snapshots) noexcept {
     snapshots = TaskSnapshotList{};
     for (const TaskData& task : tasks_) {
-        if (task.occupied) {
-            if (snapshots.count == snapshots.items.size()) {
-                return false;
-            }
-            snapshots.items[snapshots.count++] = task.snapshot;
+        if (!task.occupied || task.snapshot.status != TaskStatus::suspended) {
+            continue;
+        }
+        // Insertion sort, newest first; the store holds at most
+        // kTaskCatalogCapacity tasks, so the list never truncates here.
+        std::size_t i = snapshots.count++;
+        while (i > 0 &&
+               snapshots.items[i - 1].updated_at_ms < task.snapshot.updated_at_ms) {
+            snapshots.items[i] = snapshots.items[i - 1];
+            --i;
+        }
+        snapshots.items[i] = task.snapshot;
+    }
+    return true;
+}
+
+bool LinuxAgentStore::allocate_task_id(TaskId& id) noexcept {
+    // At most kTaskCatalogCapacity ids are occupied, so this loop is bounded.
+    for (std::size_t attempt = 0; attempt <= kTaskCatalogCapacity; ++attempt) {
+        const TaskId candidate = next_task_id_;
+        next_task_id_ = next_task_id_ == UINT32_MAX ? 1 : next_task_id_ + 1;
+        if (find_task(candidate) == nullptr) {
+            id = candidate;
+            return true;
         }
     }
+    return false;
+}
+
+bool LinuxAgentStore::load_active(TaskSnapshot& snapshot, bool& found) noexcept {
+    found = false;
+    for (const TaskData& task : tasks_) {
+        if (task.occupied && task.snapshot.status == TaskStatus::active) {
+            snapshot = task.snapshot;
+            found = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+bool LinuxAgentStore::erase(TaskId id) noexcept {
+    if (TaskData* task = find_task(id)) {
+        *task = TaskData{};
+    }
+    return true;
+}
+
+bool LinuxAgentStore::erase_task(TaskId task_id) noexcept {
+    if (TaskData* task = find_task(task_id)) {
+        const TaskSnapshot snapshot = task->snapshot;
+        *task = TaskData{};
+        task->occupied = true;
+        task->snapshot = snapshot;
+    }
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < archive_size_; ++i) {
+        if (archive_[i].task_id != task_id) {
+            archive_[kept++] = archive_[i];
+        }
+    }
+    for (std::size_t i = kept; i < archive_size_; ++i) {
+        archive_[i] = ArchivedEntry{};
+    }
+    archive_size_ = kept;
     return true;
 }
 

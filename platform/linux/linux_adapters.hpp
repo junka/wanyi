@@ -31,7 +31,10 @@ public:
 
     bool save(const TaskSnapshot& snapshot) noexcept override;
     bool load(TaskId id, TaskSnapshot& snapshot) noexcept override;
-    bool list_snapshots(TaskSnapshotList& snapshots) noexcept override;
+    bool list_suspended(TaskSnapshotList& snapshots) noexcept override;
+    bool allocate_task_id(TaskId& id) noexcept override;
+    bool load_active(TaskSnapshot& snapshot, bool& found) noexcept override;
+    bool erase(TaskId id) noexcept override;
 
     bool recall(TaskId task_id,
                 const Text& query,
@@ -43,6 +46,7 @@ public:
                        ArchiveResults& results) noexcept override;
     bool apply_compression(TaskId task_id,
                            const MemoryText& recent) noexcept override;
+    bool erase_task(TaskId task_id) noexcept override;
 
     std::size_t archive_size(TaskId task_id) const noexcept;
 
@@ -73,6 +77,7 @@ private:
     std::array<ArchivedEntry, kArchiveCapacity> archive_{};
     std::size_t archive_size_ = 0;
     ArchiveId next_archive_id_ = 1;
+    TaskId next_task_id_ = 1;
 };
 
 // Deterministic verification backends host several in-flight requests so the

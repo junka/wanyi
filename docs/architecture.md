@@ -108,13 +108,15 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 ## 4. 任务栈与快照
 
-这里的“任务栈”不是任意深度的调用栈：运行时只有一个活跃任务，其他任务以暂停快照形式保存在 `ITaskSnapshotStore` 中。路由请求包含活跃快照和有界的暂停任务目录。
+这里的“任务栈”不是任意深度的调用栈：运行时只有一个活跃任务，其他任务以暂停快照形式保存在 `ITaskSnapshotStore` 中。路由请求包含活跃快照和有界的暂停任务目录：`list_suspended()` 只返回最近更新的至多 8 个暂停任务（按时间倒序），更多时置 `truncated`，存储中任务再多也不会使路由失败。任务 ID 由存储的 `allocate_task_id()` 分配，持久存储须保证跨重启不复用。
 
 - `continue_active`：更新活跃任务时间戳；若尚无活跃任务，则创建一个。
 - `new_task`：先保存并暂停旧任务，再创建新任务。
 - `resume_task`：加载目标暂停快照；必要时先暂停当前任务，再激活目标。
 - `clarify`：不改动任务栈，不创建快照，直接将澄清问题返回给用户。
-- `AgentCore::restore_task(id)`：只允许在核心空闲时调用，适用于启动时恢复持久化任务。
+- `AgentCore::restore_task(id)`：只允许在核心空闲时调用，恢复指定的持久化任务。
+- `AgentCore::restore_active_task()`：启动时调用一次，重新接管存储中标记为活跃的任务（`load_active()`）；没有则保持无活跃任务。
+- `AgentCore::erase_task(id)`：只允许在空闲时调用，先删记忆与归档（`ITaskMemory::erase_task`），再删快照（`ITaskSnapshotStore::erase`），失败时不会留下无主记录。
 
 `TaskSnapshot` 当前包含 ID、状态、更新时间、轮数、标题和短期摘要。近期逐字记录和归档不在快照值本身，而通过 `ITaskMemory` 单独读取。要支持进程重启，平台必须让快照存储和记忆存储均持久化；Linux 验证 store 仅在进程内有效。
 

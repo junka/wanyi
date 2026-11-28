@@ -19,7 +19,7 @@ namespace agent {
 //   * route a finalized input transcript to continue/new/resume a task
 //     (asynchronously, reusing ITaskRouter and TaskStack),
 //   * record the user transcript and the assistant's final text into that task
-//     (idempotently, keyed by turn), skipping raw media entirely,
+//     (once per completed turn), skipping raw media entirely,
 //   * forward streaming text deltas to the app immediately,
 //   * run tool_call events through the local allow-listed executor and return
 //     the result to the same realtime turn keyed by call_id.

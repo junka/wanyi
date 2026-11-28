@@ -286,7 +286,8 @@ bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision,
     MemoryEntry entry;
     entry.role = MemoryRole::user;
     // One id per routed turn, shared by the user and agent entries (they differ
-    // by role). This lets an idempotent store dedupe a retried turn.
+    // by role) so the pair can be correlated. The id restarts with the
+    // process, so stores must not treat it as a cross-restart dedupe key.
     turn_memory_id_ = next_memory_id_;
     ++next_memory_id_;
     if (next_memory_id_ == 0) {
@@ -350,7 +351,7 @@ bool RealtimeAgentBridge::record_turn(std::uint32_t now_ms) noexcept {
     if (!reply_.empty() && !reply_overflow_) {
         MemoryEntry entry;
         entry.role = MemoryRole::agent;
-        // Shares the user entry's turn id; stores dedupe on (task, turn, role).
+        // Shares the user entry's turn id (correlation only, not a dedupe key).
         entry.event_id = turn_memory_id_;
         entry.timestamp_ms = now_ms;
         entry.retention = retention_;
