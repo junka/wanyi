@@ -464,7 +464,9 @@ bool test_upgrade_from_v1() {
              ok;
     }
     Inspect inspect(db.path());
-    ok = expect(inspect.integer("PRAGMA user_version") == 3, "schema is now v3") && ok;
+    ok = expect(inspect.integer("PRAGMA user_version") == 4, "schema is now v4") && ok;
+    ok = expect(inspect.integer("SELECT COUNT(*) FROM compactions") == 0,
+                "the upgrade adds an empty compaction log") && ok;
     ok = expect(inspect.integer("SELECT COUNT(*) FROM memory WHERE invalidated_at_ms IS NOT NULL") ==
                         0 &&
                     inspect.integer(
@@ -641,6 +643,82 @@ bool test_invalidate_fact() {
     return ok;
 }
 
+bool test_compaction_log_and_history() {
+    MemoryText compacted;
+    compacted.assign("summary of ten turns");
+    auto fill = [](SqliteAgentStore& store, int from, int to) {
+        bool ok = true;
+        for (int i = from; i < to; ++i) {
+            const std::string text = "turn " + std::to_string(i);
+            ok = store.remember(1, entry(MemoryRole::user, text.c_str(), false, false,
+                                         static_cast<std::uint32_t>(i))) &&
+                 ok;
+        }
+        return ok;
+    };
+
+    // Default: compaction is logged, and compacted rows are dropped at once.
+    TempDb db;
+    {
+        SqliteAgentStore store;
+        bool ok = expect(store.open(db.path()) && store.save(task(1, TaskStatus::active, 1)) &&
+                             fill(store, 1, 11) &&
+                             store.remember(1, entry(MemoryRole::user, "keep me", true, false, 11)),
+                         "rows stored");
+        ok = expect(store.apply_compression(1, compacted), "compaction applied") && ok;
+        if (!ok) {
+            return false;
+        }
+    }
+    bool ok = true;
+    {
+        Inspect inspect(db.path());
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM compactions WHERE task_id = 1 AND "
+                                    "compacted_recent = 'summary of ten turns' AND at_ms > 0") ==
+                            1 &&
+                        inspect.integer("SELECT through_seq FROM compactions") ==
+                            inspect.integer("SELECT MAX(seq) FROM memory"),
+                    "a compaction is logged with the rows it covered and its output") && ok;
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM memory WHERE protected = 0") == 0 &&
+                        inspect.integer("SELECT COUNT(*) FROM memory WHERE protected = 1") == 1,
+                    "by default compacted rows are dropped and protected ones kept") && ok;
+    }
+
+    // With history retention the verbatim rows outlive the compaction.
+    SqliteStoreLimits limits;
+    limits.history_per_task = 4;
+    limits.compactions_per_task = 2;
+    TempDb kept_db;
+    SqliteAgentStore kept(limits);
+    ok = expect(kept.open(kept_db.path()) && kept.save(task(1, TaskStatus::active, 1)) &&
+                    fill(kept, 1, 11) && kept.apply_compression(1, compacted) &&
+                    kept.apply_compression(1, compacted) && fill(kept, 11, 13) &&
+                    kept.apply_compression(1, compacted),
+                "history store runs three compactions") && ok;
+    MemoryContext context;
+    ok = expect(kept.recall(1, Text{}, context) &&
+                    std::string(context.recent.c_str()).find("turn 10") == std::string::npos &&
+                    std::string(context.recent.c_str()).find("summary of ten turns") !=
+                        std::string::npos,
+                "recall still shows the compacted context, not the kept history") && ok;
+    {
+        Inspect inspect(kept_db.path());
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM memory WHERE in_recent = 0") == 4 &&
+                        inspect.integer("SELECT MIN(event_id) FROM memory") == 9,
+                    "the newest history_per_task rows are kept verbatim") && ok;
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM compactions") == 2,
+                    "the compaction log is bounded per task") && ok;
+    }
+    ok = expect(kept.erase_task(1), "erase task") && ok;
+    {
+        Inspect inspect(kept_db.path());
+        ok = expect(inspect.integer("SELECT COUNT(*) FROM compactions") == 0 &&
+                        inspect.integer("SELECT COUNT(*) FROM memory") == 0,
+                    "erasing a task erases its history and compaction log") && ok;
+    }
+    return ok;
+}
+
 int main() {
     bool ok = test_parity_with_memory_store();
     ok = test_restart_through_core() && ok;
@@ -654,6 +732,7 @@ int main() {
     ok = test_sync_scope_and_tombstones() && ok;
     ok = test_fact_role() && ok;
     ok = test_invalidate_fact() && ok;
+    ok = test_compaction_log_and_history() && ok;
     if (!ok) {
         return 1;
     }

@@ -200,6 +200,11 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 预算必须满足：`max_tokens > 0`、`0 < target_percent < trigger_percent <= 100`，且两个百分比换算后的 token 数均非零。token 计数失败、压缩器缺失、归档失败或压缩结果未达标都会显式报错。若固定内容本身（输入、标题、受保护事实、归档结果等）已超过低水位，当前核心不会擅自删除这些内容，而是失败；产品层应决定是否缩短输入、减少检索结果或向用户说明。
 
+### 分级压缩与压缩日志
+
+- `ChainedCompressor`（`include/agent/compressor_chain.hpp`，属于零依赖的 `agent_core`）按顺序串起至多 3 个压缩器，便宜的放前面：前一级失败，或者结果用同一个 `ITokenCounter` 计数后仍超过 `target_tokens`，就交给下一级。每一级拿到的都是**原始请求**，后面的 LLM 级不会受前面有损输出的拖累；最后一级的结果即使超标也照样返回，由核心照常报"未达标"。参考 OpenHands 的 pipeline condenser：确定性的截取往往已经够用，省掉一次模型调用。
+- 压缩不再悄悄改写历史：SQLite 把每次压缩记进 `compactions` 日志，包括覆盖到的记录 `through_seq`、压缩产出和时间，参考 OpenHands 的 Condensation 事件。原文默认仍在压缩后删除（`history_per_task = 0`，最保护隐私）；调大这个上限后，最近的若干条原文会在压缩后保留，用于审计，或以后用更好的压缩器重新压缩。
+
 生产 tokenizer 必须使用目标模型真实的 tokenizer，并对实际发送的 prompt 计数。Linux `ApproxTokenCounter` 使用约 4 字节估算 1 token，仅用于演示和确定性测试。
 
 ## 7. 固定容量参考

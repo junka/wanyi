@@ -41,7 +41,7 @@ enum class SyncScope : std::uint8_t {
 | --- | --- |
 | `sync_scope = cloud` 的任务及其中 `cloud` 记录、归档 | 是 |
 | 受保护事实 | 默认否，逐条显式开启 |
-| `compacted_recent`、近期窗口、`active` 状态 | 否（设备本地视图） |
+| `compacted_recent`、`compactions` 日志、近期窗口、`active` 状态 | 否（设备本地视图） |
 | `local_only` 的一切、凭据 | 否 |
 
 ## 4. 备份生成与上传

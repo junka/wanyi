@@ -19,6 +19,13 @@ struct SqliteStoreLimits {
     std::size_t protected_per_task = 8;    // protected facts per task
     std::size_t archive_total = 10000;     // archive records across tasks
     std::size_t tasks_total = 1000;        // stored task snapshots
+    // Unprotected rows kept per task after they leave the recent window or
+    // are compacted, newest first. 0 drops them at once (the most private
+    // choice); a larger value keeps verbatim history for audit or a better
+    // re-compaction instead of letting compression destroy the only copy.
+    std::size_t history_per_task = 0;
+    // Compaction log entries kept per task (see the compactions table).
+    std::size_t compactions_per_task = 16;
 };
 
 // Timing of committed write transactions (remember, compression, task
@@ -37,7 +44,7 @@ struct WriteStats {
 // adapter: it allocates for error strings and is not meant for MCUs.
 class SqliteAgentStore final : public ITaskSnapshotStore, public ITaskMemory {
 public:
-    static constexpr int kSchemaVersion = 3;
+    static constexpr int kSchemaVersion = 4;
 
     explicit SqliteAgentStore(SqliteStoreLimits limits = {}) noexcept;
     ~SqliteAgentStore() override;

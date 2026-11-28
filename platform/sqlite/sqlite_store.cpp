@@ -161,6 +161,20 @@ ALTER TABLE memory  ADD COLUMN invalidated_at_ms INTEGER;
 ALTER TABLE archive ADD COLUMN invalidated_at_ms INTEGER;
 )sql";
 
+// v4: every compaction is logged as an event instead of silently replacing
+// the window: which rows it covered (seq <= through_seq) and what it
+// produced. Local only; deleted with the task.
+constexpr const char* kSchemaV4 = R"sql(
+CREATE TABLE compactions (
+  id               INTEGER PRIMARY KEY,
+  task_id          INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  through_seq      INTEGER NOT NULL,
+  compacted_recent TEXT,
+  at_ms            INTEGER NOT NULL
+);
+CREATE INDEX compactions_by_task ON compactions(task_id, id);
+)sql";
+
 // UUIDv7: 48-bit Unix milliseconds, version 7, then random bits from SQLite's
 // OS-seeded PRNG. Time-ordered across rows; collisions are negligible.
 void uuid7_function(sqlite3_context* context, int, sqlite3_value**) {
@@ -237,7 +251,16 @@ constexpr const char* kLeaveWindow =
     "(SELECT seq FROM memory WHERE task_id = ?1 AND in_recent = 1 ORDER BY seq DESC "
     "LIMIT ?2)";
 constexpr const char* kDropOutside =
-    "DELETE FROM memory WHERE task_id = ?1 AND in_recent = 0 AND protected = 0";
+    "DELETE FROM memory WHERE task_id = ?1 AND in_recent = 0 AND protected = 0 "
+    "AND seq NOT IN (SELECT seq FROM memory WHERE task_id = ?1 AND in_recent = 0 "
+    "AND protected = 0 ORDER BY seq DESC LIMIT ?2)";
+constexpr const char* kLogCompaction =
+    "INSERT INTO compactions(task_id, through_seq, compacted_recent, at_ms) "
+    "SELECT ?1, IFNULL(MAX(seq), 0), ?2, ?3 FROM memory WHERE task_id = ?1";
+constexpr const char* kTrimCompactions =
+    "DELETE FROM compactions WHERE task_id = ?1 AND id NOT IN "
+    "(SELECT id FROM compactions WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2)";
+constexpr const char* kEraseCompactions = "DELETE FROM compactions WHERE task_id = ?1";
 constexpr const char* kSetCompacted = "UPDATE tasks SET compacted_recent = ?2 WHERE id = ?1";
 constexpr const char* kClearWindow =
     "UPDATE memory SET in_recent = 0 WHERE task_id = ?1 AND in_recent = 1";
@@ -478,6 +501,14 @@ bool SqliteAgentStore::migrate(int target_version) noexcept {
             return false;
         }
         version = 3;
+    }
+    if (version < 4 && target_version >= 4) {
+        Transaction txn(*this);
+        if (!txn.began() || !exec(kSchemaV4) || !exec("PRAGMA user_version = 4") ||
+            !txn.commit()) {
+            return false;
+        }
+        version = 4;
     }
     return true;
 }
@@ -764,6 +795,7 @@ bool SqliteAgentStore::prune_recent(TaskId task_id) noexcept {
         return false;
     }
     sqlite3_bind_int64(stmt, 1, task_id);
+    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(limits_.history_per_task));
     return sqlite3_step(stmt) == SQLITE_DONE ? true : fail("drop old rows");
 }
 
@@ -946,6 +978,30 @@ bool SqliteAgentStore::apply_compression(TaskId task_id,
     if (sqlite3_step(stmt) != SQLITE_DONE) {
         return fail("store compacted context");
     }
+    stmt = prepare(kLogCompaction);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    if (recent.empty()) {
+        sqlite3_bind_null(stmt, 2);
+    } else {
+        sqlite3_bind_text(stmt, 2, recent.c_str(), static_cast<int>(recent.size()),
+                          SQLITE_STATIC);
+    }
+    sqlite3_bind_int64(stmt, 3, wall_clock_ms());
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("log compaction");
+    }
+    stmt = prepare(kTrimCompactions);
+    if (stmt == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(stmt, 1, task_id);
+    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(limits_.compactions_per_task));
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        return fail("trim compactions");
+    }
     stmt = prepare(kClearWindow);
     if (stmt == nullptr) {
         return false;
@@ -959,6 +1015,7 @@ bool SqliteAgentStore::apply_compression(TaskId task_id,
         return false;
     }
     sqlite3_bind_int64(stmt, 1, task_id);
+    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(limits_.history_per_task));
     if (sqlite3_step(stmt) != SQLITE_DONE) {
         return fail("drop compacted rows");
     }
@@ -982,7 +1039,7 @@ bool SqliteAgentStore::erase_task(TaskId task_id) noexcept {
     if (sqlite3_step(tombstone) != SQLITE_DONE) {
         return fail("tombstone records");
     }
-    for (const char* sql : {kEraseArchive, kEraseMemory, kClearCompacted}) {
+    for (const char* sql : {kEraseArchive, kEraseMemory, kEraseCompactions, kClearCompacted}) {
         sqlite3_stmt* stmt = prepare(sql);
         if (stmt == nullptr) {
             return false;

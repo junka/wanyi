@@ -138,6 +138,22 @@ ALTER TABLE archive ADD COLUMN invalidated_at_ms INTEGER;
 
 所以"以前相信过什么、何时不再成立"只在归档中保留，前提是该记录允许归档（`archive_allowed`）。只允许留在任务内（`task_only`）的事实失效后不留副本，这与它本来的留存授权一致。
 
+### Schema v4（压缩日志，已实现）
+
+```sql
+CREATE TABLE compactions (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  through_seq INTEGER NOT NULL,      -- 本次压缩覆盖到的最大 memory.seq
+  compacted_recent TEXT,             -- 本次压缩的产出
+  at_ms INTEGER NOT NULL
+);
+```
+
+- `apply_compression()` 在同一事务里写日志，每个任务只保留最近 `SqliteStoreLimits::compactions_per_task` 条（默认 16）。
+- `SqliteStoreLimits::history_per_task` 规定滑出近期窗口（或被压缩）后，每个任务还保留多少条非受保护原文，从最新的开始保留。默认 `0` 即立刻删除，与 v3 及以前的行为一致；调大后原文可以活过压缩，召回结果不变。
+- 擦除任务时同时删除它的原文历史和压缩日志。压缩日志只留在本地，不进云备份（与 `compacted_recent` 同属设备本地视图）。
+
 ## 5. 接口语义映射
 
 每个写方法是一个事务；失败即回滚并返回 `false`，内存中不留半状态。

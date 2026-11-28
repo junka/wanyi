@@ -1,5 +1,6 @@
 #include "agent/agent_core.hpp"
 #include "agent/basic_rules.hpp"
+#include "agent/compressor_chain.hpp"
 #include "agent/realtime_bridge.hpp"
 #include "linux_adapters.hpp"
 #include "realtime_loopback.hpp"
@@ -2208,6 +2209,135 @@ bool test_fact_invalidation() {
     return ok;
 }
 
+
+// Counts one token per byte of summary + recent, so tests pick exact targets.
+struct ByteCounter final : agent::ITokenCounter {
+    bool count(const agent::TaskSnapshot&, const agent::AgentEvent&,
+               const agent::MemoryContext& memory, std::uint32_t& tokens) noexcept override {
+        tokens = static_cast<std::uint32_t>(memory.summary.size() + memory.recent.size());
+        return true;
+    }
+};
+
+// Compressor stage with a canned outcome; records what it was asked.
+struct FakeStage final : agent::IContextCompressor {
+    bool submit(const agent::ContextCompressionRequest& request,
+                agent::RequestId& id) noexcept override {
+        ++submits;
+        seen_recent = request.memory.recent;
+        id = ++next_;
+        active_ = id;
+        polls_left = delay;
+        return true;
+    }
+    agent::PollStatus poll(agent::RequestId id,
+                          agent::ContextCompressionResult& result) noexcept override {
+        if (id != active_) {
+            return agent::PollStatus::failed;
+        }
+        if (polls_left > 0) {
+            --polls_left;
+            return agent::PollStatus::pending;
+        }
+        active_ = 0;
+        if (fail) {
+            return agent::PollStatus::failed;
+        }
+        result = agent::ContextCompressionResult{};
+        result.recent.assign(output);
+        return agent::PollStatus::ready;
+    }
+    void cancel(agent::RequestId id) noexcept override {
+        if (id == active_) {
+            active_ = 0;
+            ++cancels;
+        }
+    }
+    const char* output = "";
+    bool fail = false;
+    int delay = 0;
+    int polls_left = 0;
+    int submits = 0;
+    int cancels = 0;
+    agent::MemoryText seen_recent;
+    agent::RequestId next_ = 0;
+    agent::RequestId active_ = 0;
+};
+
+agent::PollStatus drive(agent::ChainedCompressor& chain, agent::RequestId id,
+                        agent::ContextCompressionResult& result) {
+    agent::PollStatus status = agent::PollStatus::pending;
+    for (int i = 0; i < 16 && status == agent::PollStatus::pending; ++i) {
+        status = chain.poll(id, result);
+    }
+    return status;
+}
+
+bool test_chained_compressor() {
+    using namespace agent;
+
+    ContextCompressionRequest request;
+    request.memory.recent.assign("a long original window of recent turns");
+    request.target_tokens = 10;
+    ByteCounter counter;
+    ContextCompressionResult result;
+    RequestId id = 0;
+
+    // The cheap stage fits: the expensive stage never runs.
+    FakeStage cheap;
+    FakeStage model;
+    cheap.output = "short";
+    model.output = "model";
+    ChainedCompressor chain(counter);
+    bool ok = expect(chain.add_stage(cheap) && chain.add_stage(model), "stages added");
+    ok = expect(chain.submit(request, id) && drive(chain, id, result) == PollStatus::ready &&
+                    result.recent.equals("short") && model.submits == 0 &&
+                    chain.last_stage() == 0,
+                "a cheap result within target skips the model stage") && ok;
+
+    // Over target: the next stage gets the original request, not the cheap output.
+    cheap.output = "still far too long for ten";
+    model.delay = 2;
+    ok = expect(chain.submit(request, id) && drive(chain, id, result) == PollStatus::ready &&
+                    result.recent.equals("model") && model.submits == 1 &&
+                    model.seen_recent.equals(request.memory.recent.c_str()) &&
+                    chain.last_stage() == 1,
+                "an over-target result hands the original request to the next stage") && ok;
+
+    // A failing stage also hands over.
+    cheap.fail = true;
+    ok = expect(chain.submit(request, id) && drive(chain, id, result) == PollStatus::ready &&
+                    result.recent.equals("model") && model.submits == 2,
+                "a failed stage hands over to the next") && ok;
+
+    // The last stage's result is returned even over target; the core judges it.
+    cheap.fail = false;
+    model.output = "the model could not get it short";
+    ok = expect(chain.submit(request, id) && drive(chain, id, result) == PollStatus::ready &&
+                    result.recent.equals("the model could not get it short"),
+                "the last stage's result is returned even when over target") && ok;
+
+    model.fail = true;
+    cheap.fail = true;
+    ok = expect(chain.submit(request, id) && drive(chain, id, result) == PollStatus::failed,
+                "the chain fails when every stage fails") && ok;
+
+    // One request at a time; cancel reaches the running stage.
+    cheap.fail = false;
+    cheap.delay = 5;
+    RequestId other = 0;
+    ok = expect(chain.submit(request, id) && !chain.submit(request, other),
+                "a second request is refused while one runs") && ok;
+    chain.cancel(id);
+    ok = expect(cheap.cancels == 1 && chain.poll(id, result) == PollStatus::failed &&
+                    chain.submit(request, other),
+                "cancel releases the running stage and the chain") && ok;
+
+    ChainedCompressor empty(counter);
+    ok = expect(!empty.submit(request, id), "a chain without stages refuses work") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -2239,6 +2369,7 @@ int main() {
     ok = test_tool_catalog() && ok;
     ok = test_memory_tools() && ok;
     ok = test_fact_invalidation() && ok;
+    ok = test_chained_compressor() && ok;
     if (!ok) {
         return 1;
     }
