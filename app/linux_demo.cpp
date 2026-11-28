@@ -2,6 +2,7 @@
 #include "agent/basic_rules.hpp"
 #include "linux_adapters.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -34,7 +35,15 @@ int main() {
                    &inference,
                    &network,
                    &tools,
-                   budget);
+                   budget,
+                   AgentTimeouts{2000});
+    const auto start = std::chrono::steady_clock::now();
+    const auto now_ms = [&start]() {
+        return static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+    };
 
     std::cout << "Portable Agent Linux demo. Commands: /wake, /gesture, "
                  "/threshold <value>, /new <task>, /resume <id> <text>, "
@@ -105,14 +114,9 @@ int main() {
             std::cout << "event queue full\n";
             continue;
         }
-        // Drain until the core is idle. A turn is bounded by a handful of
-        // async steps, so a small cap is enough; the cap only exists so a
-        // misbehaving backend cannot spin this loop forever (there is no
-        // cancellation or timeout in core yet).
-        for (std::size_t i = 0; i < 64; ++i) {
-            if (core.tick() == TickResult::idle) {
-                break;
-            }
+        // Drain until the core is idle. The core's wait timeout cancels a
+        // stuck backend and publishes an error, so this loop always ends.
+        while (core.tick(now_ms()) != TickResult::idle) {
         }
     }
     return 0;

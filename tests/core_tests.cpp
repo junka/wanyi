@@ -1188,6 +1188,171 @@ bool test_backends_host_multiple_requests() {
     return ok;
 }
 
+// Inference backend that never completes on its own; records cancellation so
+// tests can prove the core reclaims abandoned work.
+struct HangingEngine final : agent::IInferenceEngine {
+    bool submit(const agent::InferenceRequest&, agent::RequestId& id) noexcept override {
+        id_ = 41;
+        id = id_;
+        active_ = true;
+        return true;
+    }
+    agent::PollStatus poll(agent::RequestId id, agent::AgentDecision&) noexcept override {
+        return active_ && id == id_ ? agent::PollStatus::pending
+                                    : agent::PollStatus::failed;
+    }
+    void cancel(agent::RequestId id) noexcept override {
+        if (active_ && id == id_) {
+            active_ = false;
+            cancelled_id = id;
+            ++cancel_count;
+        }
+    }
+    bool active_ = false;
+    agent::RequestId id_ = 0;
+    agent::RequestId cancelled_id = 0;
+    int cancel_count = 0;
+};
+
+struct HangingHarness {
+    agent::linux_port::FixedEventQueue events;
+    agent::linux_port::LinuxAgentStore store;
+    agent::linux_port::StubTaskRouter router;
+    agent::linux_port::ApproxTokenCounter counter;
+    agent::linux_port::BoundedExtractiveCompressor compressor;
+    agent::BasicSensorRules rules;
+    HangingEngine engine;
+    agent::linux_port::LoopbackNetworkClient network;
+    agent::linux_port::DemoToolExecutor tools;
+    CapturingOutput output;
+    agent::AgentCore core;
+
+    explicit HangingHarness(std::uint32_t timeout_ms)
+        : core(events, store, router, store, counter, &compressor, rules, output,
+               &engine, &network, &tools, agent::ContextBudget{},
+               agent::AgentTimeouts{timeout_ms}) {}
+
+    // Tick at a fixed time until the turn is waiting on inference.
+    bool reach_inference(std::uint32_t now_ms) {
+        for (int i = 0; i < 8; ++i) {
+            if (core.state() == agent::AgentState::waiting_inference) {
+                return true;
+            }
+            core.tick(now_ms);
+        }
+        return core.state() == agent::AgentState::waiting_inference;
+    }
+};
+
+bool test_wait_timeout_cancels_backend() {
+    using namespace agent;
+
+    HangingHarness h(100);
+    bool ok = expect(h.events.try_push(text_event(1, "hello")), "queue accepts input") &&
+              expect(h.reach_inference(1000), "turn reaches inference wait");
+    ok = expect(h.core.tick(1099) == TickResult::waiting && h.output.count() == 0,
+                "a wait shorter than the limit keeps waiting") && ok;
+    ok = expect(h.core.tick(1100) == TickResult::error &&
+                    h.core.state() == AgentState::idle,
+                "a wait reaching the limit fails the turn") && ok;
+    ok = expect(h.engine.cancel_count == 1 && h.engine.cancelled_id == 41,
+                "timeout cancels the backend request it abandons") && ok;
+    ok = expect(h.output.count() == 1 && h.output.at(0).is_error &&
+                    h.output.at(0).event_id == 1 &&
+                    h.output.at(0).text.equals("inference timed out"),
+                "timeout publishes an error naming the stage") && ok;
+
+    // The clock is a wrapping uint32: elapsed time must survive the wrap.
+    HangingHarness wrap(100);
+    ok = expect(wrap.events.try_push(text_event(2, "wrap")), "queue accepts input") &&
+         expect(wrap.reach_inference(0xFFFFFFF0U), "turn reaches inference wait") && ok;
+    ok = expect(wrap.core.tick(0x00000053U) == TickResult::waiting,
+                "99 ms across the wrap is still within the limit") && ok;
+    ok = expect(wrap.core.tick(0x00000054U) == TickResult::error &&
+                    wrap.engine.cancel_count == 1,
+                "100 ms across the wrap times out") && ok;
+
+    // Without a clock, or with the limit disabled, waits never time out.
+    HangingHarness clockless(100);
+    HangingHarness disabled(0);
+    ok = expect(clockless.events.try_push(text_event(3, "a")) &&
+                    disabled.events.try_push(text_event(4, "b")),
+                "queues accept input") && ok;
+    for (int i = 0; i < 8; ++i) {
+        clockless.core.tick();
+    }
+    ok = expect(disabled.reach_inference(0), "disabled harness reaches inference") && ok;
+    bool still_waiting = true;
+    for (std::uint32_t t = 0; t < 10; ++t) {
+        still_waiting = clockless.core.tick() == TickResult::waiting && still_waiting;
+        still_waiting =
+            disabled.core.tick(t * 1000000U) == TickResult::waiting && still_waiting;
+    }
+    ok = expect(still_waiting && clockless.engine.cancel_count == 0 &&
+                    disabled.engine.cancel_count == 0,
+                "clockless tick() and a zero limit never time out") && ok;
+
+    // A wait begun under tick() starts timing at the first clocked tick.
+    ok = expect(clockless.core.tick(5000) == TickResult::waiting &&
+                    clockless.core.tick(5099) == TickResult::waiting &&
+                    clockless.core.tick(5100) == TickResult::error,
+                "a clockless wait is timed from the first clocked tick") && ok;
+    return ok;
+}
+
+bool test_cancel_turn_releases_backend() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    Harness harness;
+    bool ok = expect(!harness.core.cancel_turn(), "nothing to cancel while idle") &&
+              expect(harness.events.try_push(text_event(1, "first")), "queue accepts input");
+    for (int i = 0; i < 8 && harness.core.state() != AgentState::waiting_inference; ++i) {
+        harness.core.tick();
+    }
+    ok = expect(harness.core.state() == AgentState::waiting_inference,
+                "turn reaches inference wait") && ok;
+    ok = expect(harness.core.cancel_turn() && harness.core.state() == AgentState::idle,
+                "cancel_turn abandons the in-flight turn") && ok;
+    ok = expect(harness.output.count() == 1 && harness.output.at(0).is_error &&
+                    harness.output.at(0).event_id == 1 &&
+                    harness.output.at(0).text.equals("turn cancelled"),
+                "cancellation is reported for the abandoned event") && ok;
+
+    // The cancelled request no longer occupies a backend slot.
+    std::array<RequestId, kMaxInFlightRequests> ids{};
+    bool all_accepted = true;
+    for (RequestId& id : ids) {
+        InferenceRequest request;
+        request.event = text_event(9, "probe");
+        all_accepted = harness.inference.submit(request, id) && all_accepted;
+    }
+    ok = expect(all_accepted, "cancel frees the slot the turn was holding") && ok;
+    for (RequestId id : ids) {
+        harness.inference.cancel(id);
+        harness.inference.cancel(id);  // idempotent
+    }
+    AgentDecision decision;
+    ok = expect(harness.inference.poll(ids[0], decision) == PollStatus::failed,
+                "a cancelled id polls as failed") && ok;
+
+    // Nothing about the cancelled turn was written to task memory, and the
+    // next event runs normally.
+    ok = expect(harness.events.try_push(text_event(2, "second")), "queue accepts input") && ok;
+    for (int i = 0; i < 16 && harness.output.count() < 2; ++i) {
+        harness.core.tick();
+    }
+    ok = expect(harness.output.count() == 2 && !harness.output.at(1).is_error &&
+                    harness.output.at(1).event_id == 2,
+                "the next turn completes after a cancellation") && ok;
+    MemoryContext context;
+    ok = expect(harness.store.recall(harness.output.at(1).task_id, Text{}, context) &&
+                    !contains(context.recent, "first") &&
+                    contains(context.recent, "second"),
+                "a cancelled turn leaves no memory records") && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1206,6 +1371,8 @@ int main() {
     ok = test_realtime_bridge_overflow_and_publisher() && ok;
     ok = test_single_turn_in_flight() && ok;
     ok = test_backends_host_multiple_requests() && ok;
+    ok = test_wait_timeout_cancels_backend() && ok;
+    ok = test_cancel_turn_releases_backend() && ok;
     if (!ok) {
         return 1;
     }

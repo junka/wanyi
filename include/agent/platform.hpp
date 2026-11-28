@@ -31,6 +31,11 @@ public:
     // Copy request data before returning; semantic classification belongs here.
     virtual bool submit(const TaskRouteRequest& request, RequestId& id) noexcept = 0;
     virtual PollStatus poll(RequestId id, TaskRouteDecision& decision) noexcept = 0;
+    // Abandon an in-flight request: release its resources and make later
+    // poll(id) calls report failed. Must be idempotent and ignore unknown ids.
+    // The default is a no-op for backends that cannot reclaim work; such
+    // backends must still bound how long an abandoned job holds resources.
+    virtual void cancel(RequestId id) noexcept { (void)id; }
 };
 
 class ITaskMemory {
@@ -76,6 +81,11 @@ public:
                         RequestId& id) noexcept = 0;
     virtual PollStatus poll(RequestId id,
                             ContextCompressionResult& result) noexcept = 0;
+    // Abandon an in-flight request: release its resources and make later
+    // poll(id) calls report failed. Must be idempotent and ignore unknown ids.
+    // The default is a no-op for backends that cannot reclaim work; such
+    // backends must still bound how long an abandoned job holds resources.
+    virtual void cancel(RequestId id) noexcept { (void)id; }
 };
 
 class IInferenceEngine {
@@ -84,6 +94,11 @@ public:
     // A backend must copy request data before submit returns; poll must not block.
     virtual bool submit(const InferenceRequest& request, RequestId& id) noexcept = 0;
     virtual PollStatus poll(RequestId id, AgentDecision& decision) noexcept = 0;
+    // Abandon an in-flight request: release its resources and make later
+    // poll(id) calls report failed. Must be idempotent and ignore unknown ids.
+    // The default is a no-op for backends that cannot reclaim work; such
+    // backends must still bound how long an abandoned job holds resources.
+    virtual void cancel(RequestId id) noexcept { (void)id; }
 };
 
 class INetworkClient {
@@ -92,6 +107,11 @@ public:
     // A backend must copy request data before submit returns; poll must not block.
     virtual bool submit(const RemoteRequest& request, RequestId& id) noexcept = 0;
     virtual PollStatus poll(RequestId id, Text& response) noexcept = 0;
+    // Abandon an in-flight request: release its resources and make later
+    // poll(id) calls report failed. Must be idempotent and ignore unknown ids.
+    // The default is a no-op for backends that cannot reclaim work; such
+    // backends must still bound how long an abandoned job holds resources.
+    virtual void cancel(RequestId id) noexcept { (void)id; }
 };
 
 class ISystemToolExecutor {
@@ -100,6 +120,11 @@ public:
     // Long-running tools should use submit/poll rather than block the Agent task.
     virtual bool submit(const ToolRequest& request, RequestId& id) noexcept = 0;
     virtual PollStatus poll(RequestId id, Text& result) noexcept = 0;
+    // Abandon an in-flight request: release its resources and make later
+    // poll(id) calls report failed. Must be idempotent and ignore unknown ids.
+    // The default is a no-op for backends that cannot reclaim work; such
+    // backends must still bound how long an abandoned job holds resources.
+    virtual void cancel(RequestId id) noexcept { (void)id; }
 };
 
 class IRuleEngine {

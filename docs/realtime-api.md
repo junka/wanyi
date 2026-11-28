@@ -1,6 +1,6 @@
 # 实时多模态 API 与通信协议
 
-本文定义跨平台实时会话 API 的语义，以及第一版可落地的 WebSocket wire protocol。当前仓库已提供 C++ API 和 Linux loopback 验证实现；真实 WebSocket、WebRTC、供应商 adapter 和 Agent 任务 bridge 尚未实现。
+本文定义跨平台实时会话 API 的语义，以及第一版可落地的 WebSocket wire protocol。当前仓库已提供 C++ API 和 Linux loopback 验证实现；`RealtimeAgentBridge` 已把实时 turn 接入任务路由与记忆（验证级）；真实 WebSocket、WebRTC 和供应商 adapter 尚未实现。
 
 ## 1. 目标与边界
 

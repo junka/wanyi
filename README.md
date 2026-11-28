@@ -27,8 +27,16 @@ internal task ID for rendering or diagnostics, while the UI decides whether to
 show it.
 
 Live audio/image/video uses the separate `IRealtimeSession` event API described
-in [the realtime guide](docs/realtime-api.md). It is not yet bridged into task
-memory or the `AgentCore` request/response state machine.
+in [the realtime guide](docs/realtime-api.md). `RealtimeAgentBridge` routes
+realtime turns into `TaskStack` and task memory without going through the
+`AgentCore::tick()` state machine (the realtime provider's reply is the final
+output).
+
+Call `tick(now_ms)` with a monotonic millisecond clock and pass
+`AgentTimeouts{wait_timeout_ms}` to bound each backend wait: a wait that stays
+pending that long is cancelled on the backend via `cancel(id)` and reported as
+an error response. `cancel_turn()` abandons the in-flight turn on demand (for
+example when the user barges in). The clockless `tick()` never times out.
 
 `TaskStack` owns one active task and delegates snapshots to
 `ITaskSnapshotStore`. New-task routing snapshots and suspends the active task;

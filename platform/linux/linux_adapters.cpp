@@ -35,6 +35,16 @@ Slot* take_slot(std::array<Slot, N>& slots, RequestId id, bool allocate) noexcep
     return nullptr;
 }
 
+// Release the slot holding id, if any; unknown or already-resolved ids are a
+// no-op so cancel() stays idempotent.
+template <std::size_t N, typename Slot>
+void release_slot(std::array<Slot, N>& slots, RequestId id) noexcept {
+    Slot* slot = take_slot(slots, id, false);
+    if (slot != nullptr) {
+        slot->active = false;
+    }
+}
+
 bool append_entry(MemoryText& destination, const MemoryEntry& entry) noexcept {
     MemoryText line;
     const char* role = entry.role == MemoryRole::user ? "user" : "agent";
@@ -566,6 +576,18 @@ PollStatus DemoToolExecutor::poll(RequestId id, Text& result) noexcept {
     slot->active = false;
     return PollStatus::ready;
 }
+
+void StubTaskRouter::cancel(RequestId id) noexcept { release_slot(pending_, id); }
+
+void BoundedExtractiveCompressor::cancel(RequestId id) noexcept {
+    release_slot(pending_, id);
+}
+
+void StubInferenceEngine::cancel(RequestId id) noexcept { release_slot(pending_, id); }
+
+void LoopbackNetworkClient::cancel(RequestId id) noexcept { release_slot(pending_, id); }
+
+void DemoToolExecutor::cancel(RequestId id) noexcept { release_slot(pending_, id); }
 
 bool StreamOutput::publish(const AgentResponse& response) noexcept {
     stream_ << (response.is_error ? "error" : "agent") << "[task:" << response.task_id

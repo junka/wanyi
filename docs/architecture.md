@@ -89,7 +89,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - `waiting`：异步后端仍处于 `PollStatus::pending`，调用方之后应再次 tick。
 - `error`：本轮失败；核心会尝试发布错误响应并返回空闲，当前没有内建自动重试队列。
 
-后端 `poll()` 必须有界且非阻塞。长期操作应在适配器内部使用超时，并最终报告 `ready` 或 `failed`；接口没有通用取消操作。`AgentCore` 是单消费者状态机，不承诺可被多个线程并发调用。
+后端 `poll()` 必须有界且非阻塞。五类异步后端（router、compressor、inference、network、tool）都有 `cancel(id)`：放弃请求时核心调用它，后端应释放资源并让之后的 `poll(id)` 返回 `failed`；默认实现为空操作。`AgentCore` 是单消费者状态机，不承诺可被多个线程并发调用。
 
 ### 并发模型：单轮在途
 
@@ -98,8 +98,8 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 这意味着：
 
 - **不存在并行 turn**，也不存在两个 turn 竞争同一个活跃任务快照。要“同时跑多个 agent”，当前设计不支持，必须扩展核心或在上层起多个 `AgentCore` 实例（各自独立的事件队列、任务栈与存储）。
-- **没有取消**。turn 一旦提交给后端就只能等它 `ready`/`failed`；上层想中途放弃（例如用户插话）只能忽略后续响应，无法回收已经提交的请求。适配器必须自己兜底超时，否则 turn 会永久停留在 `waiting`。
-- **没有超时**。核心不会因为后端长时间 `pending` 而失败返回，只会持续返回 `waiting`。调用方 tick 循环应带自己的 deadline，不能无限自旋。
+- **可取消**。`cancel_turn()` 放弃当前在途 turn：对正在等待的后端调用 `cancel(id)`，发布 `is_error` 的 `"turn cancelled"` 响应并回到 `idle`；被放弃的 turn 不写入任务记忆（任务路由若已生效，任务栈变更保留）。核心空闲时返回 `false`。它与 `tick()` 一样只能由单一消费者线程调用。
+- **单步等待超时**。构造时传入 `AgentTimeouts{wait_timeout_ms}` 并使用 `tick(now_ms)`（单调毫秒时钟，`uint32_t` 回绕安全）。任一后端等待持续 `pending` 达到上限时，核心取消该请求并发布 `"<阶段> timed out"` 错误。上限按单个等待计时，不是整轮总时长；`0` 关闭超时。无参 `tick()` 没有时钟，永不超时；在 `tick()` 下开始的等待从第一次 `tick(now_ms)` 起计时。由 `test_wait_timeout_cancels_backend`、`test_cancel_turn_releases_backend` 固定。
 - **线程边界在 `IEventQueue` 和 `IAgentOutput`**。传感器/网络/UI 线程只应通过线程安全队列投递事件、通过输出接口取响应，绝不并发调用 `tick()`。
 
 实时多模态通道（`IRealtimeSession` + `RealtimeAgentBridge`）与上述模型并列且互不阻塞：实时 session 由自己的 owner 驱动 `pump()`，bridge 借用 `TaskStack`/`ITaskMemory` 但不进入 `tick()` 的状态机。若同一任务既有实时 turn 又有文本 turn，二者对任务快照/记忆的写入需要应用层串行化——核心不提供跨两者的事务。
@@ -177,7 +177,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - Linux store 不落盘、不加密、不跨进程保留；archive 只做精确子串搜索。
 - Linux tokenizer 是字节近似；压缩器是抽取式截断，不是模型摘要。
 - 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索、统一工具授权或自动 PII 识别。
-- 当前单活跃任务加暂停目录，不支持多个并行 Agent 执行，也无持久化事件队列和自动重试机制。核心是单轮在途、无取消、无超时状态机（见第 3 节）。
+- 当前单活跃任务加暂停目录，不支持多个并行 Agent 执行，也无持久化事件队列和自动重试机制。核心是单轮在途状态机，支持按等待计时的超时与显式取消，但没有自动重试（见第 3 节）。
 - 多模态实时 API 已定义固定容量 session/turn/packet/event 契约并有 Linux loopback 验证；媒体字节不内嵌于公共事件类型。`RealtimeAgentBridge` 已实现实时 turn 到任务路由/记忆/本地工具的回传，但仍是验证级实现，且没有生产 WebSocket/WebRTC adapter。
 
 新接入的生产功能应通过平台接口实现，或先评估后扩展核心值类型和接口；不要在 `agent_core` 中直接引入某个平台 SDK。

@@ -21,6 +21,14 @@ enum class TickResult : std::uint8_t {
     error,
 };
 
+// Bound how long one backend wait (route, compression, inference, network or
+// tool) may stay pending. Measured with the caller-supplied monotonic clock of
+// tick(now_ms); 0 disables the limit. The legacy tick() overload never times
+// out because it has no clock.
+struct AgentTimeouts {
+    std::uint32_t wait_timeout_ms = 0;
+};
+
 class AgentCore {
 public:
     AgentCore(IEventQueue& events,
@@ -34,14 +42,28 @@ public:
               IInferenceEngine* inference,
               INetworkClient* network,
               ISystemToolExecutor* tools,
-              ContextBudget context_budget = {}) noexcept;
+              ContextBudget context_budget = {},
+              AgentTimeouts timeouts = {}) noexcept;
 
+    // Advance without a clock; backend waits never time out.
     TickResult tick() noexcept;
+    // Advance with a monotonic millisecond clock (wrap-safe). A wait that
+    // stays pending for at least wait_timeout_ms is cancelled on the backend
+    // and reported as an error response.
+    TickResult tick(std::uint32_t now_ms) noexcept;
+    // Abandon the in-flight turn, if any: cancel the backend request, publish
+    // an error response for the event, and return to idle. Returns false when
+    // the core is already idle. Must not be called concurrently with tick().
+    bool cancel_turn() noexcept;
     bool restore_task(TaskId id) noexcept;
     AgentState state() const noexcept { return state_; }
     const TaskStack& tasks() const noexcept { return tasks_; }
 
 private:
+    TickResult advance() noexcept;
+    TickResult enter_wait(AgentState state) noexcept;
+    TickResult on_pending(const char* timeout_message) noexcept;
+    void cancel_backend() noexcept;
     TickResult start_next_event() noexcept;
     TickResult apply_task_route(const TaskRouteDecision& decision) noexcept;
     TickResult prepare_task_context() noexcept;
@@ -63,6 +85,7 @@ private:
     ISystemToolExecutor* tools_;
     TaskStack tasks_;
     ContextBudget context_budget_;
+    AgentTimeouts timeouts_;
 
     AgentState state_ = AgentState::idle;
     AgentEvent current_event_;
@@ -72,6 +95,10 @@ private:
     RequestId request_id_ = 0;
     bool search_archive_ = false;
     Text archive_query_;
+    std::uint32_t now_ms_ = 0;
+    bool clock_valid_ = false;
+    std::uint32_t wait_started_ms_ = 0;
+    bool wait_started_valid_ = false;
 };
 
 }  // namespace agent

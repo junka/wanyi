@@ -27,6 +27,12 @@ constexpr const char* kToolSubmitFailed = "tool submission failed";
 constexpr const char* kToolFailed = "tool execution failed";
 constexpr const char* kNoSensorHandler = "no rule or inference handler for event";
 constexpr const char* kMemoryWriteFailed = "task memory write failed";
+constexpr const char* kTaskRouteTimedOut = "task routing timed out";
+constexpr const char* kCompressionTimedOut = "context compression timed out";
+constexpr const char* kInferenceTimedOut = "inference timed out";
+constexpr const char* kNetworkTimedOut = "remote request timed out";
+constexpr const char* kToolTimedOut = "tool execution timed out";
+constexpr const char* kTurnCancelled = "turn cancelled";
 
 std::uint32_t percent_of(std::uint32_t value, std::uint8_t percent) noexcept {
     return static_cast<std::uint32_t>(
@@ -72,7 +78,8 @@ AgentCore::AgentCore(IEventQueue& events,
                      IInferenceEngine* inference,
                      INetworkClient* network,
                      ISystemToolExecutor* tools,
-                     ContextBudget context_budget) noexcept
+                     ContextBudget context_budget,
+                     AgentTimeouts timeouts) noexcept
     : events_(events),
       task_router_(task_router),
       memory_(memory),
@@ -84,13 +91,81 @@ AgentCore::AgentCore(IEventQueue& events,
       network_(network),
       tools_(tools),
       tasks_(task_store),
-      context_budget_(context_budget) {}
+      context_budget_(context_budget),
+      timeouts_(timeouts) {}
 
 bool AgentCore::restore_task(TaskId id) noexcept {
     return state_ == AgentState::idle && tasks_.restore(id);
 }
 
 TickResult AgentCore::tick() noexcept {
+    clock_valid_ = false;
+    return advance();
+}
+
+TickResult AgentCore::tick(std::uint32_t now_ms) noexcept {
+    now_ms_ = now_ms;
+    clock_valid_ = true;
+    return advance();
+}
+
+bool AgentCore::cancel_turn() noexcept {
+    if (state_ == AgentState::idle) {
+        return false;
+    }
+    cancel_backend();
+    fail(kTurnCancelled);
+    return true;
+}
+
+TickResult AgentCore::enter_wait(AgentState state) noexcept {
+    state_ = state;
+    wait_started_ms_ = now_ms_;
+    wait_started_valid_ = clock_valid_;
+    return TickResult::progress;
+}
+
+TickResult AgentCore::on_pending(const char* timeout_message) noexcept {
+    if (!clock_valid_ || timeouts_.wait_timeout_ms == 0) {
+        return TickResult::waiting;
+    }
+    if (!wait_started_valid_) {
+        // The wait began under the clockless tick(); start timing it now.
+        wait_started_ms_ = now_ms_;
+        wait_started_valid_ = true;
+        return TickResult::waiting;
+    }
+    const std::uint32_t elapsed = now_ms_ - wait_started_ms_;
+    if (elapsed < timeouts_.wait_timeout_ms) {
+        return TickResult::waiting;
+    }
+    cancel_backend();
+    return fail(timeout_message);
+}
+
+void AgentCore::cancel_backend() noexcept {
+    switch (state_) {
+        case AgentState::waiting_task_route:
+            task_router_.cancel(task_route_id_);
+            break;
+        case AgentState::waiting_compression:
+            compressor_->cancel(compression_id_);
+            break;
+        case AgentState::waiting_inference:
+            inference_->cancel(request_id_);
+            break;
+        case AgentState::waiting_network:
+            network_->cancel(request_id_);
+            break;
+        case AgentState::waiting_tool:
+            tools_->cancel(request_id_);
+            break;
+        case AgentState::idle:
+            break;
+    }
+}
+
+TickResult AgentCore::advance() noexcept {
     if (state_ == AgentState::idle) {
         return start_next_event();
     }
@@ -99,7 +174,7 @@ TickResult AgentCore::tick() noexcept {
         TaskRouteDecision decision;
         const PollStatus status = task_router_.poll(task_route_id_, decision);
         if (status == PollStatus::pending) {
-            return TickResult::waiting;
+            return on_pending(kTaskRouteTimedOut);
         }
         if (status == PollStatus::failed) {
             return fail(kTaskRouteFailed);
@@ -112,7 +187,7 @@ TickResult AgentCore::tick() noexcept {
         ContextCompressionResult result;
         const PollStatus status = compressor_->poll(compression_id_, result);
         if (status == PollStatus::pending) {
-            return TickResult::waiting;
+            return on_pending(kCompressionTimedOut);
         }
         if (status == PollStatus::failed) {
             return fail(kCompressionFailed);
@@ -144,7 +219,7 @@ TickResult AgentCore::tick() noexcept {
         AgentDecision decision;
         const PollStatus status = inference_->poll(request_id_, decision);
         if (status == PollStatus::pending) {
-            return TickResult::waiting;
+            return on_pending(kInferenceTimedOut);
         }
         if (status == PollStatus::failed) {
             return fail(kInferenceFailed);
@@ -157,7 +232,7 @@ TickResult AgentCore::tick() noexcept {
         Text response;
         const PollStatus status = network_->poll(request_id_, response);
         if (status == PollStatus::pending) {
-            return TickResult::waiting;
+            return on_pending(kNetworkTimedOut);
         }
         if (status == PollStatus::failed) {
             return fail(kNetworkFailed);
@@ -169,7 +244,7 @@ TickResult AgentCore::tick() noexcept {
     Text result;
     const PollStatus status = tools_->poll(request_id_, result);
     if (status == PollStatus::pending) {
-        return TickResult::waiting;
+        return on_pending(kToolTimedOut);
     }
     if (status == PollStatus::failed) {
         return fail(kToolFailed);
@@ -202,8 +277,7 @@ TickResult AgentCore::start_next_event() noexcept {
     if (!task_router_.submit(request, task_route_id_)) {
         return fail(kTaskRouteFailed);
     }
-    state_ = AgentState::waiting_task_route;
-    return TickResult::progress;
+    return enter_wait(AgentState::waiting_task_route);
 }
 
 TickResult AgentCore::apply_task_route(const TaskRouteDecision& decision) noexcept {
@@ -296,8 +370,7 @@ TickResult AgentCore::begin_compression() noexcept {
     if (!compressor_->submit(request, compression_id_)) {
         return fail(kCompressionSubmitFailed);
     }
-    state_ = AgentState::waiting_compression;
-    return TickResult::progress;
+    return enter_wait(AgentState::waiting_compression);
 }
 
 TickResult AgentCore::submit_inference() noexcept {
@@ -312,8 +385,7 @@ TickResult AgentCore::submit_inference() noexcept {
     if (!inference_->submit(request, request_id_)) {
         return fail(kInferenceSubmitFailed);
     }
-    state_ = AgentState::waiting_inference;
-    return TickResult::progress;
+    return enter_wait(AgentState::waiting_inference);
 }
 
 TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
@@ -333,8 +405,7 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
         if (!network_->submit(request, request_id_)) {
             return fail(kNetworkSubmitFailed);
         }
-        state_ = AgentState::waiting_network;
-        return TickResult::progress;
+        return enter_wait(AgentState::waiting_network);
     }
 
     if (decision.kind == DecisionKind::call_tool) {
@@ -347,8 +418,7 @@ TickResult AgentCore::dispatch(const AgentDecision& decision) noexcept {
         if (!tools_->submit(request, request_id_)) {
             return fail(kToolSubmitFailed);
         }
-        state_ = AgentState::waiting_tool;
-        return TickResult::progress;
+        return enter_wait(AgentState::waiting_tool);
     }
 
     return fail("invalid agent decision");

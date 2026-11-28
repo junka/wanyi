@@ -85,6 +85,7 @@ class StubTaskRouter final : public ITaskRouter {
 public:
     bool submit(const TaskRouteRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, TaskRouteDecision& decision) noexcept override;
+    void cancel(RequestId id) noexcept override;
     // Most recently submitted request (kept for diagnostics/tests).
     const TaskRouteRequest& last_request() const noexcept { return last_request_; }
 
@@ -114,6 +115,7 @@ public:
     bool submit(const ContextCompressionRequest& request,
                 RequestId& id) noexcept override;
     PollStatus poll(RequestId id, ContextCompressionResult& result) noexcept override;
+    void cancel(RequestId id) noexcept override;
     std::uint32_t last_target_tokens() const noexcept { return last_target_tokens_; }
     std::size_t submission_count() const noexcept { return submission_count_; }
 
@@ -135,6 +137,7 @@ class StubInferenceEngine final : public IInferenceEngine {
 public:
     bool submit(const InferenceRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, AgentDecision& decision) noexcept override;
+    void cancel(RequestId id) noexcept override;
     const InferenceRequest& last_request() const noexcept { return last_request_; }
 
 private:
@@ -154,6 +157,7 @@ class LoopbackNetworkClient final : public INetworkClient {
 public:
     bool submit(const RemoteRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, Text& response) noexcept override;
+    void cancel(RequestId id) noexcept override;
 
 private:
     struct Pending {
@@ -171,6 +175,7 @@ class DemoToolExecutor final : public ISystemToolExecutor {
 public:
     bool submit(const ToolRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, Text& result) noexcept override;
+    void cancel(RequestId id) noexcept override;
 
 private:
     struct Pending {

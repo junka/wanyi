@@ -151,7 +151,7 @@ ctest --test-dir build-ubsan --output-on-failure
 10. 下行音频事件标记 `requires_ack` 时，先 `poll()` 拿到元数据，再 `borrow_media()` 复制到有界播放队列，最后 `acknowledge()`；不能在播放队列满时提前归还窗口。借用视图只在事件被确认前有效。
 11. 打断（`interrupt`/`abort_media_frame`）丢弃已入队音频时必须标记后续音频 `payload.discontinuity`，不得静默续接。
 
-接口不提供事务、取消、并行执行或自动重试。平台如需要这些能力，应在 adapter/应用层补齐，或以兼容方式扩展接口并更新测试。
+`cancel(id)` 必须幂等、忽略未知 id，取消后该 id 的 `poll()` 返回 `failed` 且不再占用资源；无法回收工作的后端可保留默认空实现，但必须自行限制被放弃请求的资源占用时间。接口不提供事务、并行 turn 或自动重试。平台如需要这些能力，应在 adapter/应用层补齐，或以兼容方式扩展接口并更新测试。
 
 实时多模态 API 和首版 wire protocol 见 [realtime-api.md](realtime-api.md)。当前 loopback 只验证 API 语义，不连接真实模型服务。
 
