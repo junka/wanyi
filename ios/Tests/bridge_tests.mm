@@ -1,0 +1,359 @@
+// Host (macOS) tests for the iOS bridge: drives AGTAgent end to end with
+// the offline stub backend, and the NSURLSession Claude engine against a
+// loopback HTTP server. Run with ctest on a Mac (target apple_bridge_tests).
+
+#import "AGTAgent.h"
+
+#include "apple_claude_inference.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                        \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__,     \
+                         __LINE__, #cond);                                 \
+            ++g_failures;                                                  \
+        }                                                                  \
+    } while (0)
+
+@interface Recorder : NSObject <AGTAgentDelegate>
+@property (nonatomic, strong) NSMutableArray<AGTResponse*>* responses;
+@property (nonatomic, strong) NSMutableArray<AGTToolCall*>* approvals;
+@property (nonatomic, strong) NSMutableArray<NSString*>* traces;
+@property (nonatomic) AGTAgentState state;
+@end
+
+@implementation Recorder
+- (instancetype)init {
+    if ((self = [super init])) {
+        _responses = [NSMutableArray array];
+        _approvals = [NSMutableArray array];
+        _traces = [NSMutableArray array];
+    }
+    return self;
+}
+- (void)agent:(AGTAgent*)agent didPublishResponse:(AGTResponse*)response {
+    [self.responses addObject:response];
+}
+- (void)agent:(AGTAgent*)agent didChangeState:(AGTAgentState)state {
+    self.state = state;
+}
+- (void)agent:(AGTAgent*)agent didRequestApproval:(AGTToolCall*)call {
+    [self.approvals addObject:call];
+}
+- (void)agent:(AGTAgent*)agent didTrace:(NSString*)line {
+    [self.traces addObject:line];
+}
+@end
+
+// Spin the main run loop (delegate callbacks arrive there) until done().
+static bool RunUntil(bool (^done)(void), double seconds = 5.0) {
+    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (!done()) {
+        if ([deadline timeIntervalSinceNow] < 0) {
+            return false;
+        }
+        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                              beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    return true;
+}
+
+static void TestStubConversation() {
+    Recorder* recorder = [Recorder new];
+    AGTAgentConfiguration* config = [AGTAgentConfiguration new];
+    AGTAgent* agent = [[AGTAgent alloc] initWithConfiguration:config];
+    agent.delegate = recorder;
+    NSError* error = nil;
+    CHECK([agent start:&error]);
+    CHECK([agent.backendDescription containsString:@"Stub"]);
+
+    const uint32_t first = [agent sendText:@"hello" options:nil error:&error];
+    CHECK(first != 0);
+    CHECK(RunUntil(^{ return recorder.responses.count >= 1; }));
+    CHECK(recorder.responses.firstObject.eventId == first);
+    CHECK(!recorder.responses.firstObject.isError);
+    CHECK(recorder.responses.firstObject.taskId != 0);
+    CHECK(recorder.traces.count > 0);
+
+    // The stub turns "tool:<x>" into an echo tool call; its result is the reply.
+    [agent sendText:@"tool:ping" options:nil error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 2; }));
+    CHECK([recorder.responses[1].text isEqualToString:@"tool: ping"]);
+
+    // Sensor events are answered by the local rule engine.
+    [agent sendSensor:AGTSensorWakeWord value:nil error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 3; }));
+    CHECK([recorder.responses[2].text isEqualToString:@"我在，请说"]);
+
+    // A new task suspends the first; both are listed, active first.
+    AGTSendOptions* options = [AGTSendOptions new];
+    options.route = AGTRouteNewTask;
+    [agent sendText:@"second task" options:options error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 4; }));
+    CHECK(recorder.responses[3].taskId != recorder.responses[0].taskId);
+    __block NSArray<AGTTask*>* tasks = nil;
+    [agent fetchTasks:^(NSArray<AGTTask*>* result) { tasks = result; }];
+    CHECK(RunUntil(^{ return tasks != nil; }));
+    CHECK(tasks.count == 2);
+    CHECK(tasks.firstObject.active);
+    CHECK(tasks.firstObject.taskId == recorder.responses[3].taskId);
+    CHECK(RunUntil(^{ return recorder.state == AGTAgentStateIdle; }));
+
+    // Input validation happens before the core sees anything.
+    NSString* tooLong = [@"" stringByPaddingToLength:AGTAgent.maxMessageBytes + 1
+                                          withString:@"x"
+                                     startingAtIndex:0];
+    error = nil;
+    CHECK([agent sendText:tooLong options:nil error:&error] == 0);
+    CHECK(error.code == 2);
+    error = nil;
+    CHECK([agent sendText:@"   " options:nil error:&error] == 0);
+    CHECK(error.code == 1);
+
+    [agent stop];
+    CHECK([agent sendText:@"after stop" options:nil error:&error] == 0);
+}
+
+static void TestSensorRules() {
+    AGTAgentConfiguration* config = [AGTAgentConfiguration new];
+    config.sensorRules.gestureReply = @"wave";
+    config.sensorRules.thresholdLimit = 30;
+    Recorder* recorder = [Recorder new];
+    AGTAgent* agent = [[AGTAgent alloc] initWithConfiguration:config];
+    agent.delegate = recorder;
+    NSError* error = nil;
+    CHECK([agent start:&error]);
+
+    [agent sendSensor:AGTSensorGesture value:nil error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 1; }));
+    CHECK([recorder.responses[0].text isEqualToString:@"wave"]);
+
+    // Within the limit: a local reply, no tool.
+    [agent sendSensor:AGTSensorThreshold value:@"25" error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 2; }));
+    CHECK([recorder.responses[1].text containsString:@"正常"]);
+
+    // Past the limit: sensor_alert runs with the reading and the limit.
+    [agent sendSensor:AGTSensorThreshold value:@"31.5" error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 3; }));
+    CHECK([recorder.responses[2].text containsString:@"alert:"]);
+    CHECK([recorder.responses[2].text containsString:@"31.5"]);
+
+    [agent sendSensor:AGTSensorThreshold value:@"abc" error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 4; }));
+    CHECK([recorder.responses[3].text containsString:@"无效"]);
+
+    // Rules change while running; the next event uses them.
+    AGTSensorRules* rules = [AGTSensorRules new];
+    rules.wakeReply = @"hi";
+    rules.thresholdLimit = 10;
+    rules.alertAbove = NO;
+    [agent updateSensorRules:rules];
+    [agent sendSensor:AGTSensorWakeWord value:@"你好" error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 5; }));
+    CHECK([recorder.responses[4].text isEqualToString:@"hi"]);
+    [agent sendSensor:AGTSensorThreshold value:@"25" error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 6; }));
+    CHECK([recorder.responses[5].text containsString:@"正常"]);
+    [agent sendSensor:AGTSensorThreshold value:@"5" error:&error];
+    CHECK(RunUntil(^{ return recorder.responses.count >= 7; }));
+    CHECK([recorder.responses[6].text containsString:@"低于"]);
+    [agent stop];
+}
+
+static void TestPersistenceAcrossRestart() {
+    NSString* path = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"bridge-%d.db", getpid()]];
+    AGTAgentConfiguration* config = [AGTAgentConfiguration new];
+    config.databasePath = path;
+    uint32_t task_id = 0;
+    {
+        Recorder* recorder = [Recorder new];
+        AGTAgent* agent = [[AGTAgent alloc] initWithConfiguration:config];
+        agent.delegate = recorder;
+        CHECK([agent start:nil]);
+        CHECK(agent.storageWarning == nil);
+        [agent sendText:@"remember me" options:nil error:nil];
+        CHECK(RunUntil(^{ return recorder.responses.count >= 1; }));
+        task_id = recorder.responses.firstObject.taskId;
+        [agent stop];
+    }
+    {
+        AGTAgent* agent = [[AGTAgent alloc] initWithConfiguration:config];
+        CHECK([agent start:nil]);
+        __block NSArray<AGTTask*>* tasks = nil;
+        [agent fetchTasks:^(NSArray<AGTTask*>* result) { tasks = result; }];
+        CHECK(RunUntil(^{ return tasks != nil; }));
+        CHECK(tasks.count == 1 && tasks.firstObject.active &&
+              tasks.firstObject.taskId == task_id);
+        __block int erased = -1;
+        [agent eraseTask:task_id completion:^(BOOL ok) { erased = ok; }];
+        CHECK(RunUntil(^{ return erased != -1; }));
+        CHECK(erased == 1);
+        [agent stop];
+    }
+    for (NSString* suffix in @[ @"", @"-wal", @"-shm" ]) {
+        [[NSFileManager defaultManager]
+            removeItemAtPath:[path stringByAppendingString:suffix]
+                       error:nil];
+    }
+}
+
+// One-shot HTTP server on 127.0.0.1 that answers every request with body.
+class LoopbackServer {
+public:
+    explicit LoopbackServer(std::string body) : body_(std::move(body)) {
+        fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        int yes = 1;
+        setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        socklen_t len = sizeof(addr);
+        getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len);
+        port_ = ntohs(addr.sin_port);
+        listen(fd_, 4);
+        thread_ = std::thread([this] { serve(); });
+    }
+    ~LoopbackServer() {
+        stop_ = true;
+        shutdown(fd_, SHUT_RDWR);
+        close(fd_);
+        thread_.join();
+    }
+    int port() const { return port_; }
+    const std::string& last_request() const { return request_; }
+
+private:
+    void serve() {
+        while (!stop_) {
+            int client = accept(fd_, nullptr, nullptr);
+            if (client < 0) {
+                return;
+            }
+            std::string request;
+            char buffer[4096];
+            // Read headers, then Content-Length bytes of body.
+            std::size_t need = std::string::npos;
+            while (need == std::string::npos || request.size() < need) {
+                ssize_t n = recv(client, buffer, sizeof(buffer), 0);
+                if (n <= 0) break;
+                request.append(buffer, static_cast<std::size_t>(n));
+                const std::size_t end = request.find("\r\n\r\n");
+                if (need == std::string::npos && end != std::string::npos) {
+                    std::size_t length = 0;
+                    const std::size_t at = request.find("ontent-Length: ");
+                    if (at != std::string::npos) {
+                        length = std::strtoul(request.c_str() + at + 15, nullptr, 10);
+                    }
+                    need = end + 4 + length;
+                }
+            }
+            request_ = request;
+            const std::string response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                         "Content-Length: " + std::to_string(body_.size()) +
+                                         "\r\nConnection: close\r\n\r\n" + body_;
+            send(client, response.data(), response.size(), 0);
+            close(client);
+        }
+    }
+
+    std::string body_;
+    std::string request_;
+    int fd_ = -1;
+    int port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+static agent::PollStatus PollUntilDone(agent::apple::AppleClaudeInferenceEngine& engine,
+                                       agent::RequestId id, agent::AgentDecision& decision) {
+    for (int i = 0; i < 500; ++i) {
+        const agent::PollStatus status = engine.poll(id, decision);
+        if (status != agent::PollStatus::pending) {
+            return status;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return agent::PollStatus::pending;
+}
+
+static void TestAppleClaudeEngine() {
+    using namespace agent;
+    LoopbackServer server(
+        R"({"id":"msg_1","type":"message","role":"assistant","stop_reason":"tool_use",)"
+        R"("content":[{"type":"tool_use","id":"toolu_1","name":"echo","input":{"text":"hi"}}]})");
+    claude::ClaudeConfig config;
+    config.api_key = "test-key";
+    config.base_url = "http://127.0.0.1:" + std::to_string(server.port());
+    std::atomic<int> wakes{0};
+    apple::AppleClaudeInferenceEngine engine(config, [&wakes] { ++wakes; });
+
+    InferenceRequest request;
+    request.event.text.assign("echo hi");
+    RequestId id = 0;
+    CHECK(engine.submit(request, id));
+    AgentDecision decision;
+    CHECK(PollUntilDone(engine, id, decision) == PollStatus::ready);
+    CHECK(decision.kind == DecisionKind::call_tool);
+    CHECK(decision.tool_name.equals("echo"));
+    CHECK(decision.tool_args.equals("hi"));
+    CHECK(decision.continuation != 0);
+    CHECK(wakes.load() >= 1);
+    const std::string& sent = server.last_request();
+    CHECK(sent.find("POST /v1/messages") == 0);
+    CHECK(sent.find("x-api-key: test-key") != std::string::npos);
+    CHECK(sent.find(std::string("anthropic-version: ") + claude::kAnthropicVersion) !=
+          std::string::npos);
+    // A finished request id is gone.
+    CHECK(engine.poll(id, decision) == PollStatus::failed);
+
+    // A tool step whose recorded turn is unknown must fail the submit.
+    InferenceRequest step = request;
+    step.steps.count = 1;
+    step.steps.items[0].continuation = 999;
+    CHECK(!engine.submit(step, id));
+
+    // Transport failure is reported, never a fabricated reply.
+    claude::ClaudeConfig dead = config;
+    dead.base_url = "http://127.0.0.1:1";
+    apple::AppleClaudeInferenceEngine refused(dead);
+    CHECK(refused.submit(request, id));
+    CHECK(PollUntilDone(refused, id, decision) == PollStatus::failed);
+    CHECK(refused.last_error().find("transport") == 0);
+
+    claude::ClaudeConfig keyless = config;
+    keyless.api_key.clear();
+    apple::AppleClaudeInferenceEngine no_key(keyless);
+    CHECK(!no_key.submit(request, id));
+    CHECK(no_key.last_error().find("test-key") == std::string::npos);
+}
+
+int main() {
+    @autoreleasepool {
+        TestStubConversation();
+        TestSensorRules();
+        TestPersistenceAcrossRestart();
+        TestAppleClaudeEngine();
+    }
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("apple bridge tests passed\n");
+    return 0;
+}

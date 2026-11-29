@@ -1,0 +1,45 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "ios",
+      "displayName": "iOS device (Xcode project)",
+      "description": "Generates build-ios/WanyiAgent.xcodeproj for devices. Set AGENT_DEVELOPMENT_TEAM and AGENT_BUNDLE_ID for signing.",
+      "generator": "Xcode",
+      "binaryDir": "${sourceDir}/../build-ios",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_NAME": "iOS",
+        "CMAKE_OSX_SYSROOT": "iphoneos",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "17.0"
+      }
+    },
+    {
+      "name": "ios-sim",
+      "displayName": "iOS Simulator (Xcode project)",
+      "description": "Generates build-ios-sim/WanyiAgent.xcodeproj for the simulator; builds unsigned.",
+      "generator": "Xcode",
+      "binaryDir": "${sourceDir}/../build-ios-sim",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_NAME": "iOS",
+        "CMAKE_OSX_SYSROOT": "iphonesimulator",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "17.0",
+        "CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED": "NO"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "ios",
+      "displayName": "Build for devices (signed)",
+      "configurePreset": "ios",
+      "configuration": "Debug"
+    },
+    {
+      "name": "ios-sim",
+      "displayName": "Build for the iOS Simulator (unsigned)",
+      "configurePreset": "ios-sim",
+      "configuration": "Debug"
+    }
+  ]
+}

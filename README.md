@@ -11,6 +11,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [Development, build, and test guide](docs/development.md)
 - [Realtime multimodal API and wire protocol](docs/realtime-api.md)
 - [Platform porting guide](docs/porting.md)
+- [iOS client](ios/README.md)
 - [Storage design (SQLite)](docs/storage.md)
 - [Cloud sync design (per-user drive backups; schema reservations done)](docs/cloud-sync.md)
 

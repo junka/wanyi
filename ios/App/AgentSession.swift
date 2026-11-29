@@ -1,0 +1,278 @@
+import Foundation
+import SwiftUI
+
+struct ChatMessage: Identifiable, Equatable {
+    enum Role { case user, agent, error, system }
+
+    let id = UUID()
+    let role: Role
+    let text: String
+    var taskId: UInt32 = 0
+    var eventId: UInt32 = 0
+    var pending = false
+}
+
+/// Owns the core (through the Objective-C++ bridge) and turns its callbacks
+/// into SwiftUI state. Every bridge callback arrives on the main queue.
+@MainActor
+final class AgentSession: NSObject, ObservableObject {
+    @Published private(set) var messages: [ChatMessage] = []
+    @Published private(set) var state: AgentState = .idle
+    @Published private(set) var pendingApproval: AgentToolCall?
+    @Published private(set) var tasks: [AgentTask] = []
+    @Published private(set) var traceLines: [String] = []
+    @Published private(set) var backend = ""
+    /// Where the next message goes: the router decides, a new task, or a
+    /// suspended task the user picked.
+    @Published var route: AgentRoute = .automatic
+    @Published var resumeTask: AgentTask?
+
+    private var agent: Agent?
+    let settings: AgentSettings
+    let wakeListener = WakeWordListener()
+    private var sceneActive = false
+    /// Dictation and calls hold the microphone; the wake word yields to them.
+    private var voiceUsers = 0
+    /// Voice call hooks, called on the main actor after the chat updates.
+    var onResponse: ((ChatMessage) -> Void)?
+    var onApprovalRequest: ((AgentToolCall) -> Void)?
+
+    init(settings: AgentSettings) {
+        self.settings = settings
+        super.init()
+        restart()
+    }
+
+    var isBusy: Bool { state != .idle }
+
+    /// Rebuilds the core with the current settings (also after edits).
+    func restart() {
+        agent?.stop()
+        agent = nil
+        pendingApproval = nil
+        state = .idle
+
+        let config = AgentConfiguration()
+        config.apiKey = settings.apiKey
+        config.model = settings.model
+        config.baseURL = settings.baseURL
+        config.databasePath = Self.databaseURL()?.path
+        config.confirmClipboard = settings.confirmClipboard
+        config.memoryTools = settings.memoryTools
+        config.sensorRules = settings.sensorRules
+
+        let agent = Agent(configuration: config)
+        agent.delegate = self
+        do {
+            try agent.start()
+            self.agent = agent
+            backend = agent.backendDescription
+            append(.init(role: .system, text: "已连接：\(agent.backendDescription)"))
+            if let warning = agent.storageWarning {
+                append(.init(role: .error, text: warning))
+            }
+            refreshTasks()
+        } catch {
+            append(.init(role: .error, text: "启动失败：\(error.localizedDescription)"))
+        }
+    }
+
+    /// Returns the event id, or 0 when the message was not queued.
+    @discardableResult
+    func send(_ text: String, important: Bool = false, searchArchive: Bool = false) -> UInt32 {
+        guard let agent else { return 0 }
+        let options = AgentSendOptions()
+        options.important = important
+        options.searchArchive = searchArchive
+        if let task = resumeTask {
+            options.route = .resumeTask
+            options.taskId = task.taskId
+        } else {
+            options.route = route
+        }
+        do {
+            let eventId = try agent.send(text, options: options)
+            append(.init(role: .user, text: text, eventId: eventId, pending: true))
+            // A route choice applies to one message; later ones continue it.
+            route = .automatic
+            resumeTask = nil
+            return eventId
+        } catch {
+            append(.init(role: .error, text: error.localizedDescription))
+            return 0
+        }
+    }
+
+    /// Returns the event id, or 0 when the event was not queued.
+    @discardableResult
+    func send(sensor: AgentSensor, value: String? = nil) -> UInt32 {
+        guard let agent else { return 0 }
+        do {
+            let label: String
+            switch sensor {
+            case .wakeWord: label = "唤醒词"
+            case .gesture: label = "手势"
+            case .threshold: label = "阈值读数"
+            @unknown default: label = "传感器"
+            }
+            let eventId = try agent.send(sensor: sensor, value: value)
+            let detail = value.map { "：\($0)" } ?? ""
+            append(.init(role: .user, text: "〔\(label)〕\(detail)", eventId: eventId, pending: true))
+            return eventId
+        } catch {
+            append(.init(role: .error, text: error.localizedDescription))
+            return 0
+        }
+    }
+
+    // MARK: Sensor triggers
+
+    func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        updateTriggers()
+    }
+
+    /// Applies edited sensor settings: rules go to the running core, the
+    /// wake word listener follows its toggle.
+    func sensorSettingsChanged() {
+        agent?.update(sensorRules: settings.sensorRules)
+        updateTriggers()
+    }
+
+    func beginVoice() {
+        voiceUsers += 1
+        updateTriggers()
+    }
+
+    func endVoice() {
+        voiceUsers = max(0, voiceUsers - 1)
+        updateTriggers()
+    }
+
+    func handleShake() {
+        guard settings.shakeEnabled else { return }
+        send(sensor: .gesture, value: "摇一摇")
+    }
+
+    private func updateTriggers() {
+        // Shake would otherwise offer "undo typing" while the composer is focused.
+        UIApplication.shared.applicationSupportsShakeToEdit = !settings.shakeEnabled
+        if voiceUsers > 0 {
+            wakeListener.stop(paused: settings.wakeWordEnabled)
+        } else if sceneActive && settings.wakeWordEnabled {
+            wakeListener.start(phrase: settings.wakePhrase) { [weak self] in
+                guard let self else { return }
+                self.send(sensor: .wakeWord, value: self.settings.wakePhrase)
+            }
+        } else {
+            wakeListener.stop()
+        }
+    }
+
+    func resolveApproval(_ approved: Bool) {
+        pendingApproval = nil
+        agent?.resolveApproval(approved)
+    }
+
+    func cancelTurn() {
+        agent?.cancelTurn()
+    }
+
+    func refreshTasks() {
+        agent?.fetchTasks { [weak self] tasks in
+            MainActor.assumeIsolated { self?.tasks = tasks }
+        }
+    }
+
+    func erase(_ task: AgentTask) {
+        agent?.eraseTask(task.taskId) { [weak self] ok in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !ok {
+                    self.append(.init(role: .error, text: "只能在空闲时删除任务"))
+                }
+                self.refreshTasks()
+            }
+        }
+    }
+
+    func clearConversation() {
+        messages.removeAll()
+    }
+
+    static func byteCount(_ text: String) -> Int {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+    }
+
+    private func append(_ message: ChatMessage) {
+        messages.append(message)
+    }
+
+    private static func databaseURL() -> URL? {
+        let fm = FileManager.default
+        guard let dir = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                    appropriateFor: nil, create: true) else { return nil }
+        // Keep task memory out of iCloud/iTunes backups; cloud sync is an
+        // explicit, per-task opt-in in the core (docs/cloud-sync.md).
+        var url = dir.appendingPathComponent("agent.db")
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        return url
+    }
+}
+
+extension AgentSession: AgentDelegate {
+    nonisolated func agent(_ agent: Agent, didPublish response: AgentResponse) {
+        MainActor.assumeIsolated {
+            // Approval requests are shown by the approval card instead.
+            if response.isApprovalRequest { return }
+            if let index = messages.lastIndex(where: { $0.eventId == response.eventId && $0.role == .user }) {
+                messages[index].pending = false
+                messages[index].taskId = response.taskId
+            }
+            let message = ChatMessage(role: response.isError ? .error : .agent, text: response.text,
+                                      taskId: response.taskId, eventId: response.eventId)
+            append(message)
+            refreshTasks()
+            onResponse?(message)
+        }
+    }
+
+    nonisolated func agent(_ agent: Agent, didChange state: AgentState) {
+        MainActor.assumeIsolated {
+            self.state = state
+            if state != .awaitingApproval { pendingApproval = nil }
+        }
+    }
+
+    nonisolated func agent(_ agent: Agent, didRequestApproval call: AgentToolCall) {
+        MainActor.assumeIsolated {
+            pendingApproval = call
+            onApprovalRequest?(call)
+        }
+    }
+
+    nonisolated func agent(_ agent: Agent, didTrace line: String) {
+        MainActor.assumeIsolated {
+            guard settings.showTrace else { return }
+            traceLines.append(line)
+            if traceLines.count > 200 { traceLines.removeFirst(traceLines.count - 200) }
+        }
+    }
+}
+
+extension AgentState {
+    var label: String {
+        switch self {
+        case .idle: return "空闲"
+        case .routing: return "路由任务…"
+        case .compressing: return "压缩上下文…"
+        case .inferring: return "思考中…"
+        case .network: return "请求远端…"
+        case .runningTool: return "执行工具…"
+        case .awaitingApproval: return "等待确认"
+        @unknown default: return "处理中…"
+        }
+    }
+}

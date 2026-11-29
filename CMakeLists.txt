@@ -117,3 +117,22 @@ if(AGENT_BUILD_TESTS)
             LABELS e2e SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
 endif()
+
+# Host check of the iOS bridge (ios/): the Objective-C++ AGTAgent facade and
+# the NSURLSession Claude engine, built and run on macOS.
+if(AGENT_BUILD_TESTS AND APPLE AND TARGET agent_sqlite)
+    enable_language(OBJCXX)
+    add_executable(apple_bridge_tests
+        ios/Tests/bridge_tests.mm
+        ios/AgentBridge/AGTAgent.mm
+        platform/apple/apple_claude_inference.mm
+        platform/claude/claude_messages.cpp
+        platform/claude/mini_json.cpp
+    )
+    target_include_directories(apple_bridge_tests PRIVATE
+        ios/AgentBridge platform/apple platform/claude)
+    target_compile_options(apple_bridge_tests PRIVATE -fobjc-arc)
+    target_link_libraries(apple_bridge_tests PRIVATE
+        agent_linux agent_sqlite ${AGENT_SQLITE_TARGET} "-framework Foundation")
+    add_test(NAME apple_bridge_tests COMMAND apple_bridge_tests)
+endif()

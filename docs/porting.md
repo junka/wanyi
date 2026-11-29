@@ -71,7 +71,7 @@ Linux 是行为和算法验证基线。当前仓库只带有内存型验证 adap
 - 遵循 iOS 后台执行限制；异步请求必须允许挂起/恢复，并避免假设进程长期存活。
 - 通过 host 构建验证通用核心，再在 Xcode 做架构切片、签名和设备集成验证。
 
-当前仓库没有 Android/iOS toolchain 文件、桥接层或移动端 CI；这些步骤是接入建议，尚非现成构建目标。
+iOS 已有可运行的参考客户端：[`ios/`](../ios/README.md)（SwiftUI + Objective-C++ 桥接 `AGTAgent`，NSURLSession 版 Claude 引擎 `platform/apple/`，桥接层在 macOS 主机上由 `apple_bridge_tests` 覆盖）。Android 仍没有 toolchain 文件、桥接层或移动端 CI，上述步骤是接入建议。
 
 ## 6. SoC Linux / AI 眼镜
 
