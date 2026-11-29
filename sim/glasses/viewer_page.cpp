@@ -283,6 +283,9 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
           <button onclick="cmd('导航到星巴克')">说“导航到星巴克”</button>
           <button onclick="cmd('结束导航')">说“结束导航”</button>
           <button onclick="cmd('/scene none')">清空画面</button>
+          <button onclick="cmd('/ui_demo 1')">图标一览</button>
+          <button onclick="cmd('/ui_demo 2')">组件一览</button>
+          <button onclick="cmd('/ui_demo off')">关闭一览</button>
         </div>
         <div class="sub">视频画面由模拟模型“识别”：用标注（或场景脚本）告诉模型画面里是什么。</div>
       </div>

@@ -1,5 +1,7 @@
 #include "hud_ui.hpp"
 
+#include "hud_layout.hpp"
+
 #include "mini_json.hpp"
 
 #include <algorithm>
@@ -91,6 +93,22 @@ bool parse_turn(const std::string& id, Turn& out) {
     return false;
 }
 
+const char* icon_name(Icon i) {
+    static const char* const kNames[] = {"phone", "message", "mail", "bell", "battery", "bluetooth", "wifi", "signal",
+                                         "location", "clock", "mic", "camera", "check", "cross", "warning", "heart",
+                                         "music", "calendar", "person", "glasses", "navigation", "qr", "yuan", "home"};
+    const auto k = static_cast<std::size_t>(i);
+    return k < static_cast<std::size_t>(Icon::count) ? kNames[k] : "?";
+}
+
+const char* icon_zh(Icon i) {
+    static const char* const kNames[] = {"电话", "消息", "邮件", "提醒", "电量", "蓝牙", "Wi-Fi", "信号",
+                                         "位置", "时间", "麦克风", "相机", "完成", "关闭", "警告", "心率",
+                                         "音乐", "日历", "联系人", "眼镜", "导航", "二维码", "付款", "主页"};
+    const auto k = static_cast<std::size_t>(i);
+    return k < static_cast<std::size_t>(Icon::count) ? kNames[k] : "?";
+}
+
 std::string hud_json(const std::vector<const HudCard*>& visible) {
     namespace json = claude::json;
     std::string o = "{\"layers\":[";
@@ -100,7 +118,8 @@ std::string hud_json(const std::vector<const HudCard*>& visible) {
     }
     o += "],\"w\":[";
     bool first = true;
-    static const char* const kTypes[] = {"text", "rect", "frame", "bar", "arrow"};
+    static const char* const kTypes[] = {"text", "rect", "frame", "bar", "arrow", "circle",
+                                         "ring", "line", "icon", "badge", "sparkline", "image"};
     for (const HudCard* card : visible) {
         for (const Widget& w : card->widgets) {
             o += first ? "{" : ",{";
@@ -178,26 +197,42 @@ std::vector<const HudCard*> HudScreen::visible() const {
 // --------------------------------------------------------------- templates
 
 HudCard home_card(const HomeInfo& i) {
+    using namespace ui;
     HudCard c;
     c.name = "home";
     char clock[8];
     std::snprintf(clock, sizeof(clock), "%02d:%02d", (i.minute_of_day / 60) % 24, i.minute_of_day % 60);
-    c.widgets.push_back(text(32, 76, clock, 56, palette::text, true));
-    if (!i.weekday.empty()) c.widgets.push_back(text(36, 108, i.weekday, 20, palette::dim));
-    // Status, top right.
-    std::string status;
-    if (i.phone) status += "手机 ";
-    if (i.ble) status += "蓝牙 ";
-    if (i.battery_percent >= 0) status += std::to_string(i.battery_percent) + "%";
-    c.widgets.push_back(text(0, 44, status, 20, i.battery_percent >= 0 && i.battery_percent < 20 ? palette::warn : palette::dim,
-                             false, 2, kHudWidth - 32));
-    if (!i.activity.empty()) c.widgets.push_back(text(0, 72, i.activity, 20, palette::dim, false, 2, kHudWidth - 32));
-    if (i.unread > 0) {
-        c.widgets.push_back(box(WidgetType::rect, 32, 136, 132, 34, Rgb{40, 48, 64}));
-        c.widgets.push_back(text(32, 160, std::to_string(i.unread) + " 条新通知", 18, palette::accent, false, 1, 132));
+    std::vector<Node> status{spacer()};
+    if (i.phone) status.push_back(icon(Icon::phone, 22, palette::dim));
+    if (i.ble) status.push_back(icon(Icon::bluetooth, 22, palette::dim));
+    if (i.battery_percent >= 0) {
+        status.push_back(icon(Icon::battery, 32, palette::dim, i.battery_percent));
+        status.push_back(text(std::to_string(i.battery_percent) + "%", 18,
+                              i.battery_percent <= 20 ? palette::warn : palette::dim));
     }
-    c.widgets.push_back(text(0, 380, "轻触 看一看 · 说“你好眼镜”", 16, Rgb{70, 76, 88}, false, 1, kHudWidth));
+    std::vector<Node> body{row(std::move(status), 8),
+                           row({text(clock, 60, palette::text, true), spacer(),
+                                text(i.activity, 20, palette::dim)},
+                               12, Align::center)};
+    if (!i.weekday.empty()) body.push_back(text(i.weekday, 20, palette::dim));
+    if (i.unread > 0) {
+        body.push_back(spacer(0, 6, 0));
+        body.push_back(row({icon(Icon::bell, 24, palette::accent),
+                            text(std::to_string(i.unread) + " 条新通知", 20, palette::accent)},
+                           8));
+    }
+    layout(column(std::move(body), 6), 32, 20, kHudWidth - 64, 260, c.widgets);
+    layout(text("轻触 看一看 · 说“你好眼镜”", 16, Rgb{70, 76, 88}, false, 1, 1), 0, 364, kHudWidth, 24, c.widgets);
     return c;
+}
+
+Icon app_icon(const std::string& app) {
+    if (app == "微信" || app == "信息" || app == "短信" || app == "QQ") return Icon::message;
+    if (app == "电话") return Icon::phone;
+    if (app == "日历" || app == "提醒事项" || app == "时钟") return Icon::calendar;
+    if (app == "邮件") return Icon::mail;
+    if (app == "支付宝") return Icon::yuan;
+    return Icon::bell;
 }
 
 Rgb app_color(const std::string& app) {
@@ -212,15 +247,18 @@ Rgb app_color(const std::string& app) {
 
 HudCard toast_card(const std::string& app, const std::string& title, const std::string& body, Rgb color,
                    SimTime ttl_ms) {
+    using namespace ui;
     HudCard c;
     c.name = "toast";
     c.ttl_ms = ttl_ms;
     // Down to the bottom edge, so hints under it do not show through.
-    c.widgets.push_back(box(WidgetType::rect, 24, 272, kHudWidth - 48, 124, Rgb{18, 22, 30}));
-    c.widgets.push_back(box(WidgetType::rect, 24, 272, 6, 124, color));
-    c.widgets.push_back(text(44, 304, app, 18, color, true));
-    c.widgets.push_back(text(44, 336, title, 24, palette::text, true, 0, kHudWidth - 92));
-    c.widgets.push_back(text(44, 366, body, 20, palette::text, false, 0, kHudWidth - 92));
+    layout(box(row({icon(app_icon(app), 40, color),
+                    flexible(column({text(app, 16, color, true), text(title, 24, palette::text, true),
+                                     text(body, 20, palette::text, false, 2)},
+                                    2))},
+                   16, Align::start),
+               BoxStyle().padding(18, 12).background(Rgb{18, 22, 30}, 14).accent_bar(color, 6)),
+           20, 248, kHudWidth - 40, 148, c.widgets);
     return c;
 }
 
@@ -236,15 +274,79 @@ HudCard line_card(const std::string& line, SimTime ttl_ms) {
 HudCard call_card(const std::string& caller, const std::string& via, bool silenced) {
     // The top half: what was below (navigation, the watch face) stays in the
     // bottom half, so a call does not hide the way.
+    using namespace ui;
     HudCard c;
     c.name = "call";
     c.full_screen = false;
-    c.widgets.push_back(box(WidgetType::rect, 16, 8, kHudWidth - 32, 184, Rgb{12, 26, 18}));
-    c.widgets.push_back(box(WidgetType::rect, 16, 8, 8, 184, palette::ok));
-    c.widgets.push_back(text(48, 52, via, 22, palette::ok, true));
-    c.widgets.push_back(text(48, 122, caller, 56, palette::text, true, 0, kHudWidth - 96));
-    c.widgets.push_back(text(48, 168, silenced ? "已静音 · 请在手机上接听" : "轻触静音 · 在手机上接听", 20,
-                             silenced ? palette::dim : palette::text));
+    layout(box(row({stack({ring(100, 84, 4, palette::ok), icon(Icon::phone, 44, palette::ok)}),
+                    flexible(column({text(via, 22, palette::ok, true), text(caller, 52, palette::text, true),
+                                     text(silenced ? "已静音 · 请在手机上接听" : "轻触静音 · 在手机上接听", 20,
+                                          silenced ? palette::dim : palette::text)},
+                                    4))},
+                   22, Align::center),
+               BoxStyle().padding(24, 14).background(Rgb{12, 26, 18}, 16).accent_bar(palette::ok, 8)),
+           16, 8, kHudWidth - 32, 184, c.widgets);
+    return c;
+}
+
+// --- the component gallery --------------------------------------------------------
+
+HudCard gallery_card(int page) {
+    using namespace ui;
+    HudCard c;
+    c.name = "gallery";
+    if (page <= 1) {  // every icon with its name
+        std::vector<Node> rows{text("图标 · " + std::to_string(static_cast<int>(Icon::count)) + " 个", 22, palette::text, true)};
+        const int per_row = 8;
+        for (int r = 0; r * per_row < static_cast<int>(Icon::count); ++r) {
+            std::vector<Node> cells;
+            for (int k = r * per_row; k < std::min((r + 1) * per_row, static_cast<int>(Icon::count)); ++k) {
+                const Icon id = static_cast<Icon>(k);
+                const Rgb col = k % 4 == 0 ? palette::accent : k % 4 == 1 ? palette::ok : k % 4 == 2 ? palette::warn : palette::text;
+                cells.push_back(box(column({icon(id, 40, col, 70), text(icon_zh(id), 14, palette::dim, false, 1, 1)}, 4,
+                                           Align::center),
+                                    BoxStyle().size(68, 72).aligned(Align::center)));
+            }
+            rows.push_back(row(std::move(cells), 4));
+        }
+        layout(column(std::move(rows), 10), 20, 12, kHudWidth - 40, 376, c.widgets);
+        return c;
+    }
+    // Components: status bar, list items, progress, rings, stats, buttons, chips, wrapped text, image.
+    auto qr = std::make_shared<std::vector<std::uint8_t>>(21 * 21 * 3, 0);
+    for (int y = 0; y < 21; ++y) {
+        for (int x = 0; x < 21; ++x) {
+            const bool finder = (x < 7 && y < 7) || (x > 13 && y < 7) || (x < 7 && y > 13);
+            const int fx = x > 13 ? x - 14 : x, fy = y > 13 ? y - 14 : y;
+            const bool on = finder ? (fx == 0 || fx == 6 || fy == 0 || fy == 6 || (fx >= 2 && fx <= 4 && fy >= 2 && fy <= 4))
+                                   : ((x * 7 + y * 13 + x * y) % 3 == 0);
+            if (on) std::fill_n(qr->begin() + (y * 21 + x) * 3, 3, std::uint8_t{235});
+        }
+    }
+    StatusInfo st;
+    st.phone = st.ble = st.wifi = true;
+    st.battery = 76;
+    Node left = column({list_item(Icon::message, palette::wechat, "张三", "晚上一起吃饭吗", "3"),
+                        list_item(Icon::calendar, palette::bad, "产品评审", "15:00 · 3 楼会议室", "10 分钟"),
+                        box(column({text("下载中 62%", 16, palette::dim), progress(62, 10, palette::accent)}, 6),
+                            BoxStyle().padding(14, 4)),
+                        box(text("多行文字会按宽度自动换行，超出行数时末尾显示省略号，适合消息正文和翻译结果。", 18,
+                                 palette::text, false, 2),
+                            BoxStyle().padding(14, 4))},
+                       6, Align::stretch);
+    Node right = column({row({ring(76, 76, 8, palette::ok, "76%", 18), ring(40, 76, 8, palette::warn, "8s", 20)}, 12),
+                         row({stat("72", "bpm", "心率", palette::bad),
+                              sparkline({420, 460, 440, 520, 610, 580, 650, 700, 640, 690}, 110, 44, palette::bad)},
+                             10, Align::end),
+                         row({image(qr, 21, 21, 63, 63), column({chip("步行", palette::ok), chip("免打扰", palette::warn)}, 6)},
+                             12)},
+                        12, Align::start);
+    layout(column({status_bar(st), divider(Rgb{38, 42, 51}),
+                   row({flexible(left), box(right, BoxStyle().size(220, 0))}, 12, Align::start),
+                   row({spacer(), button("取消", palette::dim), button("确认", palette::ok, true), badge("NEW", 14, palette::bad, palette::text)},
+                       12)},
+                  8, Align::stretch),
+           20, 10, kHudWidth - 40, 380, c.widgets);
     return c;
 }
 

@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,7 +31,31 @@ struct Rgb {
     std::uint8_t r = 255, g = 255, b = 255;
 };
 
-enum class WidgetType : std::uint8_t { text, rect, frame, bar, arrow };
+// The drawing primitives every screen is made of (hud_raster.cpp draws them;
+// hud_layout.hpp composes them).
+enum class WidgetType : std::uint8_t {
+    text,       // one line, or wrapped to max_lines within w (y: first baseline)
+    rect,       // filled, corner radius
+    frame,      // outlined, stroke width, corner radius
+    bar,        // progress: value percent of w (track drawn dim)
+    arrow,      // navigation arrow: value = Turn
+    circle,     // filled disc inside the box
+    ring,       // circle outline; value < 100: a progress arc from the top, clockwise
+    line,       // polyline through points (pairs, relative to x, y), stroke width
+    icon,       // vector icon: value = Icon, aux = a level (battery, signal)
+    badge,      // a pill with text: color = fill, aux_color = text
+    sparkline,  // values (points, 0..1000) as a line across the box, last point marked
+    image,      // RGB pixels (pw x ph) scaled to the box (a QR code, an avatar)
+};
+
+// The icon set (hud_raster.cpp draws each from a few shapes).
+enum class Icon : std::uint8_t {
+    phone, message, mail, bell, battery, bluetooth, wifi, signal, location, clock, mic, camera,
+    check, cross, warning, heart, music, calendar, person, glasses, navigation, qr, yuan, home,
+    count
+};
+const char* icon_name(Icon icon);  // "phone"
+const char* icon_zh(Icon icon);    // "电话"
 enum class Turn : std::uint8_t { straight, left, right, slight_left, slight_right, u_turn, arrive };
 const char* turn_zh(Turn turn);      // "右转"
 const char* turn_id(Turn turn);      // "right"
@@ -43,8 +68,16 @@ struct Widget {
     std::uint8_t size = 24;   // text pixel size
     bool bold = false;
     std::uint8_t align = 0;   // text: 0 left, 1 center (of x..x+w), 2 right (x+w)
-    std::uint8_t value = 0;   // bar: percent; arrow: Turn
+    std::uint8_t value = 0;   // bar / ring: percent; arrow: Turn; icon: Icon
     std::string text;
+    std::uint8_t radius = 0;     // rect / frame corners
+    std::uint8_t stroke = 2;     // frame / ring / line / sparkline width
+    std::uint8_t max_lines = 1;  // text: wrap up to this many lines
+    std::uint8_t aux = 0;        // icon: level 0-100 (battery, signal)
+    Rgb aux_color{0, 0, 0};      // badge text, ring track
+    std::vector<std::int16_t> points;  // line: x, y pairs; sparkline: values 0..1000
+    std::shared_ptr<const std::vector<std::uint8_t>> pixels;  // image: RGB, pw x ph
+    std::int16_t pw = 0, ph = 0;
 };
 
 enum class HudLayer : std::uint8_t { home = 0, app = 1, toast = 2, alert = 3 };
@@ -109,6 +142,8 @@ HudCard line_card(const std::string& line, SimTime ttl_ms = 4000);
 Rgb app_color(const std::string& app_name);
 
 HudCard call_card(const std::string& caller, const std::string& via, bool silenced);
+// Every icon (page 1) and every component (page 2), for checking the renderer.
+HudCard gallery_card(int page);
 
 struct NavView {
     std::string dest;

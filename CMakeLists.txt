@@ -177,6 +177,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/imu.cpp
         sim/glasses/ipc.cpp
         sim/glasses/hud_ui.cpp
+        sim/glasses/hud_layout.cpp
         sim/glasses/hud_raster.cpp
         sim/glasses/microled_panel.cpp
         sim/glasses/jpeg.cpp

@@ -93,6 +93,9 @@ struct SimSnapshot {
     // The color display: the widgets on screen now (bottom card first).
     std::vector<Widget> hud;
     std::vector<std::string> hud_layers;
+    // The panel's pixels (shared, replaced when they change).
+    FramePtr panel;
+    std::uint32_t panel_version = 0;
 };
 
 constexpr SimTime kImuHistoryMs = 4000;
@@ -169,6 +172,8 @@ public:
     // changes.
     const MicroLedPanel& panel() const { return panel_; }
     const HudRasterizer& rasterizer() const { return raster_; }
+    // The panel's pixels as a frame (shared; a new one after each change).
+    const FramePtr& panel_frame() const { return panel_shot_; }
     bool phone_in_range() const { return phone_gatt_.connected(); }
     // The viewer's notification panel: ANCS state, counts, Bluetooth wakes,
     // the last decisions and per-app statistics, as one JSON object.
@@ -228,6 +233,8 @@ private:
     MicroLedPanel panel_;
     Framebuffer frame_{640, 480};
     std::uint32_t drawn_version_ = ~0u;
+    FramePtr panel_shot_;  // a copy of the panel's pixels for viewers
+    std::uint32_t shot_version_ = ~0u;
 
 };
 

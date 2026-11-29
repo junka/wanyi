@@ -931,14 +931,9 @@ int main(int argc, char** argv) {
             status += ",\"notify\":" + sim.notify_json() + ",\"ui\":" + sim.display().screen_json();
             // The micro-display: its pixels as the "oled" stream when they change, and the driver.
             const MicroLedPanel& panel = sim.panel();
-            if (enc != nullptr && panel.stats().version != published_panel) {
+            if (enc != nullptr && panel.stats().version != published_panel && sim.panel_frame()) {
                 published_panel = panel.stats().version;
-                auto shot = std::make_shared<Frame>();
-                shot->t = sim.now();
-                shot->width = panel.pixels().width;
-                shot->height = panel.pixels().height;
-                shot->rgb = panel.pixels().rgb;
-                enc->submit("oled", shot, false);
+                enc->submit("oled", sim.panel_frame(), false);
             }
             const MicroLedPanel::Stats& ps = panel.stats();
             char pnum[400];

@@ -6,6 +6,7 @@
 #include "actions.hpp"
 #include "frame_source.hpp"
 #include "glasses_simulator.hpp"
+#include "hud_layout.hpp"
 #include "imu.hpp"
 #include "jpeg.hpp"
 #include "linux_adapters.hpp"
@@ -29,6 +30,7 @@
 #include <iostream>
 #include <thread>
 #include <memory>
+#include <set>
 #include <string>
 
 namespace {
@@ -1058,6 +1060,69 @@ bool test_microled_panel() {
     return ok;
 }
 
+bool test_hud_components() {
+    using namespace ui;
+    // A spacer pushes what follows to the end of a row; a column stretches rows.
+    std::vector<Widget> w;
+    layout(column({row({text("左", 20, palette::text), spacer(), icon(Icon::battery, 30, palette::dim, 50)})}), 0, 0, 600, 40, w);
+    bool ok = expect(w.size() == 2 && w[1].type == WidgetType::icon && w[1].x + w[1].w == 600,
+                     "row + spacer: the icon ends at the right edge of a stretched row");
+    // Flex shares: two flexible children split the free space evenly.
+    w.clear();
+    layout(row({flexible(box(nullptr, BoxStyle().background(palette::ok))), flexible(box(nullptr, BoxStyle().background(palette::bad)))},
+               0),
+           0, 0, 400, 20, w);
+    ok = expect(w.size() == 2 && w[0].w == 200 && w[1].x == 200 && w[1].w == 200, "flex children share the row") && ok;
+    // A long text wraps (max lines) in a narrow column; a short one keeps its natural width.
+    w.clear();
+    layout(column({text("多行文字会按宽度自动换行，超出行数时末尾显示省略号", 20, palette::text, false, 2), text("短", 20, palette::text)}),
+           0, 0, 200, 200, w);
+    ok = expect(w.size() == 2 && w[0].max_lines == 2 && w[0].w == 200 && w[1].w == 0 && w[1].y > w[0].y + 40,
+                "wrapped text takes two lines of the column; short text is not clipped") && ok;
+    // Components expand to primitives.
+    w.clear();
+    layout(row({ring(76, 60, 6, palette::ok, "76%"), badge("NEW", 14, palette::bad), button("确认", palette::ok, true),
+                sparkline({100, 500, 300}, 80, 30, palette::bad)}),
+           0, 0, 600, 80, w);
+    std::set<WidgetType> types;
+    for (const Widget& x : w) types.insert(x.type);
+    ok = expect(types.count(WidgetType::ring) && types.count(WidgetType::badge) && types.count(WidgetType::rect) &&
+                    types.count(WidgetType::sparkline) && types.count(WidgetType::text),
+                "ring, badge, button and sparkline expand to primitives") && ok;
+
+    // Every icon draws inside its box; both gallery pages render.
+    HudRasterizer raster;
+    std::string error;
+    raster.load_fonts("", error);
+    for (int k = 0; k < static_cast<int>(Icon::count); ++k) {
+        Widget ic;
+        ic.type = WidgetType::icon;
+        ic.x = 100, ic.y = 100, ic.w = ic.h = 48;
+        ic.value = static_cast<std::uint8_t>(k);
+        ic.aux = 60;
+        Framebuffer f(640, 480);
+        raster.render({ic}, f, 0, 0);
+        std::size_t inside = 0, outside = 0;
+        for (int y = 0; y < 480; ++y) {
+            for (int x = 0; x < 640; ++x) {
+                if (f.rgb[(static_cast<std::size_t>(y) * 640 + x) * 3 + 1] == 0) continue;
+                (x >= 98 && x < 150 && y >= 98 && y < 150 ? inside : outside)++;
+            }
+        }
+        if (!expect(inside > 40 && outside == 0, (std::string("icon draws in its box: ") + icon_name(static_cast<Icon>(k))).c_str())) {
+            ok = false;
+        }
+    }
+    for (int page : {1, 2}) {
+        Framebuffer f(640, 480);
+        raster.render(gallery_card(page).widgets, f, 0, 40);
+        std::size_t lit = 0;
+        for (std::size_t i = 0; i < f.rgb.size(); i += 3) lit += f.rgb[i] | f.rgb[i + 1] | f.rgb[i + 2] ? 1 : 0;
+        ok = expect(lit > 5000, "the component gallery renders") && ok;
+    }
+    return ok;
+}
+
 bool test_sound_events() {
     SensorRig rig;
     rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
@@ -1495,6 +1560,7 @@ int main() {
     ok = test_phone_notices() && ok;
     ok = test_hud_apps() && ok;
     ok = test_microled_panel() && ok;
+    ok = test_hud_components() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

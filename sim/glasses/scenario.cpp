@@ -20,7 +20,7 @@ bool known_command(const std::string& command) {
     return command == "scene" || command == "wake" || command == "say" || command == "tap" ||
            command == "fall" || command == "end" || command == "motion" || command == "imu_fall" ||
            command == "wear" || command == "sound" || command == "ambient" || command == "head" ||
-           command == "notify" || command == "call" || command == "clock" || command == "phone_ble" || command == "swipe";
+           command == "notify" || command == "call" || command == "clock" || command == "phone_ble" || command == "swipe" || command == "ui_demo";
 }
 
 }  // namespace

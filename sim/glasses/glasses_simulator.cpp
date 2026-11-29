@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <thread>
 
@@ -141,6 +142,15 @@ void GlassesSimulator::refresh_panel() {
     raster_.render(widgets, frame_, (frame_.width - kHudWidth) / 2, (frame_.height - kHudHeight) / 2);
     panel_.present(frame_, now_);
     power_.set(Rail::display, panel_.power_mw(), now_);
+    if (panel_.stats().version != shot_version_) {
+        shot_version_ = panel_.stats().version;
+        auto shot = std::make_shared<Frame>();
+        shot->t = now_;
+        shot->width = panel_.pixels().width;
+        shot->height = panel_.pixels().height;
+        shot->rgb = panel_.pixels().rgb;
+        panel_shot_ = std::move(shot);
+    }
 }
 
 void GlassesSimulator::refresh_home() {
@@ -308,6 +318,14 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         end.at = now_ + static_cast<SimTime>(seconds * 1000);
         end.answered = answered == "answered";
         call_ends_.push_back(end);
+    } else if (step.command == "ui_demo") {
+        // The component gallery on the app layer: ui_demo 1|2|off
+        if (step.args == "off") {
+            display_.clear_card(HudLayer::app);
+        } else {
+            display_.set_card(now_, HudLayer::app, gallery_card(std::atoi(step.args.c_str())));
+        }
+        last_ui_ = now_;
     } else if (step.command == "swipe") {
         if (step.args != "f" && step.args != "b") {
             error = "swipe takes f|b";
@@ -503,6 +521,8 @@ SimSnapshot GlassesSimulator::snapshot() const {
     s.bt_wakes = soc_->stats().bt_wakes;
     s.ringing = mcu_->ringing();
     if (!n.recent().empty()) s.last_notice = n.recent().back().line;
+    s.panel = panel_shot_;
+    s.panel_version = shot_version_;
     for (const HudCard* card : display_.screen().visible()) {
         s.hud_layers.push_back(card->name);
         s.hud.insert(s.hud.end(), card->widgets.begin(), card->widgets.end());
