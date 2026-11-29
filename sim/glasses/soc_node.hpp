@@ -72,6 +72,7 @@ struct SocStats {
     std::uint32_t triggers = 0;
     std::uint32_t scenes = 0;
     std::uint32_t bt_wakes = 0;  // woken from suspend by the Bluetooth chip (ANCS), camera off
+    SimTime bt_awake_ms = 0;     // time spent awake for those wakes
     SimTime awake_ms = 0;
 };
 

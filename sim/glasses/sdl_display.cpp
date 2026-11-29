@@ -118,6 +118,22 @@ struct SdlDisplay::Impl {
         SDL_RenderRect(renderer, &rect);
     }
 
+    // Phone notifications: the ANCS link, counts, the last one.
+    float draw_notify(float x, float y) {
+        const bool ready = std::strcmp(status.ancs, "ready") == 0;
+        std::string line = std::string("蓝牙 ANCS ") + (ready ? "已就绪" : status.ancs) +
+                           fmt(" · 通知 %u / 显示 %u · 唤醒 SoC %u 次", status.notices, status.notices_shown,
+                               status.bt_wakes);
+        if (status.ringing) line += " · 来电提醒中";
+        draw_text(line, x, y, small, status.ringing ? kWarn : ready ? kOk : kDim);
+        y += 18;
+        if (!status.last_notice.empty()) {
+            draw_text("最近：" + status.last_notice, x, y, small, kDim);
+            y += 18;
+        }
+        return y + 2;
+    }
+
     // The IMU strip: activity, features, and the last seconds of the
     // accelerometer (three axes and |a|) as a plot.
     float draw_imu(float x, float y, float w) {
@@ -510,6 +526,7 @@ struct SdlDisplay::Impl {
             y += 20;
         }
         y += 8;
+        y = draw_notify(x, y);
         y = draw_imu(x, y, w);
 
         // Input / help.

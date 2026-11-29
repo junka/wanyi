@@ -30,7 +30,8 @@ std::uint16_t crc16_ccitt(const std::uint8_t* data, std::size_t size) noexcept {
 }
 
 std::size_t encode_ipc(const IpcMessage& message, std::uint8_t* out, std::size_t capacity) noexcept {
-    const char* text = message.type == IpcType::hud ? message.text : message.trigger.detail;
+    const bool long_text = message.type == IpcType::hud || message.type == IpcType::ring_start;
+    const char* text = long_text ? message.text : message.trigger.detail;
     const std::size_t text_len = std::strlen(text);
     const std::size_t payload = 11 + text_len;
     const std::size_t total = 3 + payload + 2;
@@ -69,7 +70,7 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
         return false;
     }
     message = IpcMessage{};
-    if (data[1] < 1 || data[1] > static_cast<std::uint8_t>(IpcType::haptic) || data[3] > 3 || data[4] >= kLabelCount || data[11] > 5 || data[12] > 5) {
+    if (data[1] < 1 || data[1] > static_cast<std::uint8_t>(IpcType::ring_stop) || data[3] > 3 || data[4] >= kLabelCount || data[11] > 5 || data[12] > 5) {
         return false;
     }
     message.type = static_cast<IpcType>(data[1]);
@@ -88,9 +89,9 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
     if (14 + text_len != size - 2) {
         return false;
     }
-    char* target = message.type == IpcType::hud ? message.text : t.detail;
-    const std::size_t capacity =
-        message.type == IpcType::hud ? IpcMessage::kTextCapacity : sizeof(t.detail);
+    const bool long_text = message.type == IpcType::hud || message.type == IpcType::ring_start;
+    char* target = long_text ? message.text : t.detail;
+    const std::size_t capacity = long_text ? IpcMessage::kTextCapacity : sizeof(t.detail);
     if (text_len >= capacity) {
         return false;
     }

@@ -125,6 +125,12 @@ void McuNode::on_sensor(SensorKind kind, SimTime now) {
 }
 
 void McuNode::on_sensor_event(const SensorEvent& event) {
+    // A tap while a call rings only silences it here (the phone keeps ringing).
+    if (event.kind == SensorKind::touch && ring_until_ != 0) {
+        ring_until_ = 0;
+        if (log_) log_(now_, "MCU", "轻触：来电提醒已静音");
+        return;
+    }
     if (sensors_.size() >= 8) {
         sensors_.pop_front();
     }
@@ -268,6 +274,17 @@ void McuNode::run_ipc() {
             case IpcType::haptic:
                 haptic();
                 break;
+            case IpcType::ring_start:
+                std::strncpy(ring_line_, message.text, sizeof(ring_line_) - 1);
+                ring_line_[sizeof(ring_line_) - 1] = '\0';
+                ring_until_ = now_ + static_cast<SimTime>(message.trigger.score) * 1000;
+                next_ring_ = now_ + 2000;  // the SoC already showed it and buzzed once
+                ring_pulses_ = 0;
+                break;
+            case IpcType::ring_stop:
+                if (ring_until_ != 0 && log_) log_(now_, "MCU", "来电结束，停止提醒");
+                ring_until_ = 0;
+                break;
             case IpcType::awake_notice:
                 soc_awake_ = true;
                 break;
@@ -278,6 +295,21 @@ void McuNode::run_ipc() {
             case IpcType::motion:
                 break;
         }
+    }
+}
+
+// Pulses for a ringing call: every 2 s, the line again every third pulse
+// (newer messages stay readable), until stopped, timed out or taken off.
+void McuNode::run_ring() {
+    if (ring_until_ == 0) return;
+    if (now_ >= ring_until_ || !worn_) {
+        ring_until_ = 0;
+        return;
+    }
+    if (now_ >= next_ring_) {
+        haptic();
+        if (++ring_pulses_ % 3 == 0) show(ring_line_);
+        next_ring_ = now_ + 2000;
     }
 }
 
@@ -343,6 +375,7 @@ void McuNode::run_imu() {
 void McuNode::tick(SimTime now) {
     now_ = now;
     run_ipc();
+    run_ring();
     run_imu();
     run_sensors();
     run_perception();

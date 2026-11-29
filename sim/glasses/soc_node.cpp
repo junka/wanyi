@@ -118,6 +118,18 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
     };
     out.speak = [this](const char* text) { speak(text); };
     out.worn = [this] { return notify_worn_ ? notify_worn_() : true; };
+    out.ring_start = [this](const char* line, SimTime max_ms) {
+        IpcMessage ring;
+        ring.type = IpcType::ring_start;
+        ring.set_text(line);
+        ring.trigger.score = static_cast<std::uint8_t>(std::min<SimTime>(max_ms / 1000, 255));
+        ipc_.send(Core::soc, ring, now_);
+    };
+    out.ring_stop = [this] {
+        IpcMessage stop;
+        stop.type = IpcType::ring_stop;
+        ipc_.send(Core::soc, stop, now_);
+    };
     out.log = [this](const std::string& line) {
         if (log_) log_(now_, "SoC", line);
     };
@@ -125,10 +137,6 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
 }
 
 SocNode::~SocNode() = default;
-
-namespace {
-constexpr SimTime kRingAwakeMs = 2100;
-}  // namespace
 
 void SocNode::radio_wake(SimTime busy_ms) {
     if (power_state_ == SocPower::active || power_state_ == SocPower::booting) return;
@@ -490,11 +498,6 @@ void SocNode::tick(SimTime now) {
         if (message.type != IpcType::trigger) {
             continue;
         }
-        // A tap while a call rings only silences it (the phone keeps ringing).
-        if (message.trigger.reason == TriggerReason::touch && notify_->ringing()) {
-            notify_->silence();
-            continue;
-        }
         if (message.trigger.motion != Activity::unknown) {
             motion_.activity = message.trigger.motion;
         }
@@ -533,7 +536,9 @@ void SocNode::tick(SimTime now) {
         backends_.pump();  // The link stays associated (Wi-Fi wake) even asleep.
     }
     notify_->tick(now_);
-    if (notify_->ringing()) radio_wake(kRingAwakeMs);  // it drives the pulses while a call rings
+    if (bt_until_ != 0 && power_state_ != SocPower::active && power_state_ != SocPower::booting) {
+        ++stats_.bt_awake_ms;  // tick runs once per simulated millisecond
+    }
     if (bt_until_ != 0 && now_ >= bt_until_) {
         bt_until_ = 0;
         if (power_state_ != SocPower::active && power_state_ != SocPower::booting) set_power(power_state_);

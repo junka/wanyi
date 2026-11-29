@@ -25,7 +25,9 @@ enum class IpcType : std::uint8_t {
     hud = 3,           // SoC -> MCU: show this on the display (the MCU drives it).
     awake_notice = 4,  // SoC -> MCU: boot finished.
     motion = 5,        // MCU -> SoC: activity changed (trigger.motion, score = confidence).
-    haptic = 6,        // SoC -> MCU: one haptic pulse (a notification, a ringing call).
+    haptic = 6,        // SoC -> MCU: one haptic pulse (a notification).
+    ring_start = 7,    // SoC -> MCU: a call rings: pulse every 2 s (text: the line, score: max seconds).
+    ring_stop = 8,     // SoC -> MCU: the call ended.
 };
 
 struct IpcMessage {
@@ -33,7 +35,7 @@ struct IpcMessage {
 
     IpcType type = IpcType::trigger;
     Trigger trigger;               // trigger
-    char text[kTextCapacity] = {};  // hud
+    char text[kTextCapacity] = {};  // hud, ring_start
 
     void set_text(const char* value) noexcept;
 };

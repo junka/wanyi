@@ -8,10 +8,11 @@
 //
 //   show    one line on the display (IPC to the MCU)
 //   alert   the line + one haptic pulse; important ones are also spoken
-//   ring    a call: the line, a haptic pulse every 2 s until the call ends
-//           (ANCS "removed"), the wearer taps, or 30 s pass (15 s for WeChat /
-//           QQ calls, whose notification is not withdrawn when they end); the
-//           caller spoken once
+//   ring    a call: the line, the caller spoken once, and "ring" handed to
+//           the MCU, which pulses every 2 s on its own until the call ends
+//           (ANCS "removed" -> ring_stop), the wearer taps (handled on the
+//           MCU), or 30 s pass (15 s for WeChat / QQ calls, whose notification
+//           is not withdrawn when they end). The SoC goes back to sleep.
 //   quiet / off   nothing (counted in the per-app statistics)
 //
 // In the simulator the iPhone side is AncsGattPhone over AncsPhoneModel and
@@ -22,6 +23,7 @@
 #include "notify_filter.hpp"
 #include "sim_types.hpp"
 
+#include <deque>
 #include <functional>
 #include <string>
 
@@ -32,6 +34,8 @@ struct NotifyOutputs {
     std::function<void()> haptic;             // one pulse
     std::function<void(const char*)> speak;   // TTS
     std::function<bool()> worn;               // the proximity sensor (from the MCU)
+    std::function<void(const char*, SimTime)> ring_start;  // line, how long at most
+    std::function<void()> ring_stop;
     std::function<void(const std::string&)> log;
 };
 
@@ -54,10 +58,17 @@ public:
     std::uint32_t received() const { return received_; }
     std::uint32_t shown() const { return shown_; }
     std::uint32_t rings() const { return rings_; }
-    bool ringing() const { return ring_uid_ != 0; }
-    // The wearer tapped: stop buzzing for this call.
-    void silence();
+    // A call is in progress (the MCU may have been silenced by a tap).
+    bool call_active() const { return ring_uid_ != 0; }
     const std::string& last_line() const { return last_line_; }
+
+    // The last few decisions, newest last (for the viewer).
+    struct Entry {
+        SimTime t = 0;
+        link::NoticeLevel level = link::NoticeLevel::off;
+        std::string app, line, reason;
+    };
+    const std::deque<Entry>& recent() const { return recent_; }
 
 private:
     void on_notice(const link::PhoneNotice& notice, link::AncsEvent event) override;
@@ -72,11 +83,10 @@ private:
     SimTime now_ = 0;
     // The call that is ringing.
     std::uint32_t ring_uid_ = 0;
-    SimTime ring_until_ = 0, next_buzz_ = 0;
-    int buzzes_ = 0;
-    std::string ring_line_;
+    SimTime ring_until_ = 0;
     std::uint32_t received_ = 0, shown_ = 0, rings_ = 0;
     std::string last_line_;
+    std::deque<Entry> recent_;
 };
 
 }  // namespace agent::glasses

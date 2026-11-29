@@ -82,6 +82,11 @@ struct SimSnapshot {
     SoundSpec last_sound;               // type none until one was heard
     std::uint32_t blurred = 0;          // MCU frames skipped for head motion
     std::uint32_t gazes = 0;
+    // Phone notifications (ANCS on the SoC).
+    const char* ancs = "stopped";
+    std::uint32_t notices = 0, notices_shown = 0, bt_wakes = 0;
+    bool ringing = false;
+    std::string last_notice;
 };
 
 constexpr SimTime kImuHistoryMs = 4000;
@@ -151,6 +156,11 @@ public:
     const NotifyCenter& notify() const { return soc_->notify(); }
     bool take_notify_stats_changed() { return soc_->notify().take_stats_changed(); }
     const link::AncsSession& ancs() const { return *ancs_; }
+    bool phone_in_range() const { return phone_gatt_.connected(); }
+    // The viewer's notification panel: ANCS state, counts, Bluetooth wakes,
+    // the last decisions and per-app statistics, as one JSON object.
+    std::string notify_json() const;
+    std::string notify_report() const;
 
 private:
     void step(SimTime t);

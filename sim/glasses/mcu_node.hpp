@@ -74,6 +74,8 @@ public:
     const McuStats& stats() const { return stats_; }
     bool soc_awake() const override { return soc_awake_; }
     std::uint32_t haptics() const { return haptics_; }
+    // A call the SoC asked the MCU to ring for (pulses run here, the SoC sleeps).
+    bool ringing() const { return ring_until_ != 0; }
 
 private:
     class Rules;
@@ -90,6 +92,7 @@ private:
     void run_sensors();
     void run_ipc();
     void run_imu();
+    void run_ring();
 
     ITinyModel& model_;
     IpcLink& ipc_;
@@ -113,6 +116,9 @@ private:
     SimTime model_done_at_ = 0;
     bool soc_awake_ = false;
     std::uint32_t haptics_ = 0;
+    SimTime ring_until_ = 0, next_ring_ = 0;
+    int ring_pulses_ = 0;
+    char ring_line_[IpcMessage::kTextCapacity] = {};
     McuStats stats_;
 
     // Rule-only agent core for instant local responses.

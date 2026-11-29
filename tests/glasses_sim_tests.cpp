@@ -916,11 +916,12 @@ bool test_phone_notices() {
                 "an SMS ad is dropped; an important SMS is shown, buzzed and spoken") && ok;
     const std::uint32_t before = rig.sim->mcu().haptics();
     rig.sim->run_until(7500);
-    ok = expect(rig.shown("来电 妈妈") && rig.logged("妈妈来电") && rig.sim->notify().ringing() &&
+    ok = expect(rig.shown("来电 妈妈") && rig.logged("妈妈来电") && rig.sim->mcu().ringing() &&
                     rig.sim->mcu().haptics() >= before + 2,
                 "a call rings: shown, spoken, a pulse every 2 s") && ok;
     rig.sim->run_until(8500);
-    ok = expect(!rig.sim->notify().ringing() && rig.logged("来电提醒已静音"), "a tap silences the ring") && ok;
+    ok = expect(!rig.sim->mcu().ringing() && rig.logged("来电提醒已静音") && rig.sim->notify().call_active(),
+                "a tap silences the ring on the MCU (the call goes on)") && ok;
     rig.sim->run_until(12000);
     ok = expect(rig.shown("未接来电 妈妈"), "an unanswered call leaves a missed-call notice") && ok;
     rig.sim->run_until(20000);
@@ -928,8 +929,9 @@ bool test_phone_notices() {
     rig.sim->run_until(23000);
     ok = expect(rig.logged("ANCS advertising") && rig.sim->ancs().connections() == 2 && rig.shown("微信 李四：我到楼下了"),
                 "out of Bluetooth range and back: the bonded phone reconnects, notifications flow") && ok;
-    ok = expect(rig.sim->soc().stats().bt_wakes >= 4 && rig.logged("蓝牙唤醒"),
-                "each notification wakes the SoC briefly over Bluetooth (camera off)") && ok;
+    ok = expect(rig.sim->soc().stats().bt_wakes >= 4 && rig.logged("蓝牙唤醒") &&
+                    rig.sim->soc().stats().bt_awake_ms < 300 * rig.sim->soc().stats().bt_wakes + 100,
+                "each notification wakes the SoC briefly over Bluetooth; rings do not keep it up") && ok;
     rig.sim->run_until(26000);
     ok = expect(!rig.shown("到家了吗") && rig.logged("未佩戴"), "taken off: nothing shown") && ok;
     std::uint32_t wechat = 0;

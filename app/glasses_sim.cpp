@@ -924,6 +924,9 @@ int main(int argc, char** argv) {
                 }
                 status += head + std::string(extra) + a + "]" + g + "]" + ts + "]}}";
             }
+            // The notification panel (ANCS on the SoC, docs/phone-notify.md).
+            status.pop_back();
+            status += ",\"notify\":" + sim.notify_json() + "}";
             view->publish_state(status);
             std::string line;
             while (view->next_command(line)) {

@@ -78,6 +78,13 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
 .legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
 .feat { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px 8px; font-size: 12px; margin-top: 8px; }
 .feat span { color: var(--dim); } .feat b { color: var(--text); font-weight: 600; display: block; }
+.ntable { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+.ntable td { padding: 3px 4px; border-top: 1px solid var(--line); vertical-align: top; }
+.ntable td.dim { color: var(--dim); white-space: nowrap; }
+.lv { padding: 0 6px; border-radius: 4px; font-size: 11px; white-space: nowrap; background: #232836; color: var(--dim); }
+.lv.show { color: var(--text); } .lv.alert { color: var(--warn); } .lv.ring { color: var(--bad); }
+.compose { display: grid; grid-template-columns: auto 1fr 2fr auto; gap: 6px; margin-top: 8px; }
+@media (max-width: 640px) { .compose { grid-template-columns: 1fr 1fr; } }
 #log { height: 260px; overflow-y: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; color: var(--dim); }
 #log .t { color: #59606c; } #log .tag { color: var(--accent); }
 #log .mcu .tag { color: var(--warn); } #log .soc .tag { color: var(--ok); }
@@ -169,6 +176,47 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
         </select>
       </div>
       <div class="sub">按钮切换仿真的运动模式（含 GPS 速度）；MCU 每秒判断一次，切换约滞后 3 秒。</div>
+    </div>
+    <div class="panel">
+      <h2>手机通知（iPhone ANCS → 眼镜 SoC 的蓝牙，SoC 过滤后交给 MCU 显示和振动）</h2>
+      <div class="row">
+        <span class="chip" id="ancsChip">蓝牙 <b id="ancs">–</b></span>
+        <span class="chip">收到 / 显示 <b id="nCount">0 / 0</b></span>
+        <span class="chip">蓝牙唤醒 SoC <b id="btWakes">0</b></span>
+        <span class="chip">眼镜时间 <b id="nClock">–</b></span>
+        <span class="chip" id="ringChip" style="display:none">📞 <b>来电提醒中（轻触静音）</b></span>
+      </div>
+      <div class="compose">
+        <select id="nApp">
+          <option value="com.tencent.xin social">微信</option>
+          <option value="com.apple.MobileSMS social">短信</option>
+          <option value="com.apple.mobilecal schedule">日历</option>
+          <option value="com.apple.mobilemail email">邮件</option>
+          <option value="com.taobao.taobao4iphone other">淘宝</option>
+          <option value="com.netease.news news">新闻</option>
+          <option value="com.alipay.iphoneclient business_finance">支付宝</option>
+        </select>
+        <input id="nTitle" placeholder="标题（发送人）" value="张三">
+        <input id="nText" placeholder="正文" value="晚上一起吃饭吗">
+        <button onclick="sendNotice()">推送</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button onclick="cmd('/notify com.apple.MobileSMS social 95588 | 您的验证码是 386521，5 分钟内有效')">验证码短信</button>
+        <button onclick="cmd('/notify com.apple.MobileSMS social 10690000 | 双十一大促，全场五折，回T退订')">短信广告</button>
+        <button onclick="flood()">群消息 ×5</button>
+        <button onclick="cmd('/notify com.tencent.xin social 李四 | 邀请你语音通话')">微信语音通话</button>
+        <button onclick="cmd('/call 妈妈 8')">来电（不接）</button>
+        <button onclick="cmd('/call 爸爸 4 answered')">来电（接听）</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button onclick="toggleRange()" id="rangeBtn">手机走出蓝牙范围</button>
+        <button onclick="cmd('/clock 23:30')">深夜 23:30</button>
+        <button onclick="cmd('/clock 12:00')">中午 12:00</button>
+        <button onclick="cmd('/tap')">轻触</button>
+      </div>
+      <table class="ntable" id="nRecent"></table>
+      <table class="ntable" id="nApps"></table>
+      <div class="sub">规则来自 --notify-rules，或连接的手机 App（设置 › AI 眼镜 › 通知转发）。深夜按钮配合免打扰规则使用。</div>
     </div>
     <div class="panel">
       <h2>控制</h2>
@@ -358,6 +406,57 @@ function imu(m) {
   if (rg) $('gyroRange').textContent = '角速度 ' + rg[0].toFixed(2) + '…' + rg[1].toFixed(2) + ' rad/s';
 }
 
+const ancsNames = { stopped: '关闭', advertising: '广播中，等手机连接', connected: '已连接，查找 ANCS', pairing: '配对中',
+  waiting: '等待用户允许共享通知', subscribing: '订阅中', ready: '已就绪' };
+let inRange = true;
+function sendNotice() {
+  const title = $('nTitle').value.replace(/\|/g, ' ').trim() || '通知';
+  cmd('/notify ' + $('nApp').value + ' ' + title + ' | ' + $('nText').value.trim());
+}
+function flood() {
+  ['收到', '好的', '收到+1', '明天几点开会', '+1'].forEach((t, i) =>
+    setTimeout(() => cmd('/notify com.tencent.xin social 工作群 | ' + t), i * 300));
+}
+function toggleRange() { cmd('/phone_ble ' + (inRange ? 'off' : 'on')); }
+function cell(tr, text, cls) {
+  const td = document.createElement('td'); td.textContent = text; if (cls) td.className = cls; tr.appendChild(td); return td;
+}
+function notify(n) {
+  if (!n) return;
+  inRange = n.in_range;
+  $('ancs').textContent = ancsNames[n.state] || n.state;
+  $('ancsChip').className = 'chip ' + (n.state === 'ready' ? 'on' : n.state === 'advertising' ? '' : 'warn');
+  $('nCount').textContent = n.received + ' / ' + n.shown;
+  $('btWakes').textContent = n.bt_wakes + ' 次 · ' + (n.bt_awake_ms / 1000).toFixed(1) + ' s';
+  $('nClock').textContent = n.clock;
+  $('ringChip').style.display = n.ringing ? '' : 'none';
+  $('rangeBtn').textContent = n.in_range ? '手机走出蓝牙范围' : '手机回到范围内';
+  const recent = $('nRecent');
+  recent.innerHTML = '';
+  n.recent.slice().reverse().forEach(e => {
+    const tr = document.createElement('tr');
+    cell(tr, (e.ago / 1000).toFixed(0) + ' s 前', 'dim');
+    const lv = document.createElement('span'); lv.className = 'lv ' + e.level; lv.textContent = e.zh;
+    tr.appendChild(document.createElement('td')).appendChild(lv);
+    cell(tr, e.line);
+    cell(tr, e.reason, 'dim');
+    recent.appendChild(tr);
+  });
+  const apps = $('nApps');
+  apps.innerHTML = '';
+  if (n.apps.length) {
+    const h = document.createElement('tr');
+    ['App', '收到', '显示', '过滤'].forEach(t => cell(h, t, 'dim'));
+    apps.appendChild(h);
+  }
+  n.apps.forEach(a => {
+    const tr = document.createElement('tr');
+    cell(tr, a.name).title = a.id;
+    cell(tr, a.count); cell(tr, a.shown); cell(tr, a.filtered);
+    apps.appendChild(tr);
+  });
+}
+
 const socNames = { off: '关机', booting: '启动中', active: '清醒', sleeping: '休眠' };
 function status(s) {
   simNow = s.t;
@@ -389,7 +488,12 @@ function status(s) {
     ['MCU 能耗', s.rails.mcu.toFixed(3) + ' mWh'], ['相机能耗', s.rails.camera.toFixed(3) + ' mWh'],
     ['SoC 能耗', s.rails.soc.toFixed(3) + ' mWh'], ['无线能耗', s.rails.radio.toFixed(3) + ' mWh'],
   ];
+  if (s.notify) {
+    rows.push(['通知 收到/显示', s.notify.received + ' / ' + s.notify.shown]);
+    rows.push(['蓝牙唤醒 SoC', s.notify.bt_wakes + ' 次 · ' + (s.notify.bt_awake_ms / 1000).toFixed(1) + ' s']);
+  }
   imu(s.imu);
+  notify(s.notify);
   $('stats').innerHTML = '';
   rows.forEach(([k, v]) => {
     const a = document.createElement('span'); a.textContent = k;

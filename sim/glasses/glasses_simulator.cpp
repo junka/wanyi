@@ -1,5 +1,9 @@
 #include "glasses_simulator.hpp"
 
+#include "mini_json.hpp"
+
+#include <algorithm>
+
 #include <chrono>
 #include <cstdio>
 #include <sstream>
@@ -405,14 +409,101 @@ SimSnapshot GlassesSimulator::snapshot() const {
     }
     s.soc_npu_ms = soc_->inference().npu_ms();
     s.soc_cpu_ms = soc_->inference().cpu_ms();
+    const NotifyCenter& n = soc_->notify();
+    s.ancs = link::AncsSession::state_name(ancs_->state());
+    s.notices = n.received();
+    s.notices_shown = n.shown();
+    s.bt_wakes = soc_->stats().bt_wakes;
+    s.ringing = mcu_->ringing();
+    if (!n.recent().empty()) s.last_notice = n.recent().back().line;
     return s;
+}
+
+// "  通知：..." lines for the report; empty when no notification arrived.
+std::string GlassesSimulator::notify_report() const {
+    const NotifyCenter& n = soc_->notify();
+    const SocStats& s = soc_->stats();
+    if (n.received() == 0 && s.bt_wakes == 0) return {};
+    // What the Bluetooth wakes cost: the SoC awake instead of suspended.
+    const double extra_mw = config_.power.soc_active_mw - config_.power.soc_sleep_mw;
+    const double wake_mwh = extra_mw * static_cast<double>(s.bt_awake_ms) / 3.6e6;
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "  通知（ANCS，%s，连接 %u 次）：收到 %u 条，显示 %u 条，来电提醒 %u 次；"
+                  "蓝牙唤醒 SoC %u 次，共 %.1f s（多耗约 %.3f mWh，不开相机）\n",
+                  link::AncsSession::state_name(ancs_->state()), ancs_->connections(), n.received(), n.shown(),
+                  n.rings(), s.bt_wakes, static_cast<double>(s.bt_awake_ms) / 1000.0, wake_mwh);
+    std::string out = line;
+    // The apps that pushed the most.
+    std::vector<std::size_t> order(n.filter().stat_count());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&n](std::size_t a, std::size_t b) { return n.filter().stat(a).count > n.filter().stat(b).count; });
+    std::string apps;
+    for (std::size_t k = 0; k < order.size() && k < 5; ++k) {
+        const link::NotifyAppStat& st = n.filter().stat(order[k]);
+        char row[160];
+        std::snprintf(row, sizeof(row), "%s%s %u（显示 %u，过滤 %u）", k == 0 ? "" : "，",
+                      st.name.empty() ? st.app_id.c_str() : st.name.c_str(), st.count, st.shown, st.filtered);
+        apps += row;
+    }
+    if (!apps.empty()) out += "    按 App：" + apps + "\n";
+    return out;
+}
+
+std::string GlassesSimulator::notify_json() const {
+    const NotifyCenter& n = soc_->notify();
+    const SocStats& s = soc_->stats();
+    const int minute = n.minute_of_day(now_);
+    char head[400];
+    std::snprintf(head, sizeof(head),
+                  "{\"state\":\"%s\",\"in_range\":%s,\"connections\":%u,\"bt_wakes\":%u,\"bt_awake_ms\":%llu,"
+                  "\"received\":%u,\"shown\":%u,\"rings\":%u,\"ringing\":%s,\"clock\":\"%02d:%02d\"",
+                  link::AncsSession::state_name(ancs_->state()), phone_gatt_.connected() ? "true" : "false",
+                  ancs_->connections(), s.bt_wakes, static_cast<unsigned long long>(s.bt_awake_ms), n.received(),
+                  n.shown(), n.rings(), mcu_->ringing() ? "true" : "false", minute / 60, minute % 60);
+    std::string out = head;
+    out += ",\"recent\":[";
+    bool first = true;
+    for (const NotifyCenter::Entry& e : n.recent()) {
+        out += first ? "{" : ",{";
+        first = false;
+        out += "\"ago\":" + std::to_string(static_cast<long long>(now_) - static_cast<long long>(e.t));
+        out += ",\"level\":\"" + std::string(link::notice_level_name(e.level)) + "\",\"zh\":";
+        claude::json::append_string(out, link::notice_level_zh(e.level));
+        out += ",\"app\":";
+        claude::json::append_string(out, e.app);
+        out += ",\"line\":";
+        claude::json::append_string(out, e.line);
+        out += ",\"reason\":";
+        claude::json::append_string(out, e.reason);
+        out += "}";
+    }
+    out += "],\"apps\":[";
+    // Most notifications first.
+    std::vector<std::size_t> order(n.filter().stat_count());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&n](std::size_t a, std::size_t b) { return n.filter().stat(a).count > n.filter().stat(b).count; });
+    first = true;
+    for (std::size_t i : order) {
+        const link::NotifyAppStat& st = n.filter().stat(i);
+        out += first ? "{\"name\":" : ",{\"name\":";
+        first = false;
+        claude::json::append_string(out, st.name.empty() ? st.app_id.c_str() : st.name.c_str());
+        out += ",\"id\":";
+        claude::json::append_string(out, st.app_id.c_str());
+        out += ",\"count\":" + std::to_string(st.count) + ",\"shown\":" + std::to_string(st.shown) +
+               ",\"filtered\":" + std::to_string(st.filtered) + "}";
+    }
+    return out + "]}";
 }
 
 std::string GlassesSimulator::report() const {
     const McuStats& m = mcu_->stats();
     const SocStats& s = soc_->stats();
     const TieredInferenceEngine& tiers = soc_->inference();
-    char text[1024];
+    char text[2048];
     std::snprintf(
         text, sizeof(text),
         "运行 %.1f s\n"
@@ -420,6 +511,7 @@ std::string GlassesSimulator::report() const {
         "  SoC：冷启动 %u 次，恢复 %u 次，清醒 %.1f s（%.0f%%），处理触发 %u 个，中模型分析 %u 次\n"
         "  Agent：SoC 中模型 %u，手机 %u，云端 %u，离线 %u（SoC 模型 NPU %.1f s，CPU %.2f s）\n"
         "  核间：%u 帧 / %u 字节，CRC 错误 %u，丢弃 %u\n"
+        "%s"
         "  功耗：%s",
         static_cast<double>(now_) / 1000.0, m.frames_in, m.frames_dropped, m.inferences,
         now_ > 0 ? 100.0 * static_cast<double>(m.busy_ms) / static_cast<double>(now_) : 0.0,
@@ -429,7 +521,7 @@ std::string GlassesSimulator::report() const {
         tiers.count(Escalation::cloud), tiers.count(Escalation::automatic),
         static_cast<double>(tiers.npu_ms()) / 1000.0, static_cast<double>(tiers.cpu_ms()) / 1000.0,
         ipc_.frames(),
-        ipc_.bytes(), ipc_.crc_errors(), ipc_.dropped(), power_.report(now_).c_str());
+        ipc_.bytes(), ipc_.crc_errors(), ipc_.dropped(), notify_report().c_str(), power_.report(now_).c_str());
     return text;
 }
 

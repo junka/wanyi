@@ -145,7 +145,7 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 
 见 [phone-context.md](phone-context.md)。
 
-手机通知（ANCS）：场景命令 `notify <App ID> <类别> <标题> | <正文>`、`call <名字> [秒数] [answered]`、`clock HH:MM`，过滤规则用 `--notify-rules FILE.json`，或者由连接的手机 App 下发。见 [phone-notify.md](phone-notify.md)。
+手机通知（ANCS）：场景命令 `notify <App ID> <类别> <标题> | <正文>`、`call <名字> [秒数] [answered]`、`clock HH:MM`，过滤规则用 `--notify-rules FILE.json`，或者由连接的手机 App 下发。查看器有“手机通知”面板，可以推送通知，并查看 ANCS 状态、处理结果和各 App 统计；运行报告里有通知和蓝牙唤醒的汇总。见 [phone-notify.md](phone-notify.md)。
 
 ### 第一视角素材
 
