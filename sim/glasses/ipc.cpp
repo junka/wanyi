@@ -69,7 +69,7 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
         return false;
     }
     message = IpcMessage{};
-    if (data[1] < 1 || data[1] > 5 || data[3] > 3 || data[4] >= kLabelCount || data[11] > 5 || data[12] > 5) {
+    if (data[1] < 1 || data[1] > static_cast<std::uint8_t>(IpcType::haptic) || data[3] > 3 || data[4] >= kLabelCount || data[11] > 5 || data[12] > 5) {
         return false;
     }
     message.type = static_cast<IpcType>(data[1]);

@@ -109,9 +109,36 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
                                         AgentTimeouts{90000, 0}, AgentLimits{}, &policy_);
     core_->set_memory_tools(true);
     power_.set(Rail::soc, power_.profile().soc_off_mw, 0);
+    NotifyOutputs out;
+    out.show = [this](const char* line) { show(line); };
+    out.haptic = [this] {
+        IpcMessage buzz;
+        buzz.type = IpcType::haptic;
+        ipc_.send(Core::soc, buzz, now_);
+    };
+    out.speak = [this](const char* text) { speak(text); };
+    out.worn = [this] { return notify_worn_ ? notify_worn_() : true; };
+    out.log = [this](const std::string& line) {
+        if (log_) log_(now_, "SoC", line);
+    };
+    notify_ = std::make_unique<NotifyCenter>(std::move(out));
 }
 
 SocNode::~SocNode() = default;
+
+namespace {
+constexpr SimTime kRingAwakeMs = 2100;
+}  // namespace
+
+void SocNode::radio_wake(SimTime busy_ms) {
+    if (power_state_ == SocPower::active || power_state_ == SocPower::booting) return;
+    if (bt_until_ == 0) {
+        ++stats_.bt_wakes;
+        power_.set(Rail::soc, power_.profile().soc_active_mw, now_);
+        if (log_) log_(now_, "SoC", "蓝牙唤醒：处理手机通知（不开相机）");
+    }
+    bt_until_ = std::max(bt_until_, now_ + busy_ms);
+}
 
 void SocNode::add_app(SocApp* app) {
     if (app != nullptr) {
@@ -463,6 +490,11 @@ void SocNode::tick(SimTime now) {
         if (message.type != IpcType::trigger) {
             continue;
         }
+        // A tap while a call rings only silences it (the phone keeps ringing).
+        if (message.trigger.reason == TriggerReason::touch && notify_->ringing()) {
+            notify_->silence();
+            continue;
+        }
         if (message.trigger.motion != Activity::unknown) {
             motion_.activity = message.trigger.motion;
         }
@@ -499,6 +531,12 @@ void SocNode::tick(SimTime now) {
     }
     if (backends_.pump) {
         backends_.pump();  // The link stays associated (Wi-Fi wake) even asleep.
+    }
+    notify_->tick(now_);
+    if (notify_->ringing()) radio_wake(kRingAwakeMs);  // it drives the pulses while a call rings
+    if (bt_until_ != 0 && now_ >= bt_until_) {
+        bt_until_ = 0;
+        if (power_state_ != SocPower::active && power_state_ != SocPower::booting) set_power(power_state_);
     }
     if (power_state_ != SocPower::active) {
         return;

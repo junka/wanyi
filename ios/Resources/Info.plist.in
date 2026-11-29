@@ -34,6 +34,12 @@
 	<string>眼镜或你提问时，把所在地点（店名、街区）和移动速度提供给 Agent，让回答更贴合当下；坐标只在需要导航时使用。</string>
 	<key>NSMotionUsageDescription</key>
 	<string>识别你在步行、骑行还是乘车，以及上下楼时的高度变化，帮助 Agent 和眼镜判断场景。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>你问“今天有什么安排”时，Agent 只读取日历里的日程来回答，不会新建、修改或删除日程。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>你问待办或提醒时，Agent 只读取未完成的提醒事项来回答，不会新建、修改或删除。</string>
+	<key>NSContactsUsageDescription</key>
+	<string>你问某位联系人时，Agent 只按名字查找通讯录；电话号码只在你要的时候才读取，不会修改通讯录。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>在局域网内寻找并连接你的 AI 眼镜，替眼镜完成任务路由和大模型请求；也用于连接局域网内的本地模型服务（如 Ollama）。</string>
 	<key>NSBonjourServices</key>

@@ -52,6 +52,11 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     camera_.set_gyro_probe([this] { return imu_ ? imu_->gyro_rate() : 0.0f; });
     camera_.set_soc_sink([soc](const FramePtr& frame) { soc->on_frame(frame); });
     power_.set(Rail::camera, config_.power.camera_low_mw, 0);
+    // The SoC's BlueZ side of ANCS, and an iPhone in range that connects.
+    ancs_ = std::make_unique<link::AncsSession>(phone_gatt_, soc_->notify().listener());
+    soc_->set_notify_worn([mcu] { return mcu->worn(); });
+    ancs_->start(0);
+    phone_gatt_.connect();
 }
 
 void GlassesSimulator::set_imu(ImuScript script) {
@@ -183,6 +188,65 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
             imu_->set_mode(activity, speed, now_);
             if (log_) log_(now_, "IMU", "仿真运动：" + std::string(activity_zh(activity)));
         }
+    } else if (step.command == "notify") {
+        // notify <app id> <category> <title> | <text>
+        std::istringstream args(step.args);
+        link::AncsPhoneModel::Post post;
+        std::string category;
+        args >> post.app_id >> category;
+        std::string rest;
+        std::getline(args, rest);
+        const std::size_t bar = rest.find('|');
+        const auto trim = [](std::string v) {
+            const std::size_t b = v.find_first_not_of(' '), e = v.find_last_not_of(' ');
+            return b == std::string::npos ? std::string() : v.substr(b, e - b + 1);
+        };
+        post.title = trim(rest.substr(0, bar));
+        post.message = bar == std::string::npos ? std::string() : trim(rest.substr(bar + 1));
+        if (post.app_id.empty() || !link::parse_ancs_category(category.c_str(), post.category)) {
+            error = "notify takes <app id> <other|social|schedule|email|news|...> <title> | <text>";
+            return false;
+        }
+        phone_ancs_.post(post);
+    } else if (step.command == "call") {
+        // call <name> [seconds] [answered]
+        std::istringstream args(step.args);
+        CallEnd end;
+        float seconds = 8;
+        std::string answered;
+        args >> end.caller >> seconds >> answered;
+        if (end.caller.empty()) {
+            error = "call takes <name> [seconds] [answered]";
+            return false;
+        }
+        link::AncsPhoneModel::Post post;
+        post.app_id = "com.apple.mobilephone";
+        post.category = link::AncsCategory::incoming_call;
+        post.flags = link::kAncsPositiveAction | link::kAncsNegativeAction;
+        post.title = end.caller;
+        post.message = "来电";
+        end.uid = phone_ancs_.post(post);
+        end.at = now_ + static_cast<SimTime>(seconds * 1000);
+        end.answered = answered == "answered";
+        call_ends_.push_back(end);
+    } else if (step.command == "phone_ble") {
+        if (step.args == "off") {
+            phone_gatt_.drop();
+        } else if (step.args == "on") {
+            phone_gatt_.connect();
+        } else {
+            error = "phone_ble takes off|on";
+            return false;
+        }
+    } else if (step.command == "clock") {
+        int h = 0, m = 0;
+        if (std::sscanf(step.args.c_str(), "%d:%d", &h, &m) != 2 || h < 0 || h > 23 || m < 0 || m > 59) {
+            error = "clock takes HH:MM";
+            return false;
+        }
+        // Local time now = HH:MM: shift the base so minute_of_day(now) matches.
+        const int now_min = static_cast<int>((now_ / 60000) % 1440);
+        soc_->notify().set_local_time(((h * 60 + m - now_min) % 1440 + 1440) % 1440);
     } else if (step.command != "end") {
         error = "unknown command " + step.command;
         return false;
@@ -206,6 +270,35 @@ void GlassesSimulator::step(SimTime t) {
             log_(now_, "场景", error);
         }
         ++next_step_;
+    }
+    // Calls that end: removed, and a missed-call notification if unanswered.
+    for (std::size_t i = 0; i < call_ends_.size();) {
+        if (call_ends_[i].at > now_) {
+            ++i;
+            continue;
+        }
+        const CallEnd end = call_ends_[i];
+        call_ends_.erase(call_ends_.begin() + static_cast<std::ptrdiff_t>(i));
+        phone_ancs_.remove(end.uid);
+        if (!end.answered) {
+            link::AncsPhoneModel::Post missed;
+            missed.app_id = "com.apple.mobilephone";
+            missed.category = link::AncsCategory::missed_call;
+            missed.title = end.caller;
+            missed.message = "未接来电";
+            phone_ancs_.post(missed);
+        }
+    }
+    // Bluetooth: the iPhone's GATT events and ANCS packets to the SoC; each
+    // burst wakes a sleeping SoC briefly (host wake).
+    if (phone_gatt_.has_pending()) {
+        soc_->radio_wake();
+        phone_gatt_.pump(*ancs_);
+    }
+    ancs_->tick(static_cast<std::uint32_t>(now_));
+    if (ancs_->state() != ancs_state_) {
+        ancs_state_ = ancs_->state();
+        if (log_) log_(now_, "蓝牙", std::string("ANCS ") + link::AncsSession::state_name(ancs_state_));
     }
     camera_.tick(now_);
     if (imu_) {

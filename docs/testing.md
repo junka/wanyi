@@ -87,6 +87,7 @@ xcrun devicectl device process launch --terminate-existing --device $DEVICE_ID $
 | `-linkHost ""` / `-linkHost 192.168.x.x` | 留空走 mDNS 自动发现，或指定地址 |
 | `-linkPort 47100` | 眼镜端口 |
 | `-linkPairCode 135790` | 本次启动用的一次性配对码 |
+| `-phoneLookupProbe "calendar week;reminders;device"` | 不用模型自检 `phone_lookup`：启动 1 秒后和 20 秒后各查一遍，打印到控制台（[phone-tools.md](phone-tools.md)） |
 
 ## 3. 眼镜链路互联自检
 
@@ -205,6 +206,10 @@ printf '80s end\n' > /tmp/idle80.txt
 # 佩戴、声音、陀螺仪（docs/sensors.md）：步行 → 餐厅低头看菜单 → 骑行遇喇叭 → 摘下后掉落
 printf '70s end\n' > /tmp/idle70.txt
 ./build-strict/wanyi_glasses_sim --scenario /tmp/idle70.txt --imu sim/scenarios/sensors_day.json --fast --until 70
+# 手机通知经 ANCS 到眼镜（docs/phone-notify.md）：过滤、来电持续提醒、限流、免打扰
+# BlueZ ANCS 后端：在 Linux 容器里编译，对着模拟 BlueZ 跑一遍（需要 Docker）
+sim/tools/test_bluez_ancs.sh
+./build/wanyi_glasses_sim --scenario sim/scenarios/phone_notices.txt --notify-rules sim/scenarios/notify_rules.json --fast
 # 仿真手机（docs/phone-context.md）：眼镜委托的问题带上场景，手机按场景附加地点 / 运动
 printf '22s tap\n+3s say 为什么这里这么吵\n+20s say 我现在往哪个方向走\n+8s end\n' > /tmp/phone.txt
 ./build-strict/wanyi_glasses_sim --scenario /tmp/phone.txt --imu sim/scenarios/sensors_day.json \

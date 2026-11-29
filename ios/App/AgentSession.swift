@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -51,6 +52,9 @@ final class AgentSession: NSObject, ObservableObject {
 
     private var agent: Agent?
     let settings: AgentSettings
+    /// Which phone notifications the glasses show (sent on connect and on change).
+    let notify = NotifyStore()
+    private var notifySink: AnyCancellable?
     let wakeListener = WakeWordListener()
     private var sceneActive = false
     /// Dictation and calls hold the microphone; the wake word yields to them.
@@ -63,6 +67,15 @@ final class AgentSession: NSObject, ObservableObject {
         self.settings = settings
         super.init()
         restart()
+        notifySink = notify.$rules.dropFirst()
+            .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.sendNotifyRules() }
+    }
+
+    /// The notification rules to the glasses, if connected.
+    func sendNotifyRules() {
+        guard let agent, link?.state == .connected, let json = notify.rules.json() else { return }
+        _ = agent.sendNotifyRules(json)
     }
 
     var isBusy: Bool { state != .idle }
@@ -435,6 +448,7 @@ extension AgentSession: AgentDelegate {
             switch status.state {
             case .connected:
                 append(.init(role: .system, text: "已连接眼镜：\(status.peerName)"))
+                sendNotifyRules()
             case .pairingRequired where was != nil:
                 append(.init(role: .system, text: "眼镜需要配对：\(status.detail)"))
             default:
@@ -456,6 +470,8 @@ extension AgentSession: AgentDelegate {
                              taskId: event.taskId, eventId: event.eventId, fromGlasses: true))
             case .status:
                 if event.battery >= 0 { glassesBattery = event.battery }
+            case .notifyStats:
+                notify.merge(statsJSON: event.text)
             @unknown default:
                 break
             }

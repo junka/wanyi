@@ -1,4 +1,5 @@
 #import "AGTAgent.h"
+#import "AGTPhoneLookup.h"
 #import "AGTPhoneSensors.h"
 
 #include "agent/agent_core.hpp"
@@ -11,6 +12,7 @@
 #include "link_endpoint.hpp"
 #include "link_rpc.hpp"
 #include "linux_adapters.hpp"
+#include "notify_filter.hpp"
 #include "pairing_store.hpp"
 #include "phone_context.hpp"
 #include "sqlite_store.hpp"
@@ -392,8 +394,10 @@ public:
         static const Entry kTools[] = {
             {"current_time", "Read the device's current local date, time and time zone.",
              "Unused; pass an empty string.", false},
-            {"device_info", "Read the device model, OS version, power and thermal state.",
-             "Unused; pass an empty string.", false},
+            // Read-only: calendar, reminders, contacts, device state (model,
+            // battery, storage, network). Replaces device_info.
+            {agent::link::kPhoneLookupTool, agent::link::kPhoneLookupDescription, agent::link::kPhoneLookupHint,
+             false},
             {"copy_to_clipboard", "Copy text to the device clipboard so the user can paste it.",
              "The exact text to copy.", false},
             {"echo", "Echo the given text back on the device screen.",
@@ -473,19 +477,8 @@ private:
                 result = [formatter stringFromDate:[NSDate date]].UTF8String ?: "";
                 return true;
             }
-            if (request.name.equals("device_info")) {
-                char machine[64] = {};
-                std::size_t size = sizeof(machine) - 1;
-                if (sysctlbyname("hw.machine", machine, &size, nullptr, 0) != 0) {
-                    machine[0] = '\0';
-                }
-                NSProcessInfo* info = [NSProcessInfo processInfo];
-                static const char* kThermal[] = {"nominal", "fair", "serious", "critical"};
-                const NSInteger thermal = info.thermalState;
-                result = std::string("model ") + machine + ", " +
-                         (info.operatingSystemVersionString.UTF8String ?: "") +
-                         ", low power " + (info.lowPowerModeEnabled ? "on" : "off") +
-                         ", thermal " + (thermal >= 0 && thermal < 4 ? kThermal[thermal] : "?");
+            if (request.name.equals(agent::link::kPhoneLookupTool)) {
+                result = agent::link::run_phone_lookup(agent::apple::shared_phone_lookup(), args, Text{}.capacity());
                 return true;
             }
             if (request.name.equals("copy_to_clipboard")) {
@@ -778,6 +771,15 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
                          error:response.is_error
                         sensor:NO];
             deliver_glasses(object);
+        } else if (message.type == "notify_stats") {
+            const link::json::Value* apps = value.get("apps");
+            if (apps == nullptr || apps->kind != link::json::Value::Kind::array) {
+                return;
+            }
+            std::string text;
+            link::json::write(text, *apps);
+            deliver_glasses([[AGTGlassesEvent alloc] initWithKind:AGTGlassesEventNotifyStats
+                                                             text:AGTString(text.c_str())]);
         } else if (message.type == "soc_status") {
             const link::json::Value* state = value.get("state");
             const link::json::Value* battery = value.get("battery");
@@ -1071,6 +1073,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             [](const std::string& note) { NSLog(@"[phone-context] %@", AGTString(note.c_str())); });
         // Start the sensors with the link, so the first request already has a
         // place (iOS asks for permission now, not mid-request).
+        engine->serve_context->set_lookup(&agent::apple::shared_phone_lookup());
         agent::link::PhoneSnapshot warmup;
         agent::apple::shared_phone_sensors().read(warmup);
         engine->service = std::make_unique<agent::link::LinkService>(
@@ -1081,7 +1084,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
 
     using agent::ToolVerdict;
     engine->policy.set("current_time", ToolVerdict::allow);
-    engine->policy.set("device_info", ToolVerdict::allow);
+    engine->policy.set(agent::link::kPhoneLookupTool, ToolVerdict::allow);  // read-only
     engine->policy.set("copy_to_clipboard",
                        _configuration.confirmClipboard ? ToolVerdict::ask : ToolVerdict::allow);
     engine->policy.set("echo", ToolVerdict::allow);
@@ -1120,6 +1123,25 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     if (!engine->core->restore_active_task()) {
         if (error) *error = AGTMakeError(AGTAgentErrorStartup, @"无法恢复上次的活动任务");
         return NO;
+    }
+
+    // Device self-test of phone_lookup without a model (docs/testing.md):
+    // -phoneLookupProbe "calendar week;reminders;contacts 林;device" logs each
+    // answer now and again after 20 s (time to answer permission prompts).
+    if (NSString* probe = [[NSUserDefaults standardUserDefaults] stringForKey:@"phoneLookupProbe"];
+        probe.length > 0) {
+        NSArray<NSString*>* queries = [probe componentsSeparatedByString:@";"];
+        for (int64_t delay : {int64_t{1}, int64_t{20}}) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * static_cast<int64_t>(NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                               for (NSString* q in queries) {
+                                   const std::string arg = q.UTF8String ?: "";
+                                   const std::string answer = agent::link::run_phone_lookup(
+                                       agent::apple::shared_phone_lookup(), arg, agent::Text{}.capacity());
+                                   NSLog(@"[phone-lookup] %@ -> %@", q, AGTString(answer.c_str()));
+                               }
+                           });
+        }
     }
 
     if (engine->link) {
@@ -1310,6 +1332,18 @@ static const char* AGTImageMediaType(NSData* data) {
     if (!_running) return;
     AGTEngine* engine = _engine.get();
     engine->post([engine, approved] { engine->core->resolve_approval(approved); });
+}
+
+- (BOOL)sendNotifyRulesToGlasses:(NSString*)rulesJSON {
+    if (!_running || !_engine->link) return NO;
+    agent::link::json::Value value;
+    std::string error;
+    agent::link::NotifyRules rules = agent::link::NotifyRules::defaults();
+    if (!agent::link::json::parse((rulesJSON ?: @"").UTF8String ?: "", value, error) ||
+        !agent::link::read_notify_rules(value, rules)) {
+        return NO;
+    }
+    return _engine->link->send(agent::link::notify_rules_frame(rules));
 }
 
 - (BOOL)sendTextToGlasses:(NSString*)text {

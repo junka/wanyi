@@ -46,12 +46,17 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/link_rpc.cpp
     ${AGENT_ROOT}/platform/link/pairing_store.cpp
     ${AGENT_ROOT}/platform/link/phone_context.cpp
+    ${AGENT_ROOT}/platform/link/phone_lookup.cpp
+    ${AGENT_ROOT}/platform/link/ancs.cpp
+    ${AGENT_ROOT}/platform/link/ancs_session.cpp
+    ${AGENT_ROOT}/platform/link/notify_filter.cpp
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
     ${AGENT_ROOT}/platform/apple/apple_model_router.mm
     ${AGENT_ROOT}/platform/apple/apple_messages_client.mm
     ${AGENT_ROOT}/platform/apple/apple_openai_inference.mm
     AgentBridge/AGTAgent.mm
     AgentBridge/AGTPhoneSensors.mm
+    AgentBridge/AGTPhoneLookup.mm
 )
 target_include_directories(agent_ios PUBLIC
     ${AGENT_ROOT}/include
@@ -80,6 +85,7 @@ set(APP_SOURCES
     App/TasksView.swift
     App/SettingsView.swift
     App/GlassesSettingsView.swift
+    App/NotifySettings.swift
     App/SensorSettingsView.swift
     App/SensorTriggers.swift
     App/Speech.swift
@@ -105,6 +111,9 @@ target_link_libraries(WanyiAgent PRIVATE
     "-framework CoreLocation"
     "-framework CoreMotion"
     "-framework MapKit"
+    "-framework EventKit"
+    "-framework Contacts"
+    "-framework Network"
 )
 set_target_properties(WanyiAgent PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist.in

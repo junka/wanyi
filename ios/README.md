@@ -9,7 +9,7 @@ SwiftUI (App/)                 ChatView / TasksView / SettingsView，AgentSessio
   │  只传 Foundation 类型
 AGTAgent (AgentBridge/)        Objective-C++ 门面；独占一个核心线程调用 tick()
   ├─ LockedEventQueue          任意线程入队，核心线程出队
-  ├─ IOSToolExecutor           current_time / device_info / copy_to_clipboard(需确认) / echo
+  ├─ IOSToolExecutor           current_time / phone_lookup(只读：日程、提醒、联系人、设备) / phone_sensors / copy_to_clipboard(需确认) / echo
   ├─ SqliteAgentStore          Application Support/agent.db（不进 iCloud 备份）
   ├─ AppleClaudeInferenceEngine / AppleOpenAIInferenceEngine  NSURLSession 传输 + 两种协议映射
   ├─ AppleModelTaskRouter      同一厂商的小模型做隐式任务路由

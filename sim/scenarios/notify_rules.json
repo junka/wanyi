@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "categories": {"incoming_call": "ring", "social": "show", "schedule": "alert", "email": "quiet", "news": "off"},
+  "apps": {"com.taobao.taobao4iphone": "off", "com.netease.news": "off"},
+  "important": ["紧急", "验证码", "取件码"],
+  "ignore": ["退订", "【广告】"],
+  "quiet": {"enabled": true, "from": "23:00", "to": "07:00", "calls": true},
+  "burst": {"max": 3, "window_s": 60},
+  "im_calls": true,
+  "only_when_worn": true
+}

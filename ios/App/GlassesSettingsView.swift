@@ -57,6 +57,16 @@ struct GlassesSettingsView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        NotifySettingsView(store: session.notify)
+                    } label: {
+                        Label("通知转发", systemImage: "bell.badge")
+                    }
+                } footer: {
+                    Text("来电、短信、微信等手机通知在眼镜上怎么提醒，哪些 App 不转发。")
+                }
+
+                Section {
                     TextField("眼镜上显示的 6 位配对码", text: $code)
                         .keyboardType(.numberPad)
                     Button("配对") {

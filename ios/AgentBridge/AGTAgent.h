@@ -168,6 +168,10 @@ typedef NS_ENUM(NSInteger, AGTGlassesEventKind) {
     AGTGlassesEventReply,
     // Battery and state report.
     AGTGlassesEventStatus,
+    // Per-app counts of the phone notifications the glasses received over
+    // ANCS (docs/phone-notify.md). text: a JSON array of
+    // {"id","name","count","shown","filtered"}.
+    AGTGlassesEventNotifyStats,
 } NS_SWIFT_NAME(GlassesEventKind);
 
 NS_SWIFT_NAME(GlassesEvent)
@@ -266,6 +270,11 @@ NS_SWIFT_NAME(Agent)
 - (BOOL)sendTextToGlasses:(NSString *)text NS_SWIFT_NAME(sendToGlasses(_:));
 - (BOOL)sendSensorToGlasses:(AGTSensor)sensor value:(nullable NSString *)value
     NS_SWIFT_NAME(sendToGlasses(sensor:value:));
+// Which phone notifications the glasses show (docs/phone-notify.md): the
+// rules as JSON ({"enabled","categories","apps","important","ignore",
+// "quiet","burst","im_calls","only_when_worn"}; missing fields keep their
+// defaults). NO when not connected or the JSON is malformed.
+- (BOOL)sendNotifyRulesToGlasses:(NSString *)rulesJSON NS_SWIFT_NAME(sendNotifyRules(_:));
 // Pair with the code the glasses show (reconnects at once).
 - (void)pairGlassesWithCode:(NSString *)code NS_SWIFT_NAME(pairGlasses(code:));
 // Drop the pairing with the connected (or last seen) glasses.

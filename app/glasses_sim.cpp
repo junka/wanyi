@@ -9,7 +9,7 @@
 //                     [--ocr-ignore X0,Y0,X1,Y1]...
 //                     [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]
 //                     [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N]
-//                     [--soc-vlm-watch] [--imu FILE.json] [--phone-sim FILE.json]
+//                     [--soc-vlm-watch] [--imu FILE.json] [--phone-sim FILE.json] [--notify-rules FILE.json]
 //                     [--scenario FILE] [--fast] [--speed N] [--until SEC]
 //                     [--view [PORT]] [--open] [--window] [--font FILE] [--shot SEC:FILE]...
 //                     [--phone] [--port N] [--pair-code CODE] [--no-mdns]
@@ -29,6 +29,7 @@
 #include "jpeg.hpp"
 #include "llama_server.hpp"
 #include "mini_json.hpp"
+#include "notify_filter.hpp"
 #include "pairing_store.hpp"
 #include "ocr.hpp"
 #include "phone_context.hpp"
@@ -60,6 +61,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -94,6 +96,7 @@ struct Options {
     bool soc_vlm_watch = false;
     std::string imu;  // 6-axis IMU simulation (JSON, docs/imu.md)
     std::string phone_sim;  // an in-process phone with JSON sensors (docs/phone-context.md)
+    std::string notify_rules;  // ANCS notification filter rules (docs/phone-notify.md)
     std::string scenario;
     bool fast = false;
     double speed = 1.0;
@@ -142,6 +145,7 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--soc-vlm-watch") o.soc_vlm_watch = true;
         else if (a == "--imu" && v) o.imu = argv[++i];
         else if (a == "--phone-sim" && v) o.phone_sim = argv[++i];
+        else if (a == "--notify-rules" && v) o.notify_rules = argv[++i];
         else if (a == "--soc-vlm-tps" && v) o.soc_vlm_tps = std::atof(argv[++i]);
         else if (a == "--ocr-ignore" && v) {
             std::array<float, 4> r{};
@@ -258,7 +262,7 @@ int main(int argc, char** argv) {
                      " [--soc-model FILE.onnx] [--ocr-dir DIR] [--ocr-ignore X0,Y0,X1,Y1]..."
                      " [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]"
                      " [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N] [--soc-vlm-watch] [--imu FILE.json]"
-                     " [--phone-sim FILE.json]"
+                     " [--phone-sim FILE.json] [--notify-rules FILE.json]"
                      " [--scenario FILE] [--fast] [--speed N] [--until SEC] [--view [PORT]] [--open]"
                      " [--phone] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
                      " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL]"
@@ -354,6 +358,15 @@ int main(int argc, char** argv) {
                     link::read_soc_input(message.json, event, input_error)) {
                     log(sim_ptr->now(), "手机→眼镜", event.text.c_str());
                     sim_ptr->remote_input(event);
+                } else if (message.type == "notify_rules" && sim_ptr != nullptr) {
+                    // The phone's notification settings, applied on the MCU.
+                    claude::json::Value v;
+                    link::NotifyRules rules = link::NotifyRules::defaults();
+                    if (claude::json::parse(message.json, v, input_error) && v.get("rules") != nullptr &&
+                        link::read_notify_rules(*v.get("rules"), rules)) {
+                        sim_ptr->set_notify_rules(rules);
+                        log(sim_ptr->now(), "手机→眼镜", "通知过滤规则已更新（经 SoC 下发到 MCU）");
+                    }
                 }
             });
         };
@@ -427,6 +440,7 @@ int main(int argc, char** argv) {
                 for (std::size_t at; (at = line.find('\n')) != std::string::npos;) line.replace(at, 1, "；");
                 log(sim_ptr != nullptr ? sim_ptr->now() : 0, "手机", line);
             });
+        phone_sim->set_lookup(&phone_sensors);  // calendar / reminders / contacts from the JSON
         backends.phone = phone_sim.get();
         backends.phone_up = [] { return true; };
         log(0, "手机", "仿真手机：" + o.phone_sim + (cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));
@@ -589,6 +603,19 @@ int main(int argc, char** argv) {
     }
     GlassesSimulator sim(config, backends, log, std::move(tiny), std::move(scene));
     sim_ptr = &sim;
+    if (!o.notify_rules.empty()) {
+        std::ifstream in(o.notify_rules);
+        std::stringstream text;
+        text << in.rdbuf();
+        claude::json::Value v;
+        link::NotifyRules rules = link::NotifyRules::defaults();
+        if (!in || !claude::json::parse(text.str(), v, error) || !link::read_notify_rules(v, rules)) {
+            std::cerr << "--notify-rules: cannot read " << o.notify_rules << " " << error << '\n';
+            return 2;
+        }
+        sim.set_notify_rules(rules);
+        log(0, "通知", "过滤规则：" + o.notify_rules);
+    }
     if (!o.imu.empty()) {
         ImuScript imu;
         if (!load_imu_json(o.imu, imu, error)) {
@@ -762,6 +789,7 @@ int main(int argc, char** argv) {
     reader.start();
     const auto start = std::chrono::steady_clock::now();
     SimTime last_link_status = 0;
+    SimTime last_notify_stats = 0;
     SimTime last_view_status = 0;
     link::LinkState last_link = link::LinkState::stopped;
     while (!quit) {
@@ -787,6 +815,11 @@ int main(int argc, char** argv) {
             if (endpoint->connected() && sim.now() - last_link_status > 10000) {
                 endpoint->send(link::soc_status_frame(soc_power_name(sim.soc().power()), 80, ""));
                 last_link_status = sim.now();
+            }
+            // Per-app notification counts for the phone's settings, when they change.
+            if (endpoint->connected() && sim.now() - last_notify_stats > 5000 && sim.take_notify_stats_changed()) {
+                endpoint->send(link::notify_stats_frame(sim.notify().filter()));
+                last_notify_stats = sim.now();
             }
         }
 #if defined(AGENT_HAVE_SDL3)

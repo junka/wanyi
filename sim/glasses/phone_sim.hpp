@@ -15,6 +15,13 @@
 //   ]}
 //
 // Each entry changes only the fields it names, from its time on.
+//
+// What the phone already knows, for phone_lookup (docs/phone-tools.md):
+//
+//   "calendar":  [{"day": 0, "start": "19:00", "end": "20:30", "title": "晚饭",
+//                  "location": "外婆家"}, {"day": 1, "all_day": true, "title": "出差"}],
+//   "reminders": [{"title": "买牛奶", "due": "今天 20:00"}],
+//   "contacts":  [{"name": "张伟", "org": "设计部", "phone": "138 0000 0000"}]
 
 #include "phone_context.hpp"
 #include "sim_types.hpp"
@@ -25,7 +32,7 @@
 
 namespace agent::glasses {
 
-class JsonPhoneSensors final : public link::IPhoneSensors {
+class JsonPhoneSensors final : public link::IPhoneSensors, public link::IPhoneLookup {
 public:
     using Clock = std::function<SimTime()>;
     bool load(const std::string& path, std::string& error);
@@ -33,12 +40,27 @@ public:
     void set_clock(Clock clock) { clock_ = std::move(clock); }
     bool read(link::PhoneSnapshot& snapshot) override;
 
+    link::LookupAccess events(int from_day, int days, bool upcoming, const std::string& text,
+                              std::vector<link::PhoneEvent>& out) override;
+    link::LookupAccess reminders(const std::string& text, std::vector<link::PhoneReminder>& out) override;
+    link::LookupAccess contacts(const std::string& name, bool with_phone,
+                                std::vector<link::PhoneContact>& out) override;
+    link::LookupAccess device(link::PhoneDevice& out) override;
+
 private:
+    struct Event {
+        int day = 0;
+        std::string start, end, title, location;
+        bool all_day = false;
+    };
     struct Entry {
         SimTime t = 0;
         std::string json;  // the entry, applied over the previous state
     };
     std::vector<Entry> entries_;
+    std::vector<Event> events_;
+    std::vector<link::PhoneReminder> reminders_;
+    std::vector<link::PhoneContact> contacts_;
     Clock clock_;
 };
 

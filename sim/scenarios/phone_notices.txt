@@ -1,0 +1,21 @@
+# 手机通知经 ANCS 到眼镜（docs/phone-notify.md）：
+# 过滤、来电持续提醒、微信语音当来电、短信广告丢弃、重要短信播报、
+# App 静音、刷屏限流、免打扰时段、摘下眼镜不显示。
+0s clock 12:00
+2s notify com.tencent.xin social 张三 | 晚上一起吃饭吗
++3s notify com.apple.MobileSMS social 10690000 | 双十一大促，全场五折，回T退订
++3s notify com.apple.MobileSMS social 95588 | 您的验证码是 386521，5 分钟内有效
++3s call 妈妈 7
++10s notify com.tencent.xin social 李四 | 邀请你语音通话
++4s notify com.netease.news news 网易新闻 | 今日头条速览
++2s notify com.tencent.xin social 工作群 | 收到
++1s notify com.tencent.xin social 工作群 | 好的
++1s notify com.tencent.xin social 工作群 | 收到+1
++1s notify com.tencent.xin social 工作群 | 明天几点开会
++5s notify com.apple.mobilecal schedule 产品评审 | 15:00 · 3 楼会议室
++3s clock 23:30
++1s notify com.tencent.xin social 王五 | 睡了吗
++3s call 爸爸 5 answered
++8s wear off
++1s notify com.tencent.xin social 张三 | 到家了吗
++3s end

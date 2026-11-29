@@ -16,6 +16,7 @@
 #include "ipc.hpp"
 #include "linux_adapters.hpp"
 #include "models.hpp"
+#include "notify_center.hpp"
 #include "power.hpp"
 #include "tiered_inference.hpp"
 
@@ -70,6 +71,7 @@ struct SocStats {
     std::uint32_t resumes = 0;
     std::uint32_t triggers = 0;
     std::uint32_t scenes = 0;
+    std::uint32_t bt_wakes = 0;  // woken from suspend by the Bluetooth chip (ANCS), camera off
     SimTime awake_ms = 0;
 };
 
@@ -81,6 +83,14 @@ public:
     ~SocNode() override;
 
     void add_app(SocApp* app);
+    // Phone notifications over ANCS (BlueZ on the SoC; notify_center.hpp).
+    NotifyCenter& notify() { return *notify_; }
+    const NotifyCenter& notify() const { return *notify_; }
+    // The Bluetooth chip's host-wake line: a notification arrived. A sleeping
+    // SoC resumes for busy_ms to handle it (no camera) and sleeps again.
+    void radio_wake(SimTime busy_ms = 300);
+    // Whether the glasses are worn (the MCU's proximity sensor).
+    void set_notify_worn(std::function<bool()> worn) { notify_worn_ = std::move(worn); }
     // Must be called once after apps are added (reads the tool catalog).
     bool start(std::string& error);
     void tick(SimTime now);
@@ -205,6 +215,9 @@ private:
         bool evaluate(const AgentEvent&, AgentDecision&) noexcept override { return false; }
     } rules_;
     std::unique_ptr<AgentCore> core_;
+    std::unique_ptr<NotifyCenter> notify_;
+    SimTime bt_until_ = 0;
+    std::function<bool()> notify_worn_;
     std::uint32_t next_event_ = 1;
 };
 

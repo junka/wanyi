@@ -145,6 +145,8 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 
 见 [phone-context.md](phone-context.md)。
 
+手机通知（ANCS）：场景命令 `notify <App ID> <类别> <标题> | <正文>`、`call <名字> [秒数] [answered]`、`clock HH:MM`，过滤规则用 `--notify-rules FILE.json`，或者由连接的手机 App 下发。见 [phone-notify.md](phone-notify.md)。
+
 ### 第一视角素材
 
 `sim/tools/fetch_pov_clips.sh` 下载骑电动车、骑自行车、骑摩托和步行的第一视角宽屏片段（Wikimedia Commons，CC BY，附署名文件），`sim/tools/eval_pov.sh` 用真实模型批量回放并输出结果表。素材清单、评估结果和据此做的修正（只对离得近的人触发、过滤佩戴者自己的手、屏蔽视频水印）见 [pov-datasets.md](pov-datasets.md)。
@@ -252,7 +254,7 @@ ANTHROPIC_API_KEY=… ./build/wanyi_glasses_sim --cloud claude
 OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://api.deepseek.com/v1 --cloud-model deepseek-chat
 ```
 
-视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`、`--imu FILE.json`、`--phone-sim FILE.json`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
+视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`、`--imu FILE.json`、`--phone-sim FILE.json`、`--notify-rules FILE.json`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
 
 ## 7. 走向真机
 

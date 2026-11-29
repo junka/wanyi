@@ -61,6 +61,10 @@ add_library(agent_link
     platform/link/link_rpc.cpp
     platform/link/pairing_store.cpp
     platform/link/phone_context.cpp
+    platform/link/phone_lookup.cpp
+    platform/link/ancs.cpp
+    platform/link/ancs_session.cpp
+    platform/link/notify_filter.cpp
 )
 target_include_directories(agent_link PUBLIC platform/link)
 target_link_libraries(agent_link PUBLIC agent_llm Threads::Threads)
@@ -138,6 +142,30 @@ if(AGENT_BUILD_LINUX_DEMO)
     target_link_libraries(wanyi_soc_sim PRIVATE agent_link agent_linux)
 endif()
 
+# Phone notifications over Bluetooth ANCS on the glasses' SoC (docs/phone-notify.md):
+# BlueZ over D-Bus (GDBus). Linux only.
+option(AGENT_WITH_BLUEZ "Build the BlueZ ANCS backend and wanyi_ancs (Linux, gio-2.0)" ON)
+if(AGENT_WITH_BLUEZ AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(GIO IMPORTED_TARGET gio-2.0 gio-unix-2.0)
+    endif()
+    if(GIO_FOUND)
+        add_library(agent_bluez platform/linux/bluez_ancs.cpp)
+        target_include_directories(agent_bluez PUBLIC platform/linux)
+        target_link_libraries(agent_bluez PUBLIC agent_link PkgConfig::GIO)
+        target_compile_features(agent_bluez PUBLIC cxx_std_17)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(agent_bluez PRIVATE -Wall -Wextra)
+        endif()
+        add_executable(wanyi_ancs app/ancs_daemon.cpp)
+        target_link_libraries(wanyi_ancs PRIVATE agent_bluez)
+        message(STATUS "BlueZ ANCS backend: wanyi_ancs")
+    else()
+        message(STATUS "gio-2.0 not found; BlueZ ANCS backend disabled")
+    endif()
+endif()
+
 # AI glasses simulator (docs/glasses-sim.md): MCU + SoC + MIPI camera, the
 # app API and sample apps; the phone link and cloud models as backends.
 if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
@@ -151,6 +179,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/jpeg.cpp
         sim/glasses/llama_server.cpp
         sim/glasses/mcu_node.cpp
+        sim/glasses/notify_center.cpp
         sim/glasses/models.cpp
         sim/glasses/ocr.cpp
         sim/glasses/person_detector.cpp
@@ -271,6 +300,7 @@ if(AGENT_BUILD_TESTS AND APPLE AND TARGET agent_sqlite)
         ios/Tests/bridge_tests.mm
         ios/AgentBridge/AGTAgent.mm
         ios/AgentBridge/AGTPhoneSensors.mm
+        ios/AgentBridge/AGTPhoneLookup.mm
         platform/apple/apple_claude_inference.mm
         platform/apple/apple_model_router.mm
         platform/apple/apple_messages_client.mm

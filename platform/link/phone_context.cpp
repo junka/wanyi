@@ -29,13 +29,6 @@ std::string first_word(const std::string& v) {
     return space == std::string::npos ? v : v.substr(0, space);
 }
 
-// At most n bytes, not cutting a UTF-8 character.
-std::size_t utf8_cut(const std::string& s, std::size_t n) {
-    if (s.size() <= n) return s.size();
-    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
-    return n;
-}
-
 const char* compass(float deg) {
     static const char* const kDirs[] = {"北", "东北", "东", "东南", "南", "西南", "西", "西北"};
     const int i = static_cast<int>((deg + 22.5f) / 45.0f) % 8;
@@ -159,19 +152,22 @@ bool PhoneContextEngine::submit(const InferenceRequest& request, RequestId& id) 
             }
         }
     }
-    // 2. The phone's own tool, when the catalog has room.
-    bool offered = false;
-    for (std::size_t i = 0; i < r.tools.count; ++i) {
-        offered = offered || std::strcmp(r.tools.items[i].name.c_str(), kPhoneSensorsTool) == 0;
-    }
-    if (!offered && r.tools.count < r.tools.items.size()) {
+    // 2. The phone's own tools, when the catalog has room.
+    const auto offer = [&r](const char* name, const char* description, const char* hint) {
+        for (std::size_t i = 0; i < r.tools.count; ++i) {
+            if (std::strcmp(r.tools.items[i].name.c_str(), name) == 0) return;
+        }
+        if (r.tools.count >= r.tools.items.size()) return;
         ToolDescriptor& t = r.tools.items[r.tools.count++];
-        t.name.assign(kPhoneSensorsTool);
-        // Within kToolDescriptionCapacity (128 bytes).
-        t.description.assign("读取手机传感器：所在地点、运动方式和速度、高度变化、本地时间");
-        t.arg_hint.assign("place | motion | altitude | time | coords | all");
+        t.name.assign(name);
+        t.description.assign(description);
+        t.arg_hint.assign(hint);
         t.user_only = false;
-    }
+    };
+    // Within kToolDescriptionCapacity (128 bytes).
+    offer(kPhoneSensorsTool, "读取手机传感器：所在地点、运动方式和速度、高度变化、本地时间",
+          "place | motion | altitude | time | coords | all");
+    if (lookup_ != nullptr) offer(kPhoneLookupTool, kPhoneLookupDescription, kPhoneLookupHint);
     if (!inner_.submit(r, slot->inner)) return false;
     next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
     slot->id = next_id_;
@@ -186,23 +182,30 @@ PollStatus PhoneContextEngine::poll(RequestId id, AgentDecision& decision) noexc
     AgentDecision d;
     const PollStatus status = inner_.poll(slot->inner, d);
     if (status == PollStatus::pending) return status;
-    if (status == PollStatus::ready && d.kind == DecisionKind::call_tool &&
-        std::strcmp(d.tool_name.c_str(), kPhoneSensorsTool) == 0) {
+    const bool sensors_call = std::strcmp(d.tool_name.c_str(), kPhoneSensorsTool) == 0;
+    const bool lookup_call = lookup_ != nullptr && std::strcmp(d.tool_name.c_str(), kPhoneLookupTool) == 0;
+    if (status == PollStatus::ready && d.kind == DecisionKind::call_tool && (sensors_call || lookup_call)) {
         // Answer it here and ask the model again; the glasses never see it.
         InferenceRequest& r = slot->request;
         if (r.steps.count < r.steps.items.size()) {
             ToolStep& step = r.steps.items[r.steps.count++];
-            step.name.assign(kPhoneSensorsTool);
-            step.args.assign(d.tool_args.c_str(), d.tool_args.size());
-            PhoneSnapshot snapshot;
-            unsigned fields = parse_phone_fields(std::string(d.tool_args.c_str(), d.tool_args.size()));
-            if (fields == 0) fields = kPhoneAll;
-            std::string result = sensors_.read(snapshot) ? format_phone_block(snapshot, fields) : "";
-            if (result.empty()) result = "手机没有可用的传感器数据";
+            const std::string args(d.tool_args.c_str(), d.tool_args.size());
+            step.name.assign(d.tool_name.c_str(), d.tool_name.size());
+            step.args.assign(args.c_str(), args.size());
+            std::string result;
+            if (sensors_call) {
+                PhoneSnapshot snapshot;
+                unsigned fields = parse_phone_fields(args);
+                if (fields == 0) fields = kPhoneAll;
+                result = sensors_.read(snapshot) ? format_phone_block(snapshot, fields) : "";
+                if (result.empty()) result = "手机没有可用的传感器数据";
+            } else {
+                result = run_phone_lookup(*lookup_, args, step.result.capacity());
+            }
             step.failed = false;
             step.result.assign(result.c_str(), utf8_cut(result, step.result.capacity()));
             ++phone_tool_calls_;
-            if (note_) note_("手机执行 phone_sensors(" + std::string(d.tool_args.c_str()) + ")");
+            if (note_) note_("手机执行 " + std::string(d.tool_name.c_str()) + "(" + args + ")：" + result);
             if (inner_.submit(r, slot->inner)) return PollStatus::pending;
         }
     }

@@ -22,6 +22,8 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [IMU: activity and falls on the MCU, JSON simulation input](docs/imu.md)
 - [Wear detection, sound events, gyroscope uses](docs/sensors.md)
 - [Phone sensors in prompts: per-scene prefetch and the phone_sensors tool](docs/phone-context.md)
+- [Read-only phone tool: calendar, reminders, contacts, device (phone_lookup)](docs/phone-tools.md)
+- [Phone notifications to the glasses over ANCS, with filter rules set on the phone](docs/phone-notify.md)
 - [iOS client](ios/README.md)
 - [Storage design (SQLite)](docs/storage.md)
 - [Cloud sync design (per-user drive backups; schema reservations done)](docs/cloud-sync.md)

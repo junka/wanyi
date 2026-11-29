@@ -9,6 +9,8 @@
 #include "link_rpc.hpp"
 #include "linux_adapters.hpp"
 #include "pairing_store.hpp"
+#include "ancs_session.hpp"
+#include "notify_filter.hpp"
 #include "phone_context.hpp"
 
 #include <arpa/inet.h>
@@ -471,6 +473,393 @@ bool test_phone_context() {
     return ok;
 }
 
+// What the phone already knows: two events today, reminders, two contacts.
+class FakePhoneLookup final : public link::IPhoneLookup {
+public:
+    link::LookupAccess access = link::LookupAccess::ok;
+    int last_from = -1, last_days = -1;
+    bool last_upcoming = false, last_with_phone = false;
+    std::string last_text;
+    link::LookupAccess events(int from_day, int days, bool upcoming, const std::string& text,
+                              std::vector<link::PhoneEvent>& out) override {
+        last_from = from_day, last_days = days, last_upcoming = upcoming, last_text = text;
+        out.clear();
+        if (access != link::LookupAccess::ok) return access;
+        if (from_day == 0) {
+            out.push_back({"今天 15:00-16:00", "产品评审", "3 楼会议室"});
+            out.push_back({"今天 19:30-21:00", "和小林吃饭", "外婆家"});
+        }
+        return access;
+    }
+    link::LookupAccess reminders(const std::string& text, std::vector<link::PhoneReminder>& out) override {
+        last_text = text;
+        out.clear();
+        for (int i = 0; i < 12; ++i) out.push_back({"提醒事项第" + std::to_string(i + 1) + "条比较长的标题", i == 0 ? "今天 20:00" : ""});
+        return access;
+    }
+    link::LookupAccess contacts(const std::string& name, bool with_phone, std::vector<link::PhoneContact>& out) override {
+        last_text = name, last_with_phone = with_phone;
+        out.clear();
+        if (name == "林晓") out.push_back({"林晓", "设计部", with_phone ? "138 0000 1234" : ""});
+        return access;
+    }
+    link::LookupAccess device(link::PhoneDevice& out) override {
+        out = link::PhoneDevice{};
+        out.model = "iPhone14,7";
+        out.os = "iOS 26.1";
+        out.battery_percent = 95;
+        out.charging = true;
+        out.free_storage_gb = 40.2;
+        out.network = "Wi-Fi";
+        out.thermal = "正常";
+        return access;
+    }
+};
+
+// Asks phone_lookup once, then replies.
+class LookupEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        seen.push_back(request);
+        id = static_cast<RequestId>(seen.size());
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        decision = AgentDecision{};
+        if (seen[id - 1].steps.count == 0) {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("phone_lookup");
+            decision.tool_args.assign("calendar today");
+        } else {
+            decision.text.assign("下午三点产品评审");
+        }
+        return PollStatus::ready;
+    }
+    void cancel(RequestId) noexcept override {}
+    std::vector<InferenceRequest> seen;
+};
+
+bool expect_s(bool ok, const std::string& what) { return expect(ok, what.c_str()); }
+
+bool test_phone_lookup() {
+    using link::LookupSource;
+    link::LookupQuery q = link::parse_lookup("calendar tomorrow");
+    bool ok = expect_s(q.source == LookupSource::calendar && q.from_day == 1 && q.days == 1, "calendar tomorrow");
+    q = link::parse_lookup("日程 本周");
+    ok = expect_s(q.source == LookupSource::calendar && q.from_day == 0 && q.days == 7, "日程 本周 (Chinese words)") && ok;
+    q = link::parse_lookup("Calendar NEXT");
+    ok = expect_s(q.next && q.days == 30, "calendar next, any case") && ok;
+    q = link::parse_lookup("calendar 牙医");
+    ok = expect_s(q.text == "牙医" && q.days == 30, "calendar <keyword> searches 30 days") && ok;
+    q = link::parse_lookup("contacts 林晓 phone");
+    ok = expect_s(q.source == LookupSource::contacts && q.text == "林晓" && q.want_phone, "contacts <name> phone") && ok;
+    q = link::parse_lookup("contacts 林晓");
+    ok = expect_s(!q.want_phone, "no phone numbers unless asked") && ok;
+    ok = expect_s(link::parse_lookup("reminders 快递").text == "快递" &&
+                    link::parse_lookup("device").source == LookupSource::device &&
+                    link::parse_lookup("delete everything").source == LookupSource::none,
+                "reminders keyword, device, unknown") && ok;
+
+    FakePhoneLookup lookup;
+    const std::size_t cap = Text{}.capacity();
+    std::string r = link::run_phone_lookup(lookup, "calendar today", cap);
+    ok = expect_s(r == "今天 2 项：今天 15:00-16:00 产品评审（3 楼会议室）；今天 19:30-21:00 和小林吃饭（外婆家）", r) && ok;
+    r = link::run_phone_lookup(lookup, "calendar next", cap);
+    ok = expect_s(lookup.last_upcoming && r == "接下来：今天 15:00-16:00 产品评审（3 楼会议室）", "next: " + r) && ok;
+    r = link::run_phone_lookup(lookup, "calendar tomorrow", cap);
+    ok = expect_s(r == "明天没有日程", "empty day: " + r) && ok;
+    r = link::run_phone_lookup(lookup, "reminders", cap);
+    ok = expect_s(r.size() <= cap && r.find("…等 12 项") != std::string::npos && r.find("（今天 20:00）") != std::string::npos,
+                "long lists fit the tool result: " + r) && ok;
+    r = link::run_phone_lookup(lookup, "contacts 林晓", cap);
+    ok = expect_s(r == "找到 1 位：林晓（设计部）" && !lookup.last_with_phone, "contact without number: " + r) && ok;
+    r = link::run_phone_lookup(lookup, "contacts 林晓 电话", cap);
+    ok = expect_s(r == "找到 1 位：林晓（设计部） 138 0000 1234" && lookup.last_with_phone, "number when asked: " + r) && ok;
+    r = link::run_phone_lookup(lookup, "device", cap);
+    ok = expect_s(r == "iPhone14,7 iOS 26.1，电量 95%（充电中），可用存储 40 GB，网络 Wi-Fi，温度正常", r) && ok;
+    lookup.access = link::LookupAccess::requested;
+    r = link::run_phone_lookup(lookup, "calendar", cap);
+    ok = expect_s(r == "已请求日历权限，用户允许后再查一次", r) && ok;
+    lookup.access = link::LookupAccess::denied;
+    r = link::run_phone_lookup(lookup, "contacts 林晓", cap);
+    ok = expect_s(r.find("没有通讯录权限") == 0, r) && ok;
+    lookup.access = link::LookupAccess::ok;
+    ok = expect_s(link::run_phone_lookup(lookup, "", cap).find("用法") == 0, "usage for an unknown source") && ok;
+    ok = expect_s(std::strlen(link::kPhoneLookupDescription) < kToolDescriptionCapacity &&
+                    std::strlen(link::kPhoneLookupHint) < kToolArgHintCapacity,
+                "the tool's description and hint fit the catalog") && ok;
+
+    // Glasses requests: offered next to phone_sensors, answered on the phone.
+    FakePhoneSensors sensors;
+    LookupEngine inner;
+    link::PhoneContextEngine engine(inner, sensors);
+    engine.set_lookup(&lookup);
+    InferenceRequest request;
+    request.event.text.assign("我今天下午有什么安排");
+    RequestId id = 0;
+    AgentDecision d;
+    ok = expect_s(engine.submit(request, id) && engine.poll(id, d) == PollStatus::pending, "phone_lookup runs on the phone") && ok;
+    bool offered = false;
+    for (std::size_t i = 0; i < inner.seen[0].tools.count; ++i) {
+        offered = offered || std::string(inner.seen[0].tools.items[i].name.c_str()) == "phone_lookup";
+    }
+    ok = expect_s(offered, "phone_lookup is offered to the model") && ok;
+    ok = expect_s(inner.seen.size() == 2 &&
+                    std::string(inner.seen[1].steps.items[0].result.c_str()).find("产品评审") != std::string::npos,
+                "the lookup result goes back to the model") && ok;
+    ok = expect_s(engine.poll(id, d) == PollStatus::ready && std::string(d.text.c_str()) == "下午三点产品评审",
+                "the reply goes to the glasses") && ok;
+    return ok;
+}
+
+// The glasses' BLE side wired straight to the phone model.
+struct AncsRig final : link::AncsClient::Transport, link::AncsClient::Listener {
+    link::AncsPhoneModel phone{20};
+    link::AncsClient client{*this, *this};
+    std::vector<link::PhoneNotice> notices;
+    std::vector<std::uint32_t> removed;
+    int control_writes = 0, app_requests = 0;
+    bool write_control(const std::uint8_t* data, std::size_t size) override {
+        ++control_writes;
+        if (size > 0 && data[0] == 1) ++app_requests;
+        phone.on_control(data, size);
+        return true;
+    }
+    void on_notice(const link::PhoneNotice& n, link::AncsEvent) override { notices.push_back(n); }
+    void on_removed(std::uint32_t uid) override { removed.push_back(uid); }
+    void pump() {
+        link::AncsPhoneModel::Packet p;
+        while (phone.take(p)) {
+            if (p.channel == link::AncsPhoneModel::Channel::notification_source) {
+                client.on_notification_source(p.bytes.data(), p.bytes.size());
+            } else {
+                client.on_data_source(p.bytes.data(), p.bytes.size());
+            }
+        }
+    }
+};
+
+link::PhoneNotice make_notice(const char* app, link::AncsCategory c, const char* title, const char* msg) {
+    link::PhoneNotice n;
+    n.app_id.assign(app);
+    n.app_name.assign(link::AncsPhoneModel::known_app_name(app).c_str());
+    n.category = c;
+    n.title.assign(title);
+    n.message.assign(msg);
+    return n;
+}
+
+bool test_ancs() {
+    AncsRig rig;
+    std::string long_msg;
+    for (int i = 0; i < 80; ++i) long_msg += "长";  // 240 bytes, more than the 159 asked
+    link::AncsPhoneModel::Post post;
+    post.app_id = "com.tencent.xin";
+    post.category = link::AncsCategory::social;
+    post.title = "张三";
+    post.message = long_msg;
+    rig.phone.post(post);
+    rig.pump();
+    bool ok = expect_s(rig.notices.size() == 1, "a notification arrives over 20-byte packets");
+    if (!ok) return false;
+    const link::PhoneNotice& n = rig.notices[0];
+    ok = expect_s(std::string(n.app_id.c_str()) == "com.tencent.xin" && std::string(n.app_name.c_str()) == "微信" &&
+                      std::string(n.title.c_str()) == "张三" && n.category == link::AncsCategory::social,
+                  "app id, display name, title, category") && ok;
+    ok = expect_s(n.message.size() <= link::kAncsMessageMax && n.message.size() % 3 == 0 && n.message.size() > 150,
+                  "the message is cut to the asked length on a UTF-8 boundary") && ok;
+    post.message = "在吗";
+    rig.phone.post(post);
+    rig.pump();
+    ok = expect_s(rig.notices.size() == 2 && rig.app_requests == 1, "the app name is asked once, then cached") && ok;
+    // Already on the phone when the glasses connect: skipped.
+    post.flags = link::kAncsPreExisting;
+    rig.phone.post(post);
+    rig.pump();
+    ok = expect_s(rig.notices.size() == 2, "pre-existing notifications are skipped") && ok;
+    // A call that ends: removed reaches the listener.
+    link::AncsPhoneModel::Post call;
+    call.app_id = "com.apple.mobilephone";
+    call.category = link::AncsCategory::incoming_call;
+    call.flags = link::kAncsPositiveAction | link::kAncsNegativeAction;
+    call.title = "妈妈";
+    const std::uint32_t uid = rig.phone.post(call);
+    rig.pump();
+    rig.phone.remove(uid);
+    rig.pump();
+    ok = expect_s(rig.notices.size() == 3 && rig.removed.size() == 1 && rig.removed[0] == uid, "call added, then removed") && ok;
+    return ok;
+}
+
+bool test_notify_filter() {
+    using link::AncsCategory;
+    using link::NoticeLevel;
+    link::NotifyFilter f;
+    const int noon = 12 * 60;
+    std::uint32_t t = 1000;
+    link::NoticeDecision d = f.decide(make_notice("com.apple.mobilephone", AncsCategory::incoming_call, "妈妈", ""), t, noon, true);
+    bool ok = expect_s(d.level == NoticeLevel::ring && std::string(d.line.c_str()) == "来电 妈妈" &&
+                           std::string(d.speech.c_str()) == "妈妈来电",
+                       std::string("call rings: ") + d.line.c_str());
+    d = f.decide(make_notice("com.tencent.xin", AncsCategory::social, "张三", "邀请你语音通话"), t, noon, true);
+    ok = expect_s(d.level == NoticeLevel::ring && d.kind == link::NoticeKind::call &&
+                      std::string(d.line.c_str()) == "微信 张三 语音通话",
+                  std::string("a WeChat voice call is a call: ") + d.line.c_str()) && ok;
+    d = f.decide(make_notice("com.apple.MobileSMS", AncsCategory::social, "10690000", "双十一大促，回T退订"), t, noon, true);
+    ok = expect_s(d.level == NoticeLevel::off, std::string("SMS ad dropped by 退订: ") + d.reason) && ok;
+    d = f.decide(make_notice("com.apple.MobileSMS", AncsCategory::social, "95588", "您的验证码是 123456"), t, noon, true);
+    ok = expect_s(d.level == NoticeLevel::alert && d.kind == link::NoticeKind::sms && !d.speech.empty() &&
+                      std::string(d.line.c_str()) == "短信 95588：您的验证码是 123456",
+                  std::string("important SMS alerts and is spoken: ") + d.line.c_str()) && ok;
+    d = f.decide(make_notice("com.netease.news", AncsCategory::news, "头条", "..."), t, noon, true);
+    ok = expect_s(d.level == NoticeLevel::off, "news is off by default") && ok;
+
+    // A muted app; a flooding app.
+    link::NotifyRules rules = link::NotifyRules::defaults();
+    rules.set_app("com.taobao.taobao4iphone", NoticeLevel::off);
+    f.set_rules(rules);
+    d = f.decide(make_notice("com.taobao.taobao4iphone", AncsCategory::other, "淘宝", "你关注的宝贝降价了"), t, noon, true);
+    ok = expect_s(d.level == NoticeLevel::off && std::string(d.reason) == "App 设置", "a muted app is dropped") && ok;
+    int shown = 0, quiet = 0;
+    for (int i = 0; i < 6; ++i) {
+        d = f.decide(make_notice("com.tencent.xin", AncsCategory::social, "工作群", "收到"), t + 1000 * i, noon, true);
+        (d.level == NoticeLevel::show ? shown : quiet) += 1;
+    }
+    // The voice call above already counted once in WeChat's window.
+    ok = expect_s(shown == 2 && quiet == 4 && std::string(d.reason) == "刷屏限流", "a flooding app is capped") && ok;
+    d = f.decide(make_notice("com.tencent.xin", AncsCategory::social, "工作群", "收到"), t + 70000, noon, true);
+    ok = expect_s(d.level == NoticeLevel::show, "the window resets") && ok;
+
+    // Quiet hours, calls still ring; not worn: nothing.
+    rules.quiet_enabled = true;
+    f.set_rules(rules);
+    d = f.decide(make_notice("com.tencent.xin", AncsCategory::social, "李四", "睡了吗"), t + 200000, 23 * 60 + 30, true);
+    ok = expect_s(d.level == NoticeLevel::quiet && std::string(d.reason) == "免打扰时段", "quiet hours") && ok;
+    d = f.decide(make_notice("com.apple.mobilephone", AncsCategory::incoming_call, "妈妈", ""), t + 200000, 2 * 60, true);
+    ok = expect_s(d.level == NoticeLevel::ring, "calls pass quiet hours (across midnight)") && ok;
+    d = f.decide(make_notice("com.apple.mobilephone", AncsCategory::incoming_call, "妈妈", ""), t + 200000, noon, false);
+    ok = expect_s(d.level == NoticeLevel::off && std::string(d.reason) == "未佩戴", "not worn: nothing shown") && ok;
+
+    // Statistics and the JSON both ways.
+    std::size_t wechat = 0;
+    for (std::size_t i = 0; i < f.stat_count(); ++i) {
+        if (f.stat(i).app_id.equals("com.tencent.xin")) wechat = f.stat(i).count;
+    }
+    ok = expect_s(wechat == 9 && f.take_stats_changed() && !f.take_stats_changed(), "per-app counts") && ok;
+    claude::json::Value v;
+    std::string error;
+    std::vector<link::NotifyStatRow> rows;
+    ok = expect_s(claude::json::parse(link::notify_stats_frame(f), v, error) && link::read_notify_stats(v, rows) &&
+                      !rows.empty(),
+                  "stats frame round trip") && ok;
+    const std::string wire = link::notify_rules_frame(rules);
+    link::NotifyRules back;
+    ok = expect_s(claude::json::parse(wire, v, error) && v.get("rules") != nullptr &&
+                      link::read_notify_rules(*v.get("rules"), back) && back.quiet_enabled &&
+                      back.app("com.taobao.taobao4iphone") != nullptr &&
+                      back.app("com.taobao.taobao4iphone")->level == NoticeLevel::off && back.ignore_count == 2 &&
+                      back.category[1] == NoticeLevel::ring && link::write_notify_rules(back) == link::write_notify_rules(rules),
+                  "rules frame round trip") && ok;
+    return ok;
+}
+
+struct SessionListener final : link::AncsClient::Listener {
+    std::vector<std::string> titles;
+    void on_notice(const link::PhoneNotice& n, link::AncsEvent) override { titles.push_back(n.title.c_str()); }
+    void on_removed(std::uint32_t) override {}
+};
+
+bool test_ancs_session() {
+    using State = link::AncsSession::State;
+    link::AncsPhoneModel phone(20);
+    link::AncsGattPhone gatt(phone);
+    SessionListener listener;
+    link::AncsSession session(gatt, listener);
+    std::uint32_t now = 0;
+    const auto run = [&] {
+        while (gatt.pump(session)) {
+        }
+    };
+    link::AncsPhoneModel::Post old;
+    old.app_id = "com.tencent.xin";
+    old.category = link::AncsCategory::social;
+    old.title = "昨天的消息";
+    phone.post(old);  // already on the phone before the glasses connect
+    session.start(now);
+    run();
+    bool ok = expect_s(session.state() == State::advertising && gatt.advertising(), "starts advertising");
+    gatt.connect();
+    run();
+    ok = expect_s(session.state() == State::ready && gatt.paired() && session.bonded() && !gatt.advertising(),
+                  std::string("first connection: pair, discover, subscribe -> ") +
+                      link::AncsSession::state_name(session.state())) && ok;
+    ok = expect_s(gatt.subscribe_order().size() == 2 && gatt.subscribe_order()[0] == link::AncsChar::data_source &&
+                      gatt.subscribe_order()[1] == link::AncsChar::notification_source,
+                  "Data Source is subscribed before Notification Source") && ok;
+    ok = expect_s(listener.titles.empty(), "notifications already on the phone are not replayed") && ok;
+
+    link::AncsPhoneModel::Post msg;
+    msg.app_id = "com.tencent.xin";
+    msg.category = link::AncsCategory::social;
+    msg.title = "张三";
+    msg.message = "晚上一起吃饭吗，七点在老地方见";
+    phone.post(msg);
+    run();
+    ok = expect_s(listener.titles.size() == 1 && listener.titles[0] == "张三", "a new notification flows") && ok;
+
+    // Gone before the glasses asked for it: the phone answers 0xA2; the next one still flows.
+    const std::uint32_t gone = phone.post(msg);
+    phone.remove(gone);
+    msg.title = "李四";
+    phone.post(msg);
+    run();
+    ok = expect_s(listener.titles.size() == 2 && listener.titles[1] == "李四" && session.client().dropped() == 1,
+                  "a Control Point error skips only that notification") && ok;
+
+    // Out of range and back: the bond holds, no pairing again.
+    gatt.drop();
+    run();
+    ok = expect_s(session.state() == State::advertising && gatt.advertising(), "disconnected: advertise again") && ok;
+    gatt.connect();
+    run();
+    ok = expect_s(session.state() == State::ready && session.connections() == 2, "a bonded phone reconnects straight to ready") && ok;
+
+    // Bonded, but iOS does not share notifications: wait, look again later.
+    gatt.drop();
+    run();
+    gatt.share_notifications = false;
+    gatt.connect();
+    run();
+    ok = expect_s(session.state() == State::waiting, "no ANCS until the user shares notifications") && ok;
+    gatt.share_notifications = true;
+    now += 11000;
+    session.tick(now);
+    run();
+    ok = expect_s(session.state() == State::ready, "looked again after 10 s: ready") && ok;
+
+    // A refused pairing goes back to advertising.
+    link::AncsPhoneModel phone2(20);
+    link::AncsGattPhone gatt2(phone2);
+    link::AncsSession session2(gatt2, listener);
+    gatt2.accept_pairing = false;
+    session2.start(0);
+    gatt2.connect();
+    while (gatt2.pump(session2)) {
+    }
+    ok = expect_s(session2.state() == State::advertising && !gatt2.connected(), "pairing refused: advertise again") && ok;
+    // A step that never answers times out.
+    link::AncsPhoneModel phone3(20);
+    link::AncsGattPhone gatt3(phone3);
+    link::AncsSession session3(gatt3, listener);
+    session3.start(0);
+    gatt3.silent = true;
+    gatt3.connect();
+    gatt3.pump(session3);  // connected; the discovery is never answered
+    session3.tick(16000);
+    ok = expect_s(session3.state() == State::advertising, "a step without an answer times out") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_crypto();
     ok = test_codec() && ok;
@@ -478,6 +867,10 @@ int main() {
     ok = test_pairing() && ok;
     ok = test_remote_core() && ok;
     ok = test_phone_context() && ok;
+    ok = test_phone_lookup() && ok;
+    ok = test_ancs() && ok;
+    ok = test_notify_filter() && ok;
+    ok = test_ancs_session() && ok;
     if (!ok) {
         return 1;
     }

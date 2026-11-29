@@ -265,6 +265,9 @@ void McuNode::run_ipc() {
             case IpcType::hud:
                 display_.show(now_, Core::soc, message.text);
                 break;
+            case IpcType::haptic:
+                haptic();
+                break;
             case IpcType::awake_notice:
                 soc_awake_ = true;
                 break;

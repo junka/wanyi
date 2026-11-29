@@ -894,6 +894,53 @@ bool test_wear_detection() {
     return ok;
 }
 
+bool test_phone_notices() {
+    SensorRig rig;
+    rig.play("1s notify com.tencent.xin social 张三 | 晚上一起吃饭吗\n"
+             "+1s notify com.apple.MobileSMS social 10690000 | 大促，回T退订\n"
+             "+1s notify com.apple.MobileSMS social 95588 | 您的验证码是 386521\n"
+             "+2s call 妈妈 6\n"
+             "+3s tap\n"
+             "+6s call 爸爸 4 answered\n"
+             "+5s phone_ble off\n"
+             "+1s phone_ble on\n"
+             "+1s notify com.tencent.xin social 李四 | 我到楼下了\n"
+             "+2s wear off\n"
+             "+1s notify com.tencent.xin social 张三 | 到家了吗\n+2s end\n");
+    rig.sim->run_until(2500);
+    bool ok = expect(rig.shown("微信 张三：晚上一起吃饭吗") && rig.sim->notify().received() == 2,
+                     "a WeChat message arrives over ANCS and is shown by the MCU");
+    rig.sim->run_until(4500);
+    ok = expect(!rig.shown("退订") && rig.shown("短信 95588：您的验证码是 386521") &&
+                    rig.logged("扬声器") && rig.log.find("您的验证码") != rig.log.rfind("您的验证码"),
+                "an SMS ad is dropped; an important SMS is shown, buzzed and spoken") && ok;
+    const std::uint32_t before = rig.sim->mcu().haptics();
+    rig.sim->run_until(7500);
+    ok = expect(rig.shown("来电 妈妈") && rig.logged("妈妈来电") && rig.sim->notify().ringing() &&
+                    rig.sim->mcu().haptics() >= before + 2,
+                "a call rings: shown, spoken, a pulse every 2 s") && ok;
+    rig.sim->run_until(8500);
+    ok = expect(!rig.sim->notify().ringing() && rig.logged("来电提醒已静音"), "a tap silences the ring") && ok;
+    rig.sim->run_until(12000);
+    ok = expect(rig.shown("未接来电 妈妈"), "an unanswered call leaves a missed-call notice") && ok;
+    rig.sim->run_until(20000);
+    ok = expect(rig.logged("来电结束，停止提醒") && !rig.shown("未接来电 爸爸"), "an answered call just stops") && ok;
+    rig.sim->run_until(23000);
+    ok = expect(rig.logged("ANCS advertising") && rig.sim->ancs().connections() == 2 && rig.shown("微信 李四：我到楼下了"),
+                "out of Bluetooth range and back: the bonded phone reconnects, notifications flow") && ok;
+    ok = expect(rig.sim->soc().stats().bt_wakes >= 4 && rig.logged("蓝牙唤醒"),
+                "each notification wakes the SoC briefly over Bluetooth (camera off)") && ok;
+    rig.sim->run_until(26000);
+    ok = expect(!rig.shown("到家了吗") && rig.logged("未佩戴"), "taken off: nothing shown") && ok;
+    std::uint32_t wechat = 0;
+    const link::NotifyFilter& f = rig.sim->notify().filter();
+    for (std::size_t i = 0; i < f.stat_count(); ++i) {
+        if (f.stat(i).app_id.equals("com.tencent.xin")) wechat = f.stat(i).count;
+    }
+    ok = expect(wechat == 3, "per-app counts for the phone's settings") && ok;
+    return ok;
+}
+
 bool test_sound_events() {
     SensorRig rig;
     rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
@@ -1328,6 +1375,7 @@ int main() {
     ok = test_imu_in_simulator() && ok;
     ok = test_wear_detection() && ok;
     ok = test_sound_events() && ok;
+    ok = test_phone_notices() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

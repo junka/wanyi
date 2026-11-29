@@ -140,6 +140,18 @@ public:
     void set_imu(ImuScript script);
     const MotionState& mcu_motion() const;
 
+    // Phone notifications over ANCS (docs/phone-notify.md): the simulated
+    // iPhone (AncsGattPhone) is bonded and connects to the SoC's BlueZ side
+    // (AncsSession, as on hardware); the SoC's notification center filters
+    // and sends lines / pulses to the MCU. Scenarios: "notify <app id>
+    // <category> <title> | <text>", "call <name> [seconds] [answered]",
+    // "clock HH:MM", "phone_ble off|on" (out of / back in range).
+    std::uint32_t post_notice(const link::AncsPhoneModel::Post& post) { return phone_ancs_.post(post); }
+    void set_notify_rules(const link::NotifyRules& rules) { soc_->notify().set_rules(rules); }
+    const NotifyCenter& notify() const { return soc_->notify(); }
+    bool take_notify_stats_changed() { return soc_->notify().take_stats_changed(); }
+    const link::AncsSession& ancs() const { return *ancs_; }
+
 private:
     void step(SimTime t);
 
@@ -166,6 +178,18 @@ private:
     int camera_state_ = 1;  // 0 off (not worn), 1 MCU only, 2 SoC streaming
     Scenario scenario_;
     std::size_t next_step_ = 0;
+    // The iPhone's side of ANCS, and calls waiting to end.
+    link::AncsPhoneModel phone_ancs_{20};
+    link::AncsGattPhone phone_gatt_{phone_ancs_};
+    std::unique_ptr<link::AncsSession> ancs_;
+    link::AncsSession::State ancs_state_ = link::AncsSession::State::stopped;
+    struct CallEnd {
+        SimTime at = 0;
+        std::uint32_t uid = 0;
+        std::string caller;
+        bool answered = false;
+    };
+    std::vector<CallEnd> call_ends_;
 
 };
 

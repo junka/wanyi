@@ -15,12 +15,15 @@
 //   2. offers the model a phone_sensors tool and runs it on the phone (a
 //      call for more detail is answered here and the model asked again);
 //      tool calls for the glasses' own tools go back to the glasses as
-//      before.
+//      before. With an IPhoneLookup set, phone_lookup (calendar,
+//      reminders, contacts, device; read-only) is offered and answered the
+//      same way.
 //
 // Privacy: places and localities go into prompts; coordinates only when
 // the model asks for them explicitly (phone_sensors "coords").
 
 #include "agent/platform.hpp"
+#include "phone_lookup.hpp"
 
 #include <array>
 #include <functional>
@@ -104,6 +107,9 @@ public:
     PollStatus poll(RequestId id, AgentDecision& decision) noexcept override;
     void cancel(RequestId id) noexcept override;
 
+    // Also offer phone_lookup (phone_lookup.hpp); nullptr turns it off.
+    void set_lookup(IPhoneLookup* lookup) { lookup_ = lookup; }
+
     std::uint32_t phone_tool_calls() const { return phone_tool_calls_; }
 
 private:
@@ -117,6 +123,7 @@ private:
 
     IInferenceEngine& inner_;
     IPhoneSensors& sensors_;
+    IPhoneLookup* lookup_ = nullptr;
     Note note_;
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;

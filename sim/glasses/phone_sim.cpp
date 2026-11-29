@@ -3,6 +3,7 @@
 #include "mini_json.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -44,6 +45,29 @@ void apply(const json::Value& e, link::PhoneSnapshot& s) {
     num("battery", s.battery_percent);
 }
 
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool contains(const std::string& haystack, const std::string& needle) {
+    return needle.empty() || lower(haystack).find(needle) != std::string::npos;
+}
+
+std::string text_of(const json::Value& e, const char* key) {
+    const json::Value* v = e.get(key);
+    return v != nullptr && v->kind == json::Value::Kind::string ? v->str() : std::string();
+}
+
+const char* day_name(int day) {
+    switch (day) {
+        case 0: return "今天";
+        case 1: return "明天";
+        case 2: return "后天";
+        default: return nullptr;
+    }
+}
+
 }  // namespace
 
 bool JsonPhoneSensors::load(const std::string& path, std::string& error) {
@@ -77,6 +101,35 @@ bool JsonPhoneSensors::parse(const std::string& text, std::string& error) {
         entries_.push_back(std::move(entry));
     }
     std::stable_sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.t < b.t; });
+    events_.clear();
+    reminders_.clear();
+    contacts_.clear();
+    if (const json::Value* list = root.get("calendar"); list != nullptr && list->kind == json::Value::Kind::array) {
+        for (const json::Value& e : list->array) {
+            Event ev;
+            if (const json::Value* d = e.get("day"); d != nullptr && d->kind == json::Value::Kind::number) {
+                ev.day = static_cast<int>(d->number);
+            }
+            ev.start = text_of(e, "start");
+            ev.end = text_of(e, "end");
+            ev.title = text_of(e, "title");
+            ev.location = text_of(e, "location");
+            const json::Value* all_day = e.get("all_day");
+            ev.all_day = all_day != nullptr && all_day->kind == json::Value::Kind::boolean && all_day->boolean;
+            events_.push_back(std::move(ev));
+        }
+        std::stable_sort(events_.begin(), events_.end(), [](const Event& a, const Event& b) {
+            return a.day != b.day ? a.day < b.day : a.start < b.start;
+        });
+    }
+    if (const json::Value* list = root.get("reminders"); list != nullptr && list->kind == json::Value::Kind::array) {
+        for (const json::Value& e : list->array) reminders_.push_back({text_of(e, "title"), text_of(e, "due")});
+    }
+    if (const json::Value* list = root.get("contacts"); list != nullptr && list->kind == json::Value::Kind::array) {
+        for (const json::Value& e : list->array) {
+            contacts_.push_back({text_of(e, "name"), text_of(e, "org"), text_of(e, "phone")});
+        }
+    }
     return true;
 }
 
@@ -94,6 +147,54 @@ bool JsonPhoneSensors::read(link::PhoneSnapshot& snapshot) {
         }
     }
     return any;
+}
+
+link::LookupAccess JsonPhoneSensors::events(int from_day, int days, bool upcoming, const std::string& text,
+                                            std::vector<link::PhoneEvent>& out) {
+    out.clear();
+    // "Now" for upcoming: the clock at the end of the current local_time ("周五 18:42").
+    link::PhoneSnapshot now;
+    read(now);
+    const std::string clock = now.local_time.size() >= 5 ? now.local_time.substr(now.local_time.size() - 5) : "";
+    for (const Event& e : events_) {
+        if (e.day < from_day || e.day >= from_day + days) continue;
+        if (upcoming && e.day == 0 && (e.all_day || e.start < clock)) continue;
+        if (!contains(e.title, text) && !contains(e.location, text)) continue;
+        const char* name = day_name(e.day);
+        std::string when = name != nullptr ? name : std::to_string(e.day) + " 天后";
+        when += e.all_day ? " 全天" : " " + e.start + (e.end.empty() ? "" : "-" + e.end);
+        out.push_back({when, e.title, e.location});
+    }
+    return link::LookupAccess::ok;
+}
+
+link::LookupAccess JsonPhoneSensors::reminders(const std::string& text, std::vector<link::PhoneReminder>& out) {
+    out.clear();
+    for (const link::PhoneReminder& r : reminders_) {
+        if (contains(r.title, text)) out.push_back(r);
+    }
+    return link::LookupAccess::ok;
+}
+
+link::LookupAccess JsonPhoneSensors::contacts(const std::string& name, bool with_phone,
+                                              std::vector<link::PhoneContact>& out) {
+    out.clear();
+    for (const link::PhoneContact& c : contacts_) {
+        if (!contains(c.name, name)) continue;
+        out.push_back({c.name, c.org, with_phone ? c.phone : std::string()});
+    }
+    return link::LookupAccess::ok;
+}
+
+link::LookupAccess JsonPhoneSensors::device(link::PhoneDevice& out) {
+    out = link::PhoneDevice{};
+    link::PhoneSnapshot now;
+    read(now);
+    out.model = "仿真手机";
+    out.battery_percent = now.battery_percent;
+    out.network = "Wi-Fi";
+    out.thermal = "正常";
+    return link::LookupAccess::ok;
 }
 
 }  // namespace agent::glasses
