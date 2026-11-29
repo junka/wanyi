@@ -39,7 +39,12 @@ typedef NS_ENUM(NSInteger, AGTAgentErrorCode) {
     AGTAgentErrorQueueFull = 3,
     AGTAgentErrorNotRunning = 4,
     AGTAgentErrorStartup = 5,
+    AGTAgentErrorBadImage = 6,
 };
+
+static constexpr std::size_t kMaxImages = 4;
+// The Messages API caps an image at 5 MB; base64 adds a third.
+static constexpr std::size_t kMaxImageBytes = 3700 * 1024;
 
 static NSError* AGTMakeError(AGTAgentErrorCode code, NSString* message) {
     return [NSError errorWithDomain:AGTAgentErrorDomain
@@ -184,6 +189,47 @@ private:
 
 // Device tools. All run synchronously and are bounded; the clipboard write
 // is handed to the main queue (UIKit) and reported as done once queued.
+// Images of recent events, for the Claude engine's lookup on the core thread
+// while the UI thread adds new ones. Bounded: the oldest event's images go
+// once a few newer messages carry images.
+class ImageAttachmentStore {
+public:
+    using Images = std::vector<claude::ImageInput>;
+
+    void put(std::uint32_t event_id, Images images) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (entries_.size() == kEvents) {
+            entries_.pop_front();
+        }
+        entries_.emplace_back(event_id, std::make_shared<const Images>(std::move(images)));
+    }
+
+    void remove(std::uint32_t event_id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->first == event_id) {
+                entries_.erase(it);
+                return;
+            }
+        }
+    }
+
+    Images get(std::uint32_t event_id) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : entries_) {
+            if (entry.first == event_id) {
+                return *entry.second;
+            }
+        }
+        return {};
+    }
+
+private:
+    static constexpr std::size_t kEvents = 4;
+    mutable std::mutex mutex_;
+    std::deque<std::pair<std::uint32_t, std::shared_ptr<const Images>>> entries_;
+};
+
 // Configurable local rules for sensor events. Only the core thread calls
 // configure() and evaluate().
 struct SensorRuleConfig {
@@ -425,6 +471,8 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     linux_port::BoundedExtractiveCompressor compressor;
     IOSSensorRules rules;
     linux_port::StubInferenceEngine stub_inference;
+    // Declared before the engine whose lookup reads it.
+    ImageAttachmentStore images;
     std::unique_ptr<apple::AppleClaudeInferenceEngine> claude_inference;
     linux_port::LoopbackNetworkClient network;
     IOSToolExecutor tools;
@@ -586,6 +634,14 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     BOOL _running;
 }
 
++ (NSUInteger)maxImages {
+    return kMaxImages;
+}
+
++ (NSUInteger)maxImageBytes {
+    return kMaxImageBytes;
+}
+
 + (NSUInteger)maxMessageBytes {
     return agent::kTextCapacity - 1;
 }
@@ -642,7 +698,10 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         }
         engine->claude_inference = std::make_unique<agent::apple::AppleClaudeInferenceEngine>(
             config, [raw] { raw->signal(); });
+        engine->claude_inference->set_image_lookup(
+            [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
         inference = engine->claude_inference.get();
+        _supportsImages = YES;
         if (wait_timeout_ms == 0) {
             wait_timeout_ms = 90000;
         }
@@ -714,13 +773,25 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
 }
 
 - (uint32_t)enqueue:(agent::AgentEvent&)event error:(NSError**)error {
+    return [self enqueue:event images:{} error:error];
+}
+
+- (uint32_t)enqueue:(agent::AgentEvent&)event
+             images:(std::vector<agent::claude::ImageInput>)images
+              error:(NSError**)error {
     if (!_running) {
         if (error) *error = AGTMakeError(AGTAgentErrorNotRunning, @"Agent 尚未启动");
         return 0;
     }
     event.id = _engine->next_event_id.fetch_add(1);
     event.timestamp_ms = AGTWallClockMs();
+    // Stored before the event is visible, so its first request finds them.
+    const bool has_images = !images.empty();
+    if (has_images) {
+        _engine->images.put(event.id, std::move(images));
+    }
     if (!_engine->events.try_push(event)) {
+        if (has_images) _engine->images.remove(event.id);
         if (error) *error = AGTMakeError(AGTAgentErrorQueueFull, @"事件队列已满，请稍后再试");
         return 0;
     }
@@ -729,6 +800,47 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
 }
 
 - (uint32_t)sendText:(NSString*)text options:(AGTSendOptions*)options error:(NSError**)error {
+    return [self sendText:text images:nil options:options error:error];
+}
+
+// JPEG or PNG by signature; other formats are rejected rather than guessed.
+static const char* AGTImageMediaType(NSData* data) {
+    const auto* bytes = static_cast<const unsigned char*>(data.bytes);
+    if (data.length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+        return "image/jpeg";
+    }
+    static const unsigned char png[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    if (data.length >= 8 && std::memcmp(bytes, png, 8) == 0) {
+        return "image/png";
+    }
+    return nullptr;
+}
+
+- (uint32_t)sendText:(NSString*)text
+              images:(NSArray<NSData*>*)images
+             options:(AGTSendOptions*)options
+               error:(NSError**)error {
+    std::vector<agent::claude::ImageInput> inputs;
+    if (images.count > kMaxImages) {
+        if (error) {
+            *error = AGTMakeError(AGTAgentErrorBadImage,
+                                  [NSString stringWithFormat:@"最多 %zu 张图片", kMaxImages]);
+        }
+        return 0;
+    }
+    for (NSData* data in images) {
+        const char* media_type = AGTImageMediaType(data);
+        if (media_type == nullptr || data.length > kMaxImageBytes) {
+            if (error) {
+                *error = AGTMakeError(AGTAgentErrorBadImage,
+                                      media_type == nullptr ? @"只支持 JPEG 或 PNG 图片"
+                                                            : @"图片过大");
+            }
+            return 0;
+        }
+        NSString* encoded = [data base64EncodedStringWithOptions:0];
+        inputs.push_back({media_type, encoded.UTF8String});
+    }
     NSString* trimmed =
         [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0) {
@@ -769,7 +881,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         }
         event.search_archive = options.searchArchive;
     }
-    return [self enqueue:event error:error];
+    return [self enqueue:event images:std::move(inputs) error:error];
 }
 
 - (uint32_t)sendSensor:(AGTSensor)sensor value:(NSString*)value error:(NSError**)error {

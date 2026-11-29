@@ -62,7 +62,8 @@ std::vector<ToolSpec> tools_from_catalog(const ToolCatalog& catalog) {
 
 std::string build_request_body(const ClaudeConfig& config,
                                const InferenceRequest& request,
-                               const std::vector<RecordedToolTurn>& turns) {
+                               const std::vector<RecordedToolTurn>& turns,
+                               const std::vector<ImageInput>& images) {
     std::string body = "{\"model\":";
     json::append_string(body, config.model);
     body += ",\"max_tokens\":" + std::to_string(config.max_tokens);
@@ -118,7 +119,21 @@ std::string build_request_body(const ClaudeConfig& config,
     // The first user message is rebuilt identically on every step of a turn,
     // so the history only ever grows by appending.
     body += ",\"messages\":[{\"role\":\"user\",\"content\":";
-    json::append_string(body, content);
+    if (images.empty()) {
+        json::append_string(body, content);
+    } else {
+        body += '[';
+        for (const ImageInput& image : images) {
+            body += "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":";
+            json::append_string(body, image.media_type);
+            body += ",\"data\":";
+            json::append_string(body, image.base64);
+            body += "}},";
+        }
+        body += "{\"type\":\"text\",\"text\":";
+        json::append_string(body, content);
+        body += "}]";
+    }
     body += '}';
     const ToolSteps& steps = request.steps;
     for (std::size_t i = 0; i < steps.count && i < turns.size(); ++i) {

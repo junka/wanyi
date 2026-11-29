@@ -24,6 +24,8 @@
 	<string>AppIcon</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>拍照后作为图片发送给 Agent 识别。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>开启语音唤醒后，应用在前台时用麦克风监听你设置的唤醒词。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

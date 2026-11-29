@@ -10,6 +10,7 @@ struct ChatMessage: Identifiable, Equatable {
     var taskId: UInt32 = 0
     var eventId: UInt32 = 0
     var pending = false
+    var images: [UIImage] = []
 }
 
 /// Owns the core (through the Objective-C++ bridge) and turns its callbacks
@@ -79,8 +80,15 @@ final class AgentSession: NSObject, ObservableObject {
 
     /// Returns the event id, or 0 when the message was not queued.
     @discardableResult
-    func send(_ text: String, important: Bool = false, searchArchive: Bool = false) -> UInt32 {
+    func send(_ text: String, images: [UIImage] = [], important: Bool = false,
+              searchArchive: Bool = false) -> UInt32 {
         guard let agent else { return 0 }
+        let jpegs = images.compactMap(ImageAttachment.jpeg)
+        guard jpegs.count == images.count else {
+            append(.init(role: .error, text: "图片无法压缩到允许的大小"))
+            return 0
+        }
+        let text = Self.composeText(text, imageCount: images.count)
         let options = AgentSendOptions()
         options.important = important
         options.searchArchive = searchArchive
@@ -91,8 +99,11 @@ final class AgentSession: NSObject, ObservableObject {
             options.route = route
         }
         do {
-            let eventId = try agent.send(text, options: options)
-            append(.init(role: .user, text: text, eventId: eventId, pending: true))
+            let eventId = try agent.send(text, images: jpegs.isEmpty ? nil : jpegs, options: options)
+            append(.init(role: .user, text: text, eventId: eventId, pending: true, images: images))
+            if !images.isEmpty && !agent.supportsImages {
+                append(.init(role: .system, text: "离线 Stub 看不到图片，配置 API Key 后由 Claude 识图"))
+            }
             // A route choice applies to one message; later ones continue it.
             route = .automatic
             resumeTask = nil
@@ -198,6 +209,16 @@ final class AgentSession: NSObject, ObservableObject {
 
     func clearConversation() {
         messages.removeAll()
+    }
+
+    /// The text the core receives: a tag marks attached images, so the task
+    /// memory records that there were some (the images themselves are not
+    /// kept beyond the turn).
+    static func composeText(_ draft: String, imageCount: Int) -> String {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard imageCount > 0 else { return text }
+        let tag = imageCount == 1 ? "[图片]" : "[图片×\(imageCount)]"
+        return text.isEmpty ? tag : "\(tag) \(text)"
     }
 
     static func byteCount(_ text: String) -> Int {

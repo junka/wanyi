@@ -49,6 +49,14 @@ struct RecordedToolTurn {
     std::string tool_use_id;
 };
 
+// An image shown to the model with the user's message. The core's events
+// hold only bounded text, so platforms keep images beside the event and hand
+// them to the transport for that event's requests.
+struct ImageInput {
+    std::string media_type;  // image/jpeg, image/png, image/gif or image/webp
+    std::string base64;      // Encoded image bytes, no data: prefix.
+};
+
 // Messages API version and the beta header that enables the refusal
 // fallback (ClaudeConfig::refusal_fallback). Shared by every transport.
 constexpr const char* kAnthropicVersion = "2026-10-21";
@@ -56,10 +64,12 @@ constexpr const char* kRefusalFallbackBeta = "server-side-fallback-2026-07-01";
 
 // Pure request/response mapping, exposed for offline tests. turns[i] is the
 // recorded assistant turn for request.steps.items[i]; it must hold exactly
-// request.steps.count entries.
+// request.steps.count entries. images, when given, come before the text in
+// the first user message (the same on every step of the turn).
 std::string build_request_body(const ClaudeConfig& config,
                                const InferenceRequest& request,
-                               const std::vector<RecordedToolTurn>& turns = {});
+                               const std::vector<RecordedToolTurn>& turns = {},
+                               const std::vector<ImageInput>& images = {});
 // Maps a Messages API response to an AgentDecision. A tool_use block becomes
 // call_tool; otherwise text blocks become a reply. A reply longer than Text
 // is cut at a UTF-8 boundary and ends with "…" (visible, never silent).

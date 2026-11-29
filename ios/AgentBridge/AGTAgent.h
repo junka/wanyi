@@ -128,10 +128,15 @@ NS_SWIFT_NAME(Agent)
 
 // Largest UTF-8 byte length of a message (the core's fixed Text capacity).
 @property (class, nonatomic, readonly) NSUInteger maxMessageBytes;
+// Most images one message may carry, and the largest encoded image.
+@property (class, nonatomic, readonly) NSUInteger maxImages;
+@property (class, nonatomic, readonly) NSUInteger maxImageBytes;
 
 @property (nonatomic, weak, nullable) id<AGTAgentDelegate> delegate;
 // Describes the backend in use, e.g. "Claude (claude-opus-5-5)".
 @property (nonatomic, readonly, copy) NSString *backendDescription;
+// Whether the backend sees images (Claude does, the offline stub does not).
+@property (nonatomic, readonly) BOOL supportsImages;
 // Set when the database could not be opened and tasks are kept in memory.
 @property (nonatomic, readonly, copy, nullable) NSString *storageWarning;
 
@@ -149,6 +154,14 @@ NS_SWIFT_NAME(Agent)
              options:(nullable AGTSendOptions *)options
                error:(NSError *_Nullable *_Nullable)error
     NS_SWIFT_NAME(send(_:options:)) __attribute__((swift_error(zero_result)));
+// Same, with JPEG or PNG images shown to the model alongside this message.
+// Images live only in memory for this turn (its tool steps included); the
+// task memory keeps the text alone, so later turns do not see them.
+- (uint32_t)sendText:(NSString *)text
+              images:(nullable NSArray<NSData *> *)images
+             options:(nullable AGTSendOptions *)options
+               error:(NSError *_Nullable *_Nullable)error
+    NS_SWIFT_NAME(send(_:images:options:)) __attribute__((swift_error(zero_result)));
 // Queues a sensor event (handled by the local rule engine, no model).
 - (uint32_t)sendSensor:(AGTSensor)sensor
                  value:(nullable NSString *)value

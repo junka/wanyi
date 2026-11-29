@@ -128,6 +128,32 @@ bool test_request_body() {
     return ok;
 }
 
+bool test_request_body_with_images() {
+    const std::vector<claude::ImageInput> images = {{"image/jpeg", "/9j/AA=="},
+                                                    {"image/png", "iVBORw=="}};
+    const std::string body =
+        claude::build_request_body(test_config(), sample_request(), {}, images);
+    json::Value v;
+    std::string error;
+    bool ok = expect(json::parse(body, v, error), "image request body is valid JSON");
+    const json::Value& content = *v.get("messages")->array.at(0).get("content");
+    ok = expect(content.array.size() == 3, "images and text are content blocks") && ok;
+    const json::Value& first = content.array.at(0);
+    ok = expect(first.get("type")->str() == "image" &&
+                    first.get("source")->get("type")->str() == "base64" &&
+                    first.get("source")->get("media_type")->str() == "image/jpeg" &&
+                    first.get("source")->get("data")->str() == "/9j/AA==" &&
+                    content.array.at(1).get("source")->get("media_type")->str() ==
+                        "image/png",
+                "images come first, in order, as base64 sources") && ok;
+    const json::Value& text = content.array.at(2);
+    ok = expect(text.get("type")->str() == "text" &&
+                    text.get("text")->str().find("User: what should I avoid?") !=
+                        std::string::npos,
+                "the text block carries memory and the input") && ok;
+    return ok;
+}
+
 bool test_parse_response() {
     AgentDecision d;
     std::string error;
@@ -513,6 +539,7 @@ bool test_engine_tool_loop() {
 int main() {
     bool ok = test_json();
     ok = test_request_body() && ok;
+    ok = test_request_body_with_images() && ok;
     ok = test_parse_response() && ok;
     ok = test_engine_over_local_http() && ok;
     ok = test_engine_failures() && ok;

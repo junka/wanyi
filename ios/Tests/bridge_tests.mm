@@ -343,12 +343,58 @@ static void TestAppleClaudeEngine() {
     CHECK(no_key.last_error().find("test-key") == std::string::npos);
 }
 
+// Images sent with a message reach the Claude request as image blocks.
+static void TestAgentImages() {
+    LoopbackServer server(
+        R"({"id":"msg_2","type":"message","role":"assistant","stop_reason":"end_turn",)"
+        R"("content":[{"type":"text","text":"a red square"}]})");
+    AGTAgentConfiguration* config = [AGTAgentConfiguration new];
+    config.apiKey = @"test-key";
+    config.baseURL = [NSString stringWithFormat:@"http://127.0.0.1:%d", server.port()];
+    Recorder* recorder = [Recorder new];
+    AGTAgent* agent = [[AGTAgent alloc] initWithConfiguration:config];
+    agent.delegate = recorder;
+    NSError* error = nil;
+    CHECK([agent start:&error]);
+    CHECK(agent.supportsImages);
+
+    const unsigned char jpeg[] = {0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02};
+    NSData* image = [NSData dataWithBytes:jpeg length:sizeof(jpeg)];
+    const uint32_t id = [agent sendText:@"[图片] 这是什么" images:@[ image ] options:nil error:&error];
+    CHECK(id != 0);
+    CHECK(RunUntil(^{ return recorder.responses.count >= 1; }));
+    CHECK([recorder.responses[0].text isEqualToString:@"a red square"]);
+    const std::string request = server.last_request();
+    CHECK(request.find("\"media_type\":\"image/jpeg\"") != std::string::npos);
+    CHECK(request.find([[image base64EncodedStringWithOptions:0] UTF8String]) != std::string::npos);
+
+    // Formats other than JPEG/PNG and too many images are refused up front.
+    const unsigned char gif[] = {'G', 'I', 'F', '8', '9', 'a'};
+    error = nil;
+    CHECK([agent sendText:@"x" images:@[ [NSData dataWithBytes:gif length:sizeof(gif)] ]
+                  options:nil error:&error] == 0);
+    CHECK(error.code == 6);
+    NSMutableArray<NSData*>* many = [NSMutableArray array];
+    for (NSUInteger i = 0; i <= AGTAgent.maxImages; ++i) [many addObject:image];
+    error = nil;
+    CHECK([agent sendText:@"x" images:many options:nil error:&error] == 0);
+    CHECK(error.code == 6);
+    [agent stop];
+
+    // The stub backend accepts the message but cannot see images.
+    AGTAgent* stub = [[AGTAgent alloc] initWithConfiguration:[AGTAgentConfiguration new]];
+    CHECK([stub start:&error]);
+    CHECK(!stub.supportsImages);
+    [stub stop];
+}
+
 int main() {
     @autoreleasepool {
         TestStubConversation();
         TestSensorRules();
         TestPersistenceAcrossRestart();
         TestAppleClaudeEngine();
+        TestAgentImages();
     }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

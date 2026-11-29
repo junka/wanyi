@@ -69,6 +69,7 @@ set(APP_SOURCES
     App/Speech.swift
     App/Voice.swift
     App/VoiceCallView.swift
+    App/ImageAttachment.swift
 )
 set(APP_RESOURCES
     Resources/Assets.xcassets

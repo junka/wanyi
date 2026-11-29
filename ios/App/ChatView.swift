@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 struct ChatView: View {
@@ -11,10 +12,17 @@ struct ChatView: View {
     @State private var showSettings = false
     @State private var showTrace = false
     @State private var showCall = false
+    @State private var attachments: [UIImage] = []
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
+    @State private var showCamera = false
     @StateObject private var dictation = VoiceDictation()
     @FocusState private var inputFocused: Bool
 
-    private var draftBytes: Int { AgentSession.byteCount(draft) }
+    private var draftBytes: Int {
+        AgentSession.byteCount(AgentSession.composeText(draft, imageCount: attachments.count))
+    }
+    private var canAttach: Bool { attachments.count < Int(Agent.maxImages) }
     private var draftTooLong: Bool { draftBytes > Int(Agent.maxMessageBytes) }
 
     var body: some View {
@@ -80,10 +88,18 @@ struct ChatView: View {
             } else if session.route == .newTask {
                 routeBanner("下一条消息开启新任务") { session.route = .automatic }
             }
+            if !attachments.isEmpty {
+                ImageStrip(images: attachments) { attachments.remove(at: $0) }
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {
                     Toggle("记为重要事实", isOn: $important)
                     Toggle("检索归档", isOn: $searchArchive)
+                    Button("照片", systemImage: "photo.on.rectangle") { showPhotoPicker = true }
+                        .disabled(!canAttach)
+                    Button("拍照", systemImage: "camera") { showCamera = true }
+                        .disabled(!canAttach || !CameraPicker.isAvailable)
+                    Divider()
                     Button("开启新任务", systemImage: "plus.square") {
                         session.resumeTask = nil
                         session.route = .newTask
@@ -130,6 +146,30 @@ struct ChatView: View {
         .padding(.horizontal)
         .padding(.vertical, 8)
         .background(.bar)
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems,
+                      maxSelectionCount: max(1, Int(Agent.maxImages) - attachments.count),
+                      matching: .images)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            photoItems = []
+            Task { await load(items) }
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker { image in
+                if canAttach { attachments.append(ImageAttachment.prepare(image)) }
+            }
+            .ignoresSafeArea()
+        }
+    }
+
+    private func load(_ items: [PhotosPickerItem]) async {
+        for item in items {
+            guard canAttach else { break }
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let image = UIImage(data: data) {
+                attachments.append(ImageAttachment.prepare(image))
+            }
+        }
     }
 
     private func routeBanner(_ text: String, clear: @escaping () -> Void) -> some View {
@@ -186,8 +226,10 @@ struct ChatView: View {
     private func send() {
         guard draftBytes > 0, !draftTooLong else { return }
         dictation.stop()
-        if session.send(draft, important: important, searchArchive: searchArchive) != 0 {
+        if session.send(draft, images: attachments, important: important,
+                        searchArchive: searchArchive) != 0 {
             draft = ""
+            attachments = []
             important = false
             searchArchive = false
         }
@@ -220,6 +262,10 @@ private struct MessageRow: View {
 
     private func bubble(_ background: Color, foreground: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
+            if !message.images.isEmpty {
+                ImageStrip(images: message.images, size: 120)
+                    .frame(maxWidth: 260)
+            }
             Text(message.text).foregroundStyle(foreground).textSelection(.enabled)
             if message.taskId != 0 {
                 Text("任务 #\(message.taskId)")

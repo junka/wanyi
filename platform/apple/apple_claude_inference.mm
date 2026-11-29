@@ -37,6 +37,7 @@ struct AppleClaudeInferenceEngine::Impl {
     std::array<Slot, kMaxInFlight> slots{};
     RequestId next_id = 0;
     claude::RecordedTurnStore recorded;
+    ImageLookup images;
 
     Slot* find(RequestId id) {
         for (Slot& slot : slots) {
@@ -75,6 +76,10 @@ AppleClaudeInferenceEngine::~AppleClaudeInferenceEngine() {
     [impl_->session invalidateAndCancel];
 }
 
+void AppleClaudeInferenceEngine::set_image_lookup(ImageLookup lookup) {
+    impl_->images = std::move(lookup);
+}
+
 void AppleClaudeInferenceEngine::set_tools(std::vector<claude::ToolSpec> tools) {
     impl_->config.tools = std::move(tools);
 }
@@ -104,7 +109,12 @@ bool AppleClaudeInferenceEngine::submit(const InferenceRequest& request,
             return false;
         }
 
-        const std::string body = claude::build_request_body(impl.config, request, turns);
+        std::vector<claude::ImageInput> images;
+        if (impl.images) {
+            images = impl.images(request.event.id);
+        }
+        const std::string body =
+            claude::build_request_body(impl.config, request, turns, images);
         const std::string url_text = impl.config.base_url + "/v1/messages";
         NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:url_text.c_str()]];
         if (url == nil) {
