@@ -24,6 +24,7 @@ enum class IpcType : std::uint8_t {
     sleep_notice = 2,  // SoC -> MCU: going to sleep; MCU owns the glasses again.
     hud = 3,           // SoC -> MCU: show this on the display (the MCU drives it).
     awake_notice = 4,  // SoC -> MCU: boot finished.
+    motion = 5,        // MCU -> SoC: activity changed (trigger.motion, score = confidence).
 };
 
 struct IpcMessage {
@@ -36,7 +37,7 @@ struct IpcMessage {
     void set_text(const char* value) noexcept;
 };
 
-constexpr std::size_t kIpcMaxFrame = 4 + 9 + IpcMessage::kTextCapacity + 2;
+constexpr std::size_t kIpcMaxFrame = 4 + 11 + IpcMessage::kTextCapacity + 2;
 
 std::uint16_t crc16_ccitt(const std::uint8_t* data, std::size_t size) noexcept;
 std::size_t encode_ipc(const IpcMessage& message, std::uint8_t* out, std::size_t capacity) noexcept;

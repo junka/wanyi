@@ -154,6 +154,12 @@ std::string build_chat_body(const ChatConfig& config, const InferenceRequest& re
         std::snprintf(t, sizeof(t), ",\"temperature\":%.2f", config.temperature);
         body += t;
     }
+    if (config.response_format) {
+        const std::string format = config.response_format(request);
+        if (!format.empty()) {
+            body += ",\"response_format\":" + format;
+        }
+    }
     const std::vector<claude::ToolSpec> tools =
         config.per_request_tools ? claude::tools_from_catalog(request.tools) : config.tools;
     if (!tools.empty()) {

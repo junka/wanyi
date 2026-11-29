@@ -1,0 +1,25 @@
+{
+  "rate_hz": 50,
+  "segments": [
+    {"t": 0, "until": 20, "mode": "walk", "speed_kmh": 4},
+    {"t": 20, "until": 40, "mode": "still", "speed_kmh": 0},
+    {"t": 40, "until": 60, "mode": "ride", "speed_kmh": 18}
+  ],
+  "ambient": [
+    {"t": 0, "until": 20, "type": "street"},
+    {"t": 20, "until": 40, "type": "restaurant"},
+    {"t": 40, "until": 60, "type": "street"}
+  ],
+  "sounds": [
+    {"t": 8, "type": "bike_bell", "dir": "right_back", "level": 75},
+    {"t": 48, "type": "horn", "dir": "left_back", "level": 85}
+  ],
+  "head": [
+    {"t": 12, "until": 12.6, "action": "turn", "dir": "left"},
+    {"t": 24, "until": 29, "action": "dwell", "pitch": 30}
+  ],
+  "wear": [
+    {"t": 60, "worn": false}
+  ],
+  "falls": [{"t": 63}]
+}

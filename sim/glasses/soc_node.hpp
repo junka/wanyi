@@ -41,6 +41,9 @@ struct SocConfig {
     // the frame of a second ago already encoded (docs/soc-prompts.md).
     bool vlm_watch = false;
     SimTime vlm_watch_period_ms = 1000;
+    // Decode QR codes in every scene frame (zxing-cpp on the SoC CPU).
+    bool read_qr = true;
+    SimTime qr_ms = 15;
 };
 
 // What the SoC can reach beyond itself; all optional.
@@ -58,6 +61,8 @@ struct SocBackends {
     // with the target's timing; null keeps the simulated SimLocalLlm.
     IInferenceEngine* local_model = nullptr;
     LocalModelTiming local_timing;
+    // The phone's GPS speed in km/h (< 0 unknown), over the link.
+    std::function<float()> phone_speed;
 };
 
 struct SocStats {
@@ -126,6 +131,8 @@ private:
     std::string take_utterance() override;
     bool phone_connected() const override;
     void log(const std::string& text) override;
+    bool local_vision_model() const override { return backends_.local_model != nullptr; }
+    bool hand_off(const std::string& kind, const std::string& payload) override;
 
     void wake(SimTime now, const char* why);
     void set_power(SocPower state);
@@ -170,6 +177,17 @@ private:
     std::map<std::uint32_t, EventFrames> event_frames_;
     std::map<std::uint32_t, VlmTask> event_tasks_;
     std::deque<FramePtr> history_;  // the last ~2 s of SoC frames
+    // The frame questions refer to while an app reacts to a scene or a reply:
+    // every step of a multi-step inference uses the same frame (its KV and
+    // ViT output are reused), not whatever the camera shows by then.
+    FramePtr pinned_frame_;
+    MotionState motion_;  // the MCU's latest activity (triggers, motion messages)
+    Ambient ambient_ = Ambient::unknown;
+    // The last scene analysis, for the context of delegated requests.
+    std::string last_scene_path_;  // "traffic/riding (出行 › 骑行)"
+    SimTime last_scene_at_ = 0;
+    SimTime blur_wait_since_ = 0;  // waiting for a steady frame since
+    bool blur_waiting_ = false;
     SimTime last_watch_ = 0;
     SocStats stats_;
 

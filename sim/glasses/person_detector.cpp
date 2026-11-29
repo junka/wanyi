@@ -469,11 +469,13 @@ SceneResult VisionSceneModel::analyze(const Frame& frame) {
     if (!detected) {
         return annotated;
     }
+    const std::size_t before_ego = found.size();
     found.erase(std::remove_if(found.begin(), found.end(),
                                [&](const Detection& d) {
                                    return is_ego_body(d, frame.width, frame.height);
                                }),
                 found.end());
+    result.ego_visible = found.size() < before_ego;
     const YoloxSpec& spec = detector_->spec();
 
     // Real text when OCR is there; the annotation otherwise.
@@ -520,6 +522,15 @@ SceneResult VisionSceneModel::analyze(const Frame& frame) {
             counts.emplace_back(d.class_id, 1);
         } else {
             ++it->second;
+        }
+        const auto height = static_cast<std::uint16_t>(std::lround(std::clamp(d.y1 - d.y0, 0.0f, 1.0f) * 1000));
+        auto obj = std::find_if(result.objects.begin(), result.objects.end(),
+                                [&](const SceneObject& o) { return o.class_id == d.class_id; });
+        if (obj == result.objects.end()) {
+            result.objects.push_back({d.class_id, 1, height});
+        } else {
+            ++obj->count;
+            obj->max_height = std::max(obj->max_height, height);
         }
     }
     std::string inventory;

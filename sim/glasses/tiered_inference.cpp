@@ -1,5 +1,7 @@
 #include "tiered_inference.hpp"
 
+#include <algorithm>
+
 namespace agent::glasses {
 
 TieredInferenceEngine::Slot* TieredInferenceEngine::free_slot() noexcept {
@@ -126,7 +128,12 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
 
     if (tier == Escalation::phone || tier == Escalation::cloud) {
         IInferenceEngine* engine = engine_for(tier);
-        if (engine == nullptr || !engine->submit(request, slot->inner)) {
+        InferenceRequest delegated = request;
+        if (device_context_) {
+            const std::string context = device_context_(event_id);
+            delegated.device_context.assign(context.c_str(), std::min(context.size(), delegated.device_context.capacity()));
+        }
+        if (engine == nullptr || !engine->submit(delegated, slot->inner)) {
             tier = Escalation::automatic;
         } else {
             slot->kind = Kind::delegated;
@@ -146,7 +153,7 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
             slot->kind = Kind::local_engine;
             slot->engine = local_engine_;
             // The target's caches change in submission order, as on the SoC.
-            slot->cost = vlm_.admit(plan.task, frames, plan.question_tokens);
+            slot->cost = vlm_.admit(plan, frames);
             if (cost_note_) cost_note_(event_id, slot->cost);
         }
     } else if (tier == Escalation::automatic) {

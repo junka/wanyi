@@ -293,6 +293,9 @@ void write_inference_request(std::string& out, const InferenceRequest& request) 
     write_memory(o.key("memory"), request.memory);
     write_catalog(o.key("tools"), request.tools);
     write_steps(o.key("steps"), request.steps);
+    if (!request.device_context.empty()) {
+        o.text("device_context", request.device_context);
+    }
 }
 
 bool read_inference_request(const json::Value& in, InferenceRequest& request) {
@@ -303,7 +306,9 @@ bool read_inference_request(const json::Value& in, InferenceRequest& request) {
     return task != nullptr && event != nullptr && memory != nullptr &&
            get_num(in, "task_id", request.task_id, kU32) && read_snapshot(*task, request.task) &&
            read_event(*event, request.event) && read_memory(*memory, request.memory) &&
-           read_catalog(in.get("tools"), request.tools) && read_steps(in.get("steps"), request.steps);
+           read_catalog(in.get("tools"), request.tools) && read_steps(in.get("steps"), request.steps) &&
+           // Optional (newer glasses): absent stays empty.
+           (in.get("device_context") == nullptr || get_text(in, "device_context", request.device_context));
 }
 
 void write_decision(std::string& out, const AgentDecision& decision) {

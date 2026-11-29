@@ -73,6 +73,11 @@ input, select, button { font: inherit; color: var(--text); background: #0f1218; 
 input { flex: 1; min-width: 0; }
 button { cursor: pointer; background: #1d2330; }
 button:hover { border-color: var(--accent); }
+canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6px; margin-top: 6px; }
+.legend { display: flex; gap: 10px; font-size: 11px; color: var(--dim); margin-top: 4px; flex-wrap: wrap; }
+.legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
+.feat { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px 8px; font-size: 12px; margin-top: 8px; }
+.feat span { color: var(--dim); } .feat b { color: var(--text); font-weight: 600; display: block; }
 #log { height: 260px; overflow-y: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; color: var(--dim); }
 #log .t { color: #59606c; } #log .tag { color: var(--accent); }
 #log .mcu .tag { color: var(--warn); } #log .soc .tag { color: var(--ok); }
@@ -119,6 +124,51 @@ button:hover { border-color: var(--accent); }
     <div class="panel">
       <h2>眼镜显示屏</h2>
       <div class="oled" id="oled"></div>
+    </div>
+    <div class="panel">
+      <h2>传感器（IMU 6 轴、佩戴检测、麦克风，MCU 读取）</h2>
+      <div class="row">
+        <span class="chip" id="imuChip">运动 <b id="imuAct">未接 IMU</b></span>
+        <span class="chip">手机 GPS <b id="imuGps">–</b></span>
+        <span class="chip" id="wearChip">佩戴 <b id="wear">–</b></span>
+        <span class="chip">环境声 <b id="ambient">–</b></span>
+        <span class="chip" id="soundChip">声音 <b id="sound">–</b></span>
+      </div>
+      <div class="feat">
+        <div><span>头部角速度</span><b id="hRate">–</b></div><div><span>头部静止</span><b id="hStill">–</b></div>
+        <div><span>俯仰（低头为正）</span><b id="hPitch">–</b></div><div><span>模糊帧 / 注视</span><b id="hCount">–</b></div>
+      </div>
+      <div class="feat">
+        <div><span>波动</span><b id="fVar">–</b></div><div><span>振动</span><b id="fVib">–</b></div>
+        <div><span>步频周期性</span><b id="fPer">–</b></div><div><span>步频</span><b id="fCad">–</b></div>
+      </div>
+      <canvas class="plot" id="imuAcc" height="96"></canvas>
+      <div class="legend"><span><i style="background:#ff6b6b"></i>ax</span><span><i style="background:#4cd97b"></i>ay</span>
+        <span><i style="background:#6aa8ff"></i>az</span><span><i style="background:#ffb547"></i>|a|</span>
+        <span id="accRange">加速度 m/s² · 最近 4 s</span></div>
+      <canvas class="plot" id="imuGyro" height="64"></canvas>
+      <div class="legend"><span><i style="background:#ff6b6b"></i>gx</span><span><i style="background:#4cd97b"></i>gy</span>
+        <span><i style="background:#6aa8ff"></i>gz</span><span id="gyroRange">角速度 rad/s</span></div>
+      <div class="row" style="margin-top:8px">
+        <button onclick="cmd('/motion still 0')">静止</button>
+        <button onclick="cmd('/motion walk 4')">步行</button>
+        <button onclick="cmd('/motion run 10')">跑步</button>
+        <button onclick="cmd('/motion ride 18')">骑行</button>
+        <button onclick="cmd('/motion vehicle 45')">乘车</button>
+        <button onclick="cmd('/imu_fall')">IMU 跌倒</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button onclick="toggleWear()" id="wearBtn">摘下</button>
+        <button onclick="cmd('/sound horn left_back 85')">左后方喇叭</button>
+        <button onclick="cmd('/sound siren front 90')">警笛</button>
+        <button onclick="cmd('/head turn left')">转头</button>
+        <button onclick="cmd('/head dwell 30 4')">低头注视 4 s</button>
+        <select onchange="if (this.value) cmd('/ambient ' + this.value); this.value = ''">
+          <option value="">环境声…</option><option value="street">街道</option><option value="restaurant">餐厅</option>
+          <option value="vehicle_cabin">车厢</option><option value="quiet_indoor">安静室内</option><option value="nature">自然</option>
+        </select>
+      </div>
+      <div class="sub">按钮切换仿真的运动模式（含 GPS 速度）；MCU 每秒判断一次，切换约滞后 3 秒。</div>
     </div>
     <div class="panel">
       <h2>控制</h2>
@@ -247,6 +297,67 @@ function addLog(e) {
   if (stick) box.scrollTop = box.scrollHeight;
 }
 
+// One plot: series of a flat [x, y, z, ...] array against "ms ago" times.
+function plot(id, flat, ago, span, colors, minRange, withNorm) {
+  const c = $(id), dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth * dpr, h = c.clientHeight * dpr;
+  if (c.width !== w) c.width = w;
+  if (c.height !== h) c.height = h;
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, w, h);
+  const n = ago.length;
+  if (n < 2) return null;
+  const series = [[], [], []];
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) series[k].push(flat[i * 3 + k]);
+  if (withNorm) series.push(series[0].map((x, i) => Math.hypot(x, series[1][i], series[2][i])));
+  let lo = Infinity, hi = -Infinity;
+  series.forEach(s => s.forEach(v => { lo = Math.min(lo, v); hi = Math.max(hi, v); }));
+  if (hi - lo < minRange) { const m = (hi + lo) / 2; lo = m - minRange / 2; hi = m + minRange / 2; }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const X = a => w - (a / span) * w, Y = v => h - ((v - lo) / (hi - lo)) * h;
+  g.strokeStyle = '#262a33'; g.lineWidth = 1;
+  if (lo < 0 && hi > 0) { g.beginPath(); g.moveTo(0, Y(0)); g.lineTo(w, Y(0)); g.stroke(); }
+  for (let s = 1; s < span / 1000; s++) { g.beginPath(); g.moveTo(X(s * 1000), 0); g.lineTo(X(s * 1000), h); g.stroke(); }
+  // |a| first and wide, the axes over it: at rest ay and |a| overlap (gravity).
+  const order = series.length === 4 ? [3, 0, 1, 2] : [0, 1, 2];
+  order.forEach(k => {
+    const s = series[k];
+    g.strokeStyle = colors[k]; g.lineWidth = (k === 3 ? 3 : 1.2) * dpr; g.beginPath();
+    s.forEach((v, i) => { const x = X(ago[i]), y = Y(v); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    g.stroke();
+  });
+  return [lo + pad, hi - pad];
+}
+const axisColors = ['#ff6b6b', '#4cd97b', '#6aa8ff', '#ffb547'];
+let worn = true;
+function toggleWear() { cmd('/wear ' + (worn ? 'off' : 'on')); }
+function imu(m) {
+  if (!m) return;
+  worn = m.worn;
+  $('wear').textContent = m.worn ? '戴着' : '摘下';
+  $('wearChip').className = 'chip ' + (m.worn ? 'on' : 'warn');
+  $('wearBtn').textContent = m.worn ? '摘下' : '戴上';
+  $('ambient').textContent = m.ambient;
+  const fresh = m.sound_ago >= 0 && m.sound_ago < 5000;
+  $('sound').textContent = m.sound_ago >= 0 ? m.sound + ' · ' + (m.sound_ago / 1000).toFixed(0) + ' s 前' : '–';
+  $('soundChip').className = 'chip ' + (fresh ? 'warn' : '');
+  $('hRate').textContent = m.head_rate.toFixed(2) + ' rad/s' + (m.head_rate > 1 ? ' · 模糊' : '');
+  $('hStill').textContent = (m.still_ms / 1000).toFixed(1) + ' s';
+  $('hPitch').textContent = m.pitch.toFixed(0) + '°';
+  $('hCount').textContent = m.blurred + ' / ' + m.gazes;
+  $('imuAct').textContent = m.zh + (m.conf ? ' · ' + m.conf + '%' : '');
+  $('imuChip').className = 'chip ' + (m.activity === 'unknown' ? '' : 'on');
+  $('imuGps').textContent = m.gps >= 0 ? m.gps.toFixed(0) + ' km/h' : '–';
+  $('fVar').textContent = m.var.toFixed(2);
+  $('fVib').textContent = m.vib.toFixed(2);
+  $('fPer').textContent = m.per.toFixed(2);
+  $('fCad').textContent = m.per > 0.5 ? m.cad.toFixed(1) + ' Hz' : '–';
+  const ra = plot('imuAcc', m.a, m.t, m.span, axisColors, 4, true);
+  const rg = plot('imuGyro', m.g, m.t, m.span, axisColors, 0.2, false);
+  if (ra) $('accRange').textContent = '加速度 ' + ra[0].toFixed(1) + '…' + ra[1].toFixed(1) + ' m/s² · 最近 4 s';
+  if (rg) $('gyroRange').textContent = '角速度 ' + rg[0].toFixed(2) + '…' + rg[1].toFixed(2) + ' rad/s';
+}
+
 const socNames = { off: '关机', booting: '启动中', active: '清醒', sleeping: '休眠' };
 function status(s) {
   simNow = s.t;
@@ -278,6 +389,7 @@ function status(s) {
     ['MCU 能耗', s.rails.mcu.toFixed(3) + ' mWh'], ['相机能耗', s.rails.camera.toFixed(3) + ' mWh'],
     ['SoC 能耗', s.rails.soc.toFixed(3) + ' mWh'], ['无线能耗', s.rails.radio.toFixed(3) + ' mWh'],
   ];
+  imu(s.imu);
   $('stats').innerHTML = '';
   rows.forEach(([k, v]) => {
     const a = document.createElement('span'); a.textContent = k;

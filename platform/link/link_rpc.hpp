@@ -165,6 +165,9 @@ std::string soc_event_frame(const AgentEvent& event);
 std::string soc_response_frame(const AgentResponse& response);
 std::string soc_status_frame(const char* state, int battery_percent, const std::string& detail);
 std::string soc_input_frame(const char* kind, const std::string& text);
+// An action the wearer confirmed on the glasses for the phone to carry out:
+// kind "pay" (open the payment app with the code) or "open_link".
+std::string soc_action_frame(const char* kind, const std::string& payload);
 // A soc_input frame as an event for the SoC's queue (id/timestamp unset).
 bool read_soc_input(const std::string& frame, AgentEvent& event, std::string& error);
 

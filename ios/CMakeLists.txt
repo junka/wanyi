@@ -45,11 +45,13 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/link_endpoint.cpp
     ${AGENT_ROOT}/platform/link/link_rpc.cpp
     ${AGENT_ROOT}/platform/link/pairing_store.cpp
+    ${AGENT_ROOT}/platform/link/phone_context.cpp
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
     ${AGENT_ROOT}/platform/apple/apple_model_router.mm
     ${AGENT_ROOT}/platform/apple/apple_messages_client.mm
     ${AGENT_ROOT}/platform/apple/apple_openai_inference.mm
     AgentBridge/AGTAgent.mm
+    AgentBridge/AGTPhoneSensors.mm
 )
 target_include_directories(agent_ios PUBLIC
     ${AGENT_ROOT}/include
@@ -100,6 +102,9 @@ target_link_libraries(WanyiAgent PRIVATE
     "-framework Security"
     "-framework AVFoundation"
     "-framework Speech"
+    "-framework CoreLocation"
+    "-framework CoreMotion"
+    "-framework MapKit"
 )
 set_target_properties(WanyiAgent PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist.in

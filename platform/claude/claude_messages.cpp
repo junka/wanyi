@@ -63,6 +63,8 @@ std::string build_user_content(const InferenceRequest& request) {
                    memory.recent.size());
     append_section(content, "Retrieved archive", memory.archive.c_str(),
                    memory.archive.size());
+    append_section(content, "Device context", request.device_context.c_str(),
+                   request.device_context.size());
     content += "User: ";
     content.append(request.event.text.c_str(), request.event.text.size());
     return content;

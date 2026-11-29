@@ -60,6 +60,7 @@ add_library(agent_link
     platform/link/link_endpoint.cpp
     platform/link/link_rpc.cpp
     platform/link/pairing_store.cpp
+    platform/link/phone_context.cpp
 )
 target_include_directories(agent_link PUBLIC platform/link)
 target_link_libraries(agent_link PUBLIC agent_llm Threads::Threads)
@@ -141,9 +142,11 @@ endif()
 # app API and sample apps; the phone link and cloud models as backends.
 if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     add_library(glasses_sim
+        sim/glasses/actions.cpp
         sim/glasses/camera.cpp
         sim/glasses/frame_source.cpp
         sim/glasses/glasses_simulator.cpp
+        sim/glasses/imu.cpp
         sim/glasses/ipc.cpp
         sim/glasses/jpeg.cpp
         sim/glasses/llama_server.cpp
@@ -151,9 +154,11 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/models.cpp
         sim/glasses/ocr.cpp
         sim/glasses/person_detector.cpp
+        sim/glasses/phone_sim.cpp
         sim/glasses/power.cpp
         sim/glasses/sample_apps.cpp
         sim/glasses/scenario.cpp
+        sim/glasses/scene_taxonomy.cpp
         sim/glasses/sim_types.cpp
         sim/glasses/soc_node.cpp
         sim/glasses/tiered_inference.cpp
@@ -168,6 +173,16 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     endif()
     target_link_libraries(glasses_sim PUBLIC agent_link agent_linux)
     # Optional real MCU model on the host (ST model zoo ONNX via ONNX Runtime).
+    # Optional QR decoding on the SoC (zxing-cpp, Apache-2.0).
+    option(AGENT_WITH_ZXING "Decode QR codes in the glasses simulator" ON)
+    if(AGENT_WITH_ZXING)
+        find_package(ZXing CONFIG QUIET)
+        if(TARGET ZXing::ZXing)
+            target_link_libraries(glasses_sim PRIVATE ZXing::ZXing)
+            target_compile_definitions(glasses_sim PRIVATE AGENT_HAVE_ZXING=1)
+            message(STATUS "glasses simulator: QR decoding with zxing-cpp")
+        endif()
+    endif()
     option(AGENT_WITH_ONNXRUNTIME "Run real tiny models in the glasses simulator" ON)
     if(AGENT_WITH_ONNXRUNTIME)
         find_package(onnxruntime CONFIG QUIET)
@@ -255,6 +270,7 @@ if(AGENT_BUILD_TESTS AND APPLE AND TARGET agent_sqlite)
     add_executable(apple_bridge_tests
         ios/Tests/bridge_tests.mm
         ios/AgentBridge/AGTAgent.mm
+        ios/AgentBridge/AGTPhoneSensors.mm
         platform/apple/apple_claude_inference.mm
         platform/apple/apple_model_router.mm
         platform/apple/apple_messages_client.mm

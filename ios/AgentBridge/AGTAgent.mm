@@ -1,4 +1,5 @@
 #import "AGTAgent.h"
+#import "AGTPhoneSensors.h"
 
 #include "agent/agent_core.hpp"
 #include "apple_claude_inference.hpp"
@@ -11,6 +12,7 @@
 #include "link_rpc.hpp"
 #include "linux_adapters.hpp"
 #include "pairing_store.hpp"
+#include "phone_context.hpp"
 #include "sqlite_store.hpp"
 
 #import <TargetConditionals.h>
@@ -397,6 +399,10 @@ public:
             {"echo", "Echo the given text back on the device screen.",
              "The exact text to echo.", false},
             {"sensor_alert", "Raise a sensor alert on the device.", "The sensor reading.", true},
+            {agent::link::kPhoneSensorsTool,
+             "Read the phone's sensors: the user's place, motion (walk/cycle/drive, speed, heading), "
+             "altitude change, time.",
+             "place | motion | altitude | time | coords | all", false},
         };
         for (const Entry& entry : kTools) {
             ToolDescriptor& tool = catalog.items[catalog.count];
@@ -502,6 +508,14 @@ private:
                 result = "alert: " + args;
                 return true;
             }
+            if (request.name.equals(agent::link::kPhoneSensorsTool)) {
+                agent::link::PhoneSnapshot snapshot;
+                agent::apple::shared_phone_sensors().read(snapshot);
+                unsigned fields = agent::link::parse_phone_fields(args);
+                result = agent::link::format_phone_block(snapshot, fields != 0 ? fields : agent::link::kPhoneAll);
+                if (result.empty()) result = "no phone sensor data yet";
+                return true;
+            }
             return false;
         }
     }
@@ -566,6 +580,9 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     std::unique_ptr<link::LinkEndpoint> link;
     std::unique_ptr<link::LinkBrowser> browser;
     std::unique_ptr<IInferenceEngine> serve_engine;
+    // In front of serve_engine: adds the phone's sensors to the glasses'
+    // requests by scene and answers phone_sensors on the phone.
+    std::unique_ptr<link::PhoneContextEngine> serve_context;
     std::unique_ptr<ITaskRouter> serve_router;
     std::function<std::string()> serve_error;
     std::unique_ptr<link::LinkService> service;
@@ -1049,8 +1066,15 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         engine->link_fixed_host = link_config.host;
         engine->link_port = link_config.port;
         engine->link = std::make_unique<agent::link::LinkEndpoint>(link_config);
+        engine->serve_context = std::make_unique<agent::link::PhoneContextEngine>(
+            *engine->serve_engine, agent::apple::shared_phone_sensors(),
+            [](const std::string& note) { NSLog(@"[phone-context] %@", AGTString(note.c_str())); });
+        // Start the sensors with the link, so the first request already has a
+        // place (iOS asks for permission now, not mid-request).
+        agent::link::PhoneSnapshot warmup;
+        agent::apple::shared_phone_sensors().read(warmup);
         engine->service = std::make_unique<agent::link::LinkService>(
-            *engine->link, *engine->serve_router, *engine->serve_engine, engine->serve_error);
+            *engine->link, *engine->serve_router, *engine->serve_context, engine->serve_error);
     }
 
     engine->rules.configure(MakeSensorRuleConfig(_configuration.sensorRules));
@@ -1062,6 +1086,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
                        _configuration.confirmClipboard ? ToolVerdict::ask : ToolVerdict::allow);
     engine->policy.set("echo", ToolVerdict::allow);
     engine->policy.set("sensor_alert", ToolVerdict::allow);
+    engine->policy.set(agent::link::kPhoneSensorsTool, ToolVerdict::allow);
     engine->policy.set(agent::kRememberFactTool, ToolVerdict::allow);
     engine->policy.set(agent::kInvalidateFactTool, ToolVerdict::allow);
 

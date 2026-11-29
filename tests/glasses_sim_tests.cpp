@@ -3,14 +3,17 @@
 // the IPC link and the scenario parser. No network: the phone and the cloud
 // are stub engines with an on/off switch.
 
+#include "actions.hpp"
 #include "frame_source.hpp"
 #include "glasses_simulator.hpp"
+#include "imu.hpp"
 #include "jpeg.hpp"
 #include "linux_adapters.hpp"
 #include "llama_server.hpp"
 #include "ocr.hpp"
 #include "person_detector.hpp"
 #include "sample_apps.hpp"
+#include "scene_taxonomy.hpp"
 #include "viewer.hpp"
 #include "vlm_prompts.hpp"
 
@@ -689,6 +692,356 @@ public:
     RequestId next_ = 0;
 };
 
+// Answers the taxonomy's questions like the VLM would (JSON), then the task.
+class TaxonomyEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        asked.emplace_back(request.event.text.c_str());
+        id = ++next_;
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        if (id != next_) return PollStatus::failed;
+        const std::string& q = asked.back();
+        decision = AgentDecision{};
+        decision.text.assign(q.find("[分类] 大类") == 0            ? R"({"domain":"outdoor"})"
+                             : q.find("[分类] 小类 outdoor") == 0 ? R"({"kind":"nature"})"
+                                                                   : "一片安静的树林");
+        return PollStatus::ready;
+    }
+    std::vector<std::string> asked;
+    RequestId next_ = 0;
+};
+
+// Feeds an IMU script to a classifier, as the MCU does; returns the activity
+// after the given time and whether a fall was seen.
+Activity classify_for(const ImuScript& script, SimTime until, bool* fell = nullptr) {
+    ImuSimulator imu(script, 3);
+    MotionClassifier classifier(script.rate_hz);
+    std::vector<ImuSample> samples;
+    bool fall = false;
+    for (SimTime t = 0; t <= until; t += 10) {
+        samples.clear();
+        imu.samples_until(t, samples);
+        for (const ImuSample& x : samples) classifier.push(x);
+        fall = classifier.take_fall() || fall;
+        classifier.update(t);
+    }
+    if (fell != nullptr) *fell = fall;
+    return classifier.state().activity;
+}
+
+bool test_imu() {
+    bool ok = true;
+    const std::pair<Activity, const char*> modes[] = {
+        {Activity::still, "still"}, {Activity::walking, "walk"}, {Activity::running, "run"},
+        {Activity::riding, "ride"}, {Activity::in_vehicle, "vehicle"}};
+    for (const auto& m : modes) {
+        ImuScript script;
+        script.segments.push_back({0, 20000, m.first});
+        bool fell = true;
+        const Activity got = classify_for(script, 12000, &fell);
+        if (!expect(got == m.first && !fell, m.second)) {
+            std::cerr << "  got " << activity_id(got) << "\n";
+            ok = false;
+        }
+    }
+    ImuScript falling;
+    falling.segments.push_back({0, 20000, Activity::walking});
+    falling.falls.push_back(5000);
+    bool fell = false;
+    classify_for(falling, 6000, &fell);
+    ok = expect(fell, "a fall: free fall, then an impact") && ok;
+
+    ImuScript parsed;
+    std::string error;
+    ok = expect(parse_imu_json(R"({"rate_hz":50,
+        "segments":[{"t":0,"until":10,"mode":"walk"},{"t":10,"until":30,"mode":"ride","speed_kmh":18}],
+        "samples":[[0.02,0.1,9.9,0.2,0,0,0]],
+        "gps":[{"t":30,"speed_kmh":0}], "falls":[{"t":25}]})", parsed, error) &&
+                    parsed.segments.size() == 2 && parsed.segments[1].mode == Activity::riding &&
+                    parsed.gps.size() == 2 && parsed.falls.size() == 1 && parsed.samples.size() == 1,
+                "IMU JSON: segments, raw samples, GPS, falls") && ok;
+    ImuSimulator imu(parsed, 1);
+    std::vector<ImuSample> got;
+    imu.samples_until(40, got);
+    ok = expect(got.size() == 3 && std::fabs(got[1].ay - 9.9f) < 1e-4f && got[1].t == 20,
+                "a recorded sample replaces the synthesized one at its time") && ok;
+    ok = expect(imu.gps_speed(15000) == 18.0f && imu.gps_speed(31000) == 0.0f && imu.gps_speed(5000) < 0,
+                "GPS speed from segments and fixes") && ok;
+    ok = expect(!parse_imu_json(R"({"segments":[{"t":0,"mode":"fly"}]})", parsed, error) &&
+                    error.find("fly") != std::string::npos,
+                "an unknown mode is an error") && ok;
+    ok = expect(refine_activity(Activity::riding, 50) == Activity::in_vehicle &&
+                    refine_activity(Activity::riding, 18) == Activity::riding &&
+                    refine_activity(Activity::still, 60) == Activity::in_vehicle &&
+                    refine_activity(Activity::walking, 18) == Activity::riding &&
+                    refine_activity(Activity::walking, 5) == Activity::walking,
+                "GPS speed refines the MCU's activity on the SoC") && ok;
+
+    IpcMessage m;
+    m.type = IpcType::motion;
+    m.trigger.motion = Activity::riding;
+    m.trigger.score = 80;
+    std::uint8_t buf[kIpcMaxFrame];
+    const std::size_t n = encode_ipc(m, buf, sizeof(buf));
+    IpcMessage back;
+    ok = expect(n > 0 && decode_ipc(buf, n, back) && back.type == IpcType::motion &&
+                    back.trigger.motion == Activity::riding && back.trigger.score == 80,
+                "the activity crosses the IPC link") && ok;
+    return ok;
+}
+
+// Riding (IMU) and a tap on a frame with nothing detected: the rules place it
+// without asking the VLM. A fall from the IMU reaches the fall responder.
+bool test_imu_in_simulator() {
+    TaxonomyEngine engine;
+    SocBackends backends;
+    backends.local_model = &engine;
+    backends.local_timing.target = {0, 1000, 1000, 20};
+    linux_port::StubInferenceEngine phone;
+    backends.phone = &phone;
+    backends.phone_up = [] { return true; };
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    std::string log;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, [&log](SimTime, const char*, const std::string& t) { log += t + "\n"; });
+    apps.install(sim);
+    ImuScript script;
+    script.segments.push_back({0, 30000, Activity::riding});
+    script.gps.push_back({0, 18});
+    sim.set_imu(script);
+    std::string error;
+    sim.start(error);
+    sim.run_until(8000);
+    bool ok = expect(sim.mcu_motion().activity == Activity::riding, "the MCU sees riding");
+    sim.tap();
+    sim.run_until(14000);
+    ok = expect(log.find("出行 › 骑行") != std::string::npos && log.find("18 km/h") != std::string::npos,
+                "the tap is placed as traffic › riding, with the phone's speed") && ok;
+    ok = expect(engine.asked.size() == 1 && engine.asked[0].find("[场景]") == 0,
+                "no classification questions: the IMU settled it") && ok;
+    Scenario s;
+    parse_scenario("1s motion walk\n+4s imu_fall\n+6s end\n", s, error);  // from now (14 s)
+    sim.play(s);
+    sim.run_until(26000);
+    ok = expect(log.find("判定跌倒") != std::string::npos && log.find("正在通知紧急联系人") != std::string::npos,
+                "an IMU fall reaches the fall responder") && ok;
+    return ok;
+}
+
+// A simulator with the sample apps, an IMU timeline and a log.
+struct SensorRig {
+    linux_port::StubInferenceEngine phone;
+    TaxonomyEngine vlm;
+    std::string log;
+    SampleApps apps = SampleApps::create();
+    std::unique_ptr<GlassesSimulator> sim;
+    explicit SensorRig(bool with_vlm = false) {
+        SocBackends backends;
+        backends.phone = &phone;
+        backends.phone_up = [] { return true; };
+        if (with_vlm) {
+            backends.local_model = &vlm;
+            backends.local_timing.target = {0, 1000, 1000, 20};
+        }
+        GlassesConfig config;
+        config.camera.width = 160;
+        config.camera.height = 90;
+        config.lockstep = true;
+        sim = std::make_unique<GlassesSimulator>(
+            config, backends, [this](SimTime t, const char* tag, const std::string& text) {
+                log += std::to_string(t) + " [" + tag + "] " + text + "\n";
+            });
+        apps.install(*sim);
+        sim->set_imu(ImuScript{});
+        std::string error;
+        sim->start(error);
+    }
+    void play(const char* script) {
+        Scenario s;
+        std::string error;
+        parse_scenario(script, s, error);
+        sim->play(s);
+    }
+    bool shown(const char* needle) const {
+        for (const ShownLine& line : sim->display().lines()) {
+            if (line.text.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    }
+    bool logged(const char* needle) const { return log.find(needle) != std::string::npos; }
+};
+
+bool test_wear_detection() {
+    SensorRig rig;
+    rig.play("1s wear off\n+1s scene person 张三\n+1s imu_fall\n+6s wear on\n+8s end\n");
+    rig.sim->run_until(9500);
+    const std::uint32_t frames_off = rig.sim->camera().mcu_frames();
+    bool ok = expect(rig.logged("佩戴检测：摘下") && rig.sim->mcu().stats().triggers == 0,
+                     "taken off: no perception triggers even with someone in view");
+    ok = expect(!rig.logged("判定跌倒") && !rig.shown("检测到跌倒"),
+                "a dropped pair of glasses is not a fall") && ok;
+    rig.sim->run_until(9800);
+    ok = expect(rig.sim->camera().mcu_frames() == frames_off, "the camera is off while not worn") && ok;
+    rig.sim->run_until(18000);
+    ok = expect(rig.logged("佩戴检测：戴上") && rig.sim->camera().mcu_frames() > frames_off &&
+                    rig.sim->mcu().stats().triggers > 0,
+                "put back on: the camera and perception resume") && ok;
+    return ok;
+}
+
+bool test_sound_events() {
+    SensorRig rig;
+    rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
+    rig.sim->run_until(5000);
+    bool ok = expect(rig.shown("⚠ 左后方喇叭") && rig.sim->mcu().haptics() >= 1,
+                     "a horn: the MCU warns at once, with the direction");
+    ok = expect(rig.logged("注意，左后方有喇叭声"), "the SoC says where it came from") && ok;
+    rig.sim->run_until(10000);
+    ok = expect(!rig.shown("警笛") && rig.sim->mcu().stats().sounds == 1, "not worn: sounds are ignored") && ok;
+
+    SceneResult scene;
+    scene.ambient = Ambient::restaurant;
+    ok = expect(classify_scene(scene).kind == SceneKind::dining, "restaurant noise: commerce › dining") && ok;
+    scene.ambient = Ambient::vehicle_cabin;
+    ok = expect(classify_scene(scene).kind == SceneKind::in_vehicle, "cabin noise: traffic › in_vehicle") && ok;
+    scene.ambient = Ambient::street;
+    const ScenePath p = classify_scene(scene);
+    ok = expect(p.domain == SceneDomain::traffic && p.next == ScenePath::Next::vlm_kind,
+                "street noise: the domain is known, only the kind is asked") && ok;
+
+    SensorRig vlm(true);
+    vlm.play("1s ambient street\n+1s tap\n+8s end\n");
+    vlm.sim->run_until(9000);
+    ok = expect(!vlm.vlm.asked.empty() && vlm.vlm.asked[0] == "[分类] 小类 traffic",
+                "with street noise the VLM is asked only the kind") && ok;
+    return ok;
+}
+
+bool test_gyro_uses() {
+    SensorRig rig;
+    // Awake first, then a quick head turn with a tap in the middle of it.
+    rig.play("500ms tap\n+2200ms head turn left\n+250ms tap\n+3s end\n");  // turn 2.7-3.3 s
+    rig.sim->run_until(7000);
+    bool ok = expect(rig.sim->mcu().stats().blurred > 0 || rig.logged("模糊帧"),
+                     "frames during a fast head turn are recognized as blurred");
+    ok = expect(rig.logged("跳过") && rig.logged("模糊帧"), "the SoC waits for or picks the steadiest frame") && ok;
+
+    SensorRig reader;
+    reader.play("1s scene text Exit\n+1s head dwell 30 4\n+6s end\n");
+    reader.sim->run_until(9000);
+    ok = expect(reader.logged("判定在看东西") && reader.logged("动作 translate"),
+                "looking down at text for 2 s: the SoC reads (here: translates) it") && ok;
+    SensorRig idle;
+    idle.play("1s head dwell 30 4\n+6s end\n");
+    idle.sim->run_until(9000);
+    ok = expect(idle.logged("判定在看东西") && idle.logged("不打扰"),
+                "looking at nothing readable: quiet") && ok;
+    return ok;
+}
+
+bool test_scene_taxonomy() {
+    SceneResult s;
+    ScenePath p = classify_scene(s);
+    bool ok = expect(p.domain == SceneDomain::unknown && p.next == ScenePath::Next::vlm_domain,
+                     "no evidence: ask the VLM for the domain");
+    s.label = Label::hazard;
+    p = classify_scene(s);
+    ok = expect(p.kind == SceneKind::vehicle_near && p.confidence == 100 && p.next == ScenePath::Next::done,
+                "a close vehicle is decided by the detector rule") && ok;
+    s = SceneResult{};
+    s.qr = "wxp://f2f0abc";
+    ok = expect(classify_scene(s).kind == SceneKind::pay_code, "a payment code: commerce › pay_code") && ok;
+    s = SceneResult{};
+    s.text = "牛肉面 18元";
+    ok = expect(classify_scene(s).kind == SceneKind::menu_price, "a price: commerce › menu_price") && ok;
+    s = SceneResult{};
+    s.text = "PLEASE DO NOT TOUCH";
+    ok = expect(classify_scene(s).path() == "阅读 › 外文", "foreign text: reading › foreign_text") && ok;
+    s = SceneResult{};
+    s.objects = {{9, 1, 120}, {2, 3, 200}};
+    ok = expect(classify_scene(s).kind == SceneKind::crossing, "a traffic light: traffic › crossing") && ok;
+    s = SceneResult{};
+    s.ego_visible = true;
+    ok = expect(classify_scene(s).kind == SceneKind::riding, "handlebar in view: traffic › riding") && ok;
+    s = SceneResult{};
+    s.objects = {{0, 1, 620}};
+    ok = expect(classify_scene(s).kind == SceneKind::face_to_face, "one person close: social") && ok;
+    s.objects = {{0, 2, 150}};
+    p = classify_scene(s);
+    ok = expect(p.confidence < kSceneSureConfidence && p.next == ScenePath::Next::vlm_domain,
+                "people far away: unsure, refine") && ok;
+    p = classify_scene(s, SceneDomain::traffic);
+    ok = expect(p.kind == SceneKind::street && p.kind_source == SceneSource::rules,
+                "the VLM's domain, then the kind by rule within it") && ok;
+
+    SceneResult none;
+    p = classify_scene(none, SceneDomain::outdoor);
+    ok = expect(p.next == ScenePath::Next::vlm_kind, "no rule for the kind: ask the VLM") && ok;
+    p = classify_scene(none, SceneDomain::outdoor, SceneKind::nature);
+    ok = expect(p.path() == "户外 › 自然" && p.kind_source == SceneSource::vlm, "the VLM's kind") && ok;
+    p = classify_scene(none, SceneDomain::traffic, SceneKind::vehicle_near);
+    ok = expect(p.kind != SceneKind::vehicle_near, "the VLM cannot declare a hazard") && ok;
+    p = classify_scene(none, SceneDomain::commerce, SceneKind::menu_price);
+    ok = expect(p.kind == SceneKind::menu_price && action_for(p, none).action == GlassesAction::describe,
+                "a VLM label without OCR text cannot read anything: describe") && ok;
+    s = SceneResult{};
+    s.label = Label::hazard;
+    p = classify_scene(s, SceneDomain::outdoor, SceneKind::nature);
+    ok = expect(p.kind == SceneKind::vehicle_near, "sure rules beat the VLM") && ok;
+
+    ok = expect(domain_schema().find("\"traffic\"") != std::string::npos &&
+                    kind_schema(SceneDomain::commerce).find("pay_code") == std::string::npos &&
+                    kind_schema(SceneDomain::commerce).find("menu_price") != std::string::npos,
+                "schemas list only what the VLM may choose") && ok;
+    ok = expect(json_enum_value(R"({ "domain": "indoor" })", "domain") == "indoor", "JSON enum value") && ok;
+    const VlmPlan d = plan_vlm("[分类] 大类");
+    const VlmPlan k1 = plan_vlm("[分类] 小类 traffic");
+    const VlmPlan k2 = plan_vlm("[分类] 小类 indoor");
+    ok = expect(d.task == VlmTask::classify_domain && !d.schema.empty() && k1.task == VlmTask::classify_kind &&
+                    k1.template_id != k2.template_id && k1.template_id != d.template_id &&
+                    k1.after.find("riding") != std::string::npos,
+                "classification plans: fixed prompt per level and domain, with a schema") && ok;
+    return ok;
+}
+
+// A tap the rules cannot place: the VLM is asked the domain, then the kind,
+// then describes; all on the frame of the tap, so the image is computed once.
+bool test_scene_refinement() {
+    TaxonomyEngine engine;
+    SocBackends backends;
+    backends.local_model = &engine;
+    backends.local_timing.target = {0, 1000, 1000, 20};
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    std::string log;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, [&log](SimTime, const char*, const std::string& t) { log += t + "\n"; });
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    sim.tap();
+    sim.run_until(12000);
+    bool ok = expect(engine.asked.size() == 3 && engine.asked[0] == "[分类] 大类" &&
+                         engine.asked[1] == "[分类] 小类 outdoor" && engine.asked[2].find("[场景]") == 0,
+                     "domain, then kind, then the task");
+    ok = expect(log.find("场景：户外 › 自然（图文模型）") != std::string::npos, "the path is logged") && ok;
+    bool shown = false;
+    for (const ShownLine& line : sim.display().lines()) shown = shown || line.text == "一片安静的树林";
+    ok = expect(shown, "only the final answer is shown, not the JSON") && ok;
+    const VlmCacheModel& cache = sim.soc().inference().vlm_cache();
+    ok = expect(cache.requests() == 3 && cache.vit_runs() == 1 &&
+                    cache.cached_tokens() == 73 + (73 + 259) + (73 + 259),
+                "one frame for all three steps: ViT once, the image's KV reused twice") && ok;
+    return ok;
+}
+
 // The SoC model server fails cleanly (no orphan process, a clear error)
 // when its files are missing or the binary exits right away.
 bool test_llama_server_failures() {
@@ -718,32 +1071,175 @@ bool test_llama_server_failures() {
     return ok;
 }
 
+bool test_action_rules() {
+    bool ok = expect(classify_qr("wxp://f2f0abc") == QrKind::payment &&
+                         classify_qr("https://qr.alipay.com/fkx1") == QrKind::payment &&
+                         classify_qr("https://example.com/menu") == QrKind::link &&
+                         classify_qr("WIFI:S:cafe;;") == QrKind::other,
+                     "payment codes by prefix, other URLs are links");
+    QrCode code{"https://qr.alipay.com/fkx1", QrKind::payment};
+    ok = expect(describe_qr(code) == "支付宝收款码", "payment codes are named by provider") && ok;
+    code = {"https://example.com/menu", QrKind::link};
+    ok = expect(describe_qr(code) == "example.com", "links show their host") && ok;
+    ok = expect(text_script("Exit") == TextScript::foreign &&
+                    text_script("PLEASE DO NOT TOUCH") == TextScript::foreign &&
+                    text_script("非常口 ですか") == TextScript::foreign &&
+                    text_script("출구") == TextScript::foreign &&
+                    text_script("南京东路") == TextScript::chinese &&
+                    text_script("STORY；大民") == TextScript::brand,
+                "scripts: Latin alone or kana/hangul translate; a brand among Chinese does not") && ok;
+    ok = expect(intent_of("扫一下") == GlassesAction::scan_pay &&
+                    intent_of("帮我翻译") == GlassesAction::translate &&
+                    intent_of("上面写的什么") == GlassesAction::read_text &&
+                    intent_of("今天天气怎么样") == GlassesAction::none,
+                "intents from the user's words") && ok;
+
+    SceneResult scene;
+    ok = expect(decide_action(scene, "").action == GlassesAction::describe, "nothing in view: describe") && ok;
+    scene.text = "南京东路";
+    ok = expect(decide_action(scene, "").action == GlassesAction::read_text, "Chinese text: read") && ok;
+    scene.text = "PLEASE DO NOT TOUCH";
+    ok = expect(decide_action(scene, "").action == GlassesAction::translate, "foreign text: translate") && ok;
+    scene.qr = "wxp://f2f0abc";
+    ok = expect(decide_action(scene, "").action == GlassesAction::scan_pay, "a payment code beats text") && ok;
+    scene.label = Label::hazard;
+    scene.caption = "前方有车辆靠近";
+    ok = expect(decide_action(scene, "").action == GlassesAction::hazard_alert, "a hazard beats everything") && ok;
+    ok = expect(decide_action(scene, "翻译一下").action == GlassesAction::translate,
+                "the user's words come before the scene") && ok;
+    SceneResult empty;
+    ActionDecision d = decide_action(empty, "扫一下");
+    ok = expect(d.action == GlassesAction::none && !d.missing.empty(), "no code in view: say so") && ok;
+    d = decide_action(empty, "这段英文是什么意思");
+    ok = expect(d.action == GlassesAction::none && d.missing.empty(),
+                "no text in view: the agent answers the question") && ok;
+    ok = expect(decide_action(empty, "今天天气怎么样").action == GlassesAction::none,
+                "a plain question is not an action") && ok;
+    return ok;
+}
+
+// A frame source showing a QR code on a white card.
+class QrSource final : public IFrameSource {
+public:
+    explicit QrSource(const std::string& text) { render_qr(text, 4, qr_, size_); }
+    int width() const override { return 320; }
+    int height() const override { return 240; }
+    bool next(const SceneTruth&, std::uint32_t, std::vector<std::uint8_t>& rgb) override {
+        rgb.assign(320 * 240 * 3, 200);
+        const int ox = (320 - size_) / 2;
+        const int oy = (240 - size_) / 2;
+        for (int y = 0; y < size_; ++y) {
+            for (int x = 0; x < size_; ++x) {
+                const std::uint8_t v = qr_[static_cast<std::size_t>(y * size_ + x)];
+                std::uint8_t* px = &rgb[static_cast<std::size_t>(((oy + y) * 320 + ox + x) * 3)];
+                px[0] = px[1] = px[2] = v;
+            }
+        }
+        return true;
+    }
+
+private:
+    std::vector<std::uint8_t> qr_;
+    int size_ = 0;
+};
+
+// Tap on a payment code: shown, nothing sent; a second tap within the window
+// hands it to the phone; a late tap starts over.
+bool test_pay_flow() {
+    if (!qr_reader_available()) {
+        std::cout << "skip: pay flow (built without zxing-cpp)\n";
+        return true;
+    }
+    std::vector<std::uint8_t> luma;
+    int size = 0;
+    bool ok = expect(render_qr("wxp://f2f0test", 4, luma, size) && size > 0, "a QR code renders");
+    std::vector<std::uint8_t> rgb(static_cast<std::size_t>(size) * size * 3);
+    for (std::size_t i = 0; i < luma.size(); ++i) rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = luma[i];
+    const std::vector<QrCode> codes = read_qr(rgb.data(), size, size);
+    ok = expect(codes.size() == 1 && codes[0].text == "wxp://f2f0test" && codes[0].kind == QrKind::payment,
+                "the SoC decodes and classifies it") && ok;
+
+    linux_port::StubInferenceEngine phone;
+    std::vector<std::string> sent;
+    SocBackends backends;
+    backends.phone = &phone;
+    backends.phone_up = [] { return true; };
+    backends.mirror = [&sent](const std::string& frame) { sent.push_back(frame); };
+    GlassesConfig config;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    sim.camera_mut().set_source(std::make_unique<QrSource>("wxp://f2f0test"));
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    const auto handed_off = [&sent] {
+        for (const std::string& f : sent) {
+            if (f.find("\"soc_action\"") != std::string::npos && f.find("\"pay\"") != std::string::npos &&
+                f.find("wxp://f2f0test") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto shown = [&sim](const char* needle) {
+        for (const ShownLine& line : sim.display().lines()) {
+            if (line.text.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    sim.tap();
+    sim.run_until(3000);
+    ok = expect(shown("微信收款码，再轻触确认付款") && !handed_off(),
+                "the first tap only shows the code and asks to confirm") && ok;
+    sim.tap();
+    sim.run_until(5000);
+    ok = expect(handed_off() && shown("已发到手机"), "a second tap hands the code to the phone") && ok;
+
+    sent.clear();
+    sim.tap();
+    sim.run_until(8000);
+    sim.run_until(17000);  // past the 8 s window
+    sim.tap();
+    sim.run_until(20000);
+    ok = expect(!handed_off(), "a tap after the window starts over instead of paying") && ok;
+    return ok;
+}
+
 bool test_vlm_prompts_and_cache() {
     VlmPlan p = plan_vlm("[场景] 我看到了什么？");
-    bool ok = expect(p.task == VlmTask::describe && p.after.empty(), "a scene trigger describes");
+    bool ok = expect(p.task == VlmTask::describe && p.question_tokens == 0, "a scene trigger describes");
     p = plan_vlm("[语音] 前面有人吗");
-    ok = expect(p.task == VlmTask::ask && p.after == "问题：前面有人吗" && p.question_tokens == 7,
-                "a question goes after the image, without its source tag") && ok;
+    ok = expect(p.task == VlmTask::ask && p.after.find("问题：前面有人吗") != std::string::npos &&
+                    p.after.find("【回答】") == 0 && p.question_tokens == 8,
+                "the task text then the question, without the source tag") && ok;
     ok = expect(plan_vlm("那辆车在靠近吗").task == VlmTask::motion, "movement compares two frames") && ok;
+    ok = expect(plan_vlm("自动门在哪").task == VlmTask::ask, "\"自动\" is not a question about motion") && ok;
+    p = plan_vlm("[翻译] PLEASE DO NOT TOUCH");
+    ok = expect(p.task == VlmTask::translate &&
+                    p.after.find("识别到的文字：PLEASE DO NOT TOUCH") != std::string::npos,
+                "translation carries the OCR text as a hint") && ok;
     ok = expect(std::string(vlm_system_prompt()).find("简体中文") != std::string::npos,
                 "one fixed system prompt") && ok;
 
     VlmCacheModel cache({0, 1000, 1000, 20});
     VlmCost c = cache.admit(VlmTask::ask, {10}, 7);
-    ok = expect(c.prompt_tokens == 352 && c.cached_tokens == 81 && c.vit_runs == 1 && c.ttft_ms == 1271,
-                "cold frame: system + template from the snapshot, ViT and the rest computed") && ok;
+    ok = expect(c.prompt_tokens == 353 && c.cached_tokens == 73 && c.vit_runs == 1 && c.ttft_ms == 1280,
+                "cold frame: the system prompt from the snapshot, ViT and the rest computed") && ok;
     c = cache.admit(VlmTask::ask, {10}, 4);
-    ok = expect(c.cached_tokens == 81 + 259 && c.vit_runs == 0 && c.ttft_ms == 9,
-                "same frame, new question: only the question and tail are new") && ok;
+    ok = expect(c.cached_tokens == 73 + 259 + 9 && c.vit_runs == 0 && c.ttft_ms == 9,
+                "same frame, same task, new question: only the question and tail are new") && ok;
+    c = cache.admit(VlmTask::describe, {10}, 0);
+    ok = expect(c.cached_tokens == 73 + 259 && c.vit_runs == 0 && c.ttft_ms == 20,
+                "same frame, another task: the image's KV is reused (images come first)") && ok;
     c = cache.admit(VlmTask::describe, {11}, 0);
-    ok = expect(c.cached_tokens == 87 && c.vit_runs == 1, "another task reuses its own snapshot") && ok;
+    ok = expect(c.cached_tokens == 73 && c.vit_runs == 1, "a new frame: ViT and its KV again") && ok;
     ok = expect(cache.encode(20) == 1000 && cache.encode(20) == 0, "watch mode encodes a frame once") && ok;
     c = cache.admit(VlmTask::motion, {20, 21}, 0);
-    ok = expect(c.cached_tokens == 116 && c.vit_hits == 1 && c.vit_runs == 1 && c.ttft_ms == 1000 + 523,
+    ok = expect(c.cached_tokens == 73 && c.vit_hits == 1 && c.vit_runs == 1 && c.ttft_ms == 1000 + 567,
                 "motion: the frame of a second ago skips ViT, its KV is still computed") && ok;
     ok = expect(!cache.vit_cached(10) && cache.vit_cached(20) && cache.vit_cached(21),
                 "the ViT cache keeps the two newest frames") && ok;
-    ok = expect(cache.snapshot_bytes() == 284u * 114688u, "three fp16 prefix snapshots, ~31 MiB") && ok;
+    ok = expect(cache.snapshot_bytes() == 73u * 114688u, "one fp16 snapshot of the system prompt, ~8 MiB") && ok;
     return ok;
 }
 
@@ -772,13 +1268,13 @@ bool test_local_model_tier() {
     ok = expect(sim.soc().inference().count(Escalation::local) == 1 && spoken_at > 0,
                 "a general question stays on the SoC's real model") && ok;
     // Wake (cold boot 900 ms) + ASR 300 ms, then the first token: ViT
-    // 1000 ms + 271 new prompt tokens at 1000/s (system and template come
-    // from the boot snapshot), then 7 reply tokens at 10/s: 1971 ms of NPU.
+    // 1000 ms + 281 new prompt tokens at 1000/s (the system prompt comes
+    // from the boot snapshot), then 7 reply tokens at 10/s: 1981 ms of NPU.
     const VlmCacheModel& cache = sim.soc().inference().vlm_cache();
-    ok = expect(cache.requests() == 1 && cache.prompt_tokens() == 352 && cache.cached_tokens() == 81,
-                "the request is costed as system + template + one frame + question") && ok;
-    ok = expect(sim.soc().inference().npu_ms() == 1971, "NPU time follows the target timing") && ok;
-    ok = expect(spoken_at >= 900 + 300 + 1971 && spoken_at <= 900 + 300 + 1971 + 20,
+    ok = expect(cache.requests() == 1 && cache.prompt_tokens() == 354 && cache.cached_tokens() == 73,
+                "the request is costed as system + one frame + task + question") && ok;
+    ok = expect(sim.soc().inference().npu_ms() == 1981, "NPU time follows the target timing") && ok;
+    ok = expect(spoken_at >= 900 + 300 + 1981 && spoken_at <= 900 + 300 + 1981 + 20,
                 "the answer lands after the modeled latency, however slow the host was") && ok;
     ok = expect(engine.pending_.event.text.equals("前面有人吗"), "the model got the question") && ok;
     ok = expect(sim.soc().inference().cpu_ms() == 3 + 4, "CPU time stays small (3 ms + 0.5 ms/token)") && ok;
@@ -827,6 +1323,15 @@ int main() {
     ok = test_jpeg() && ok;
     ok = test_video_source() && ok;
     ok = test_viewer() && ok;
+    ok = test_action_rules() && ok;
+    ok = test_imu() && ok;
+    ok = test_imu_in_simulator() && ok;
+    ok = test_wear_detection() && ok;
+    ok = test_sound_events() && ok;
+    ok = test_gyro_uses() && ok;
+    ok = test_scene_taxonomy() && ok;
+    ok = test_scene_refinement() && ok;
+    ok = test_pay_flow() && ok;
     ok = test_vlm_prompts_and_cache() && ok;
     ok = test_local_model_tier() && ok;
     ok = test_llama_server_failures() && ok;

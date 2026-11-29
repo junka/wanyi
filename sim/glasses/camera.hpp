@@ -42,6 +42,14 @@ public:
     void set_observer(Observer observer) { observer_ = std::move(observer); }
     // The SoC powers its CSI receiver while awake.
     void set_soc_stream(bool on) { soc_stream_ = on; }
+    // The MCU powers the sensor down while the glasses are not worn: frames
+    // still pass (the world goes on, a video keeps playing) but reach neither
+    // receiver.
+    void set_powered(bool on) { powered_ = on; }
+    bool powered() const { return powered_; }
+    // Angular speed at capture (rad/s), from the IMU synchronized with the
+    // sensor (the same data electronic stabilization uses).
+    void set_gyro_probe(std::function<float()> probe) { gyro_probe_ = std::move(probe); }
     bool soc_stream() const { return soc_stream_; }
 
     void set_nn_size(int size) { config_.nn_size = size; }
@@ -69,6 +77,8 @@ private:
     Sink soc_sink_;
     Observer observer_;
     bool soc_stream_ = false;
+    bool powered_ = true;
+    std::function<float()> gyro_probe_;
     bool ended_ = false;
     SceneTruth truth_;
     std::uint32_t seq_ = 0;

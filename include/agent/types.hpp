@@ -290,6 +290,11 @@ struct InferenceRequest {
     // inference of a turn; the backend shows them to the model as its own
     // earlier calls and their results.
     ToolSteps steps;
+    // What the devices know about the moment, one "key: value" per line:
+    // the glasses' scene, activity and ambient sound when they delegate, the
+    // phone's sensors appended by the phone (docs/phone-context.md). Shown
+    // to the model as its own section; empty for most requests.
+    MemoryText device_context;
 };
 
 struct RemoteRequest {

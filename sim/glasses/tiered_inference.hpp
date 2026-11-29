@@ -45,6 +45,9 @@ public:
     // model for its task; the same frames the host model is sent.
     using VlmFrames = std::function<std::vector<std::uint32_t>(std::uint32_t event_id, VlmTask task)>;
     using CostNote = std::function<void(std::uint32_t event_id, const VlmCost& cost)>;
+    // What the glasses know about the moment, for requests they delegate
+    // (InferenceRequest::device_context: scene, motion, ambient sound).
+    using DeviceContext = std::function<std::string(std::uint32_t event_id)>;
 
     TieredInferenceEngine(ILocalLlm& local, Clock clock) : local_(local), clock_(std::move(clock)) {}
 
@@ -69,6 +72,7 @@ public:
     }
     void set_vlm_frames(VlmFrames frames) { vlm_frames_ = std::move(frames); }
     void set_cost_note(CostNote note) { cost_note_ = std::move(note); }
+    void set_device_context(DeviceContext context) { device_context_ = std::move(context); }
     // Watch mode: the SoC encodes a frame into the ViT cache; NPU time counts.
     void watch_encode(std::uint32_t frame) { npu_ms_ += vlm_.encode(frame); }
     const VlmCacheModel& vlm_cache() const { return vlm_; }
@@ -130,6 +134,7 @@ private:
     VlmCacheModel vlm_;
     VlmFrames vlm_frames_;
     CostNote cost_note_;
+    DeviceContext device_context_;
     SimTime npu_ms_ = 0;
     SimTime cpu_ms_ = 0;
     std::string local_error_;

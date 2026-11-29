@@ -7,6 +7,8 @@
 //   perception task -> tiny model on the thumbnail -> skills -> trigger
 //   sensor task     -> wake word / touch / IMU -> local rules (AgentCore in
 //                      rule-only mode: no model, no network) and skills
+//   imu task        -> 6-axis samples -> activity classifier (1 Hz) and fall
+//                      detector; the activity rides along with every trigger
 //   ipc task        -> triggers to the SoC; display lines and power notices
 //                      from the SoC
 //
@@ -16,6 +18,7 @@
 #include "agent/agent_core.hpp"
 #include "app_api.hpp"
 #include "devices.hpp"
+#include "imu.hpp"
 #include "ipc.hpp"
 #include "linux_adapters.hpp"
 #include "models.hpp"
@@ -35,6 +38,9 @@ struct McuStats {
     std::uint32_t inferences = 0;
     std::uint32_t triggers = 0;
     SimTime busy_ms = 0;  // Time spent in the tiny model.
+    std::uint32_t blurred = 0;  // Frames skipped while the head turned fast.
+    std::uint32_t sounds = 0;   // Audio events heard (while worn).
+    std::uint32_t gazes = 0;    // Dwell triggers.
 };
 
 class McuNode : private McuContext {
@@ -46,6 +52,21 @@ public:
     // Camera ISR / DMA completion (MCU tap of the MIPI splitter).
     void on_frame(const FramePtr& frame);
     void on_sensor(SensorKind kind, SimTime now);
+    void on_sensor_event(const SensorEvent& event);
+    // Proximity sensor on the nose pad.
+    void on_wear(bool worn);
+    bool worn() const { return worn_; }
+    // Audio front end: an event from the sound classifier, and the ambient
+    // scene label (slow-changing, carried with every trigger).
+    void on_sound(SoundType type, SoundDir dir, std::uint8_t level);
+    void set_ambient(Ambient ambient);
+    Ambient ambient() const { return ambient_; }
+    HeadState head() const { return motion_.head(now_); }
+    // IMU FIFO drain (one sample at a time, at the IMU's rate).
+    void on_imu(const ImuSample& sample);
+    void set_imu_rate(int rate_hz) { motion_ = MotionClassifier(rate_hz); }
+    const MotionState& motion() const { return motion_.state(); }
+    const MotionFeatures& motion_features() const { return motion_.features(); }
     void tick(SimTime now);
 
     using PerceptionObserver = std::function<void(const PerceptionResult&)>;
@@ -68,6 +89,7 @@ private:
     void run_perception();
     void run_sensors();
     void run_ipc();
+    void run_imu();
 
     ITinyModel& model_;
     IpcLink& ipc_;
@@ -81,6 +103,12 @@ private:
     // Fixed-depth queues, as FreeRTOS queues would be.
     std::deque<FramePtr> frames_;
     std::deque<SensorEvent> sensors_;
+    MotionClassifier motion_;
+    bool worn_ = true;
+    Ambient ambient_ = Ambient::unknown;
+    std::int64_t last_gaze_ = -100000;
+    std::int64_t pitch_ok_since_ = -1;  // looking down (10-50 degrees) since
+    bool gaze_armed_ = true;
     FramePtr in_model_;
     SimTime model_done_at_ = 0;
     bool soc_awake_ = false;

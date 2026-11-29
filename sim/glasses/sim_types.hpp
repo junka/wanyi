@@ -62,7 +62,13 @@ struct Frame {
     // RGB, nn_size x nn_size, stretched. Filled on MCU frames only.
     int nn_size = 0;
     std::vector<std::uint8_t> nn;
+    // Head angular speed when captured (rad/s): above ~1 rad/s a frame is
+    // motion-blurred (the simulator's video does not blur; the metadata does).
+    float gyro_rate = 0;
 };
+
+// Above this head speed a frame is too blurred to look at (rad/s).
+constexpr float kBlurGyroRate = 1.0f;
 using FramePtr = std::shared_ptr<const Frame>;
 
 // A detection box in thousandths of the frame (fixed size for the MCU).
@@ -95,6 +101,21 @@ const char* reason_name(TriggerReason reason) noexcept;
 
 // What the MCU sends to wake (or notify) the SoC. Fixed size: it crosses
 // the MCU <-> SoC link as one IPC frame.
+// Sound events the MCU's audio classifier reports (docs/sensors.md).
+enum class SoundType : std::uint8_t { none, speech, horn, siren, bike_bell, dog_bark, alarm };
+enum class SoundDir : std::uint8_t { unknown, front, left, right, back, left_back, right_back };
+// The ambient sound scene, a slow-changing label from the same classifier.
+enum class Ambient : std::uint8_t { unknown, quiet_indoor, street, restaurant, vehicle_cabin, nature };
+
+// The wearer's activity from the IMU (MCU, imu.hpp).
+enum class Activity : std::uint8_t { unknown, still, walking, running, riding, in_vehicle };
+
+struct MotionState {
+    Activity activity = Activity::unknown;
+    std::uint8_t confidence = 0;
+    float speed_kmh = -1;  // the phone's GPS, < 0 when unknown
+};
+
 struct Trigger {
     TriggerReason reason = TriggerReason::perception;
     Label label = Label::none;
@@ -102,6 +123,8 @@ struct Trigger {
     std::uint8_t skill = 0;  // Index of the MCU skill that fired.
     std::uint32_t frame_seq = 0;
     SimTime t = 0;
+    Activity motion = Activity::unknown;  // the MCU's activity when it fired
+    Ambient ambient = Ambient::unknown;   // the MCU's ambient sound label
     char detail[48] = {};
 
     void set_detail(const char* text) noexcept {
@@ -111,6 +134,14 @@ struct Trigger {
 };
 
 // Medium-model output on the SoC.
+// One detector class in a scene: how many, and the tallest box (thousandths
+// of the frame height), so rules can tell "a person close" from a crowd.
+struct SceneObject {
+    int class_id = 0;  // COCO id
+    int count = 0;
+    std::uint16_t max_height = 0;
+};
+
 struct SceneResult {
     std::uint32_t frame_seq = 0;
     SimTime t = 0;
@@ -119,17 +150,26 @@ struct SceneResult {
     std::string caption;  // A short description.
     std::string name;     // person: who (empty when unknown).
     std::string text;     // text: what it says (OCR).
+    std::string qr;       // a QR code decoded in the frame (SoC, zxing-cpp).
+    std::vector<SceneObject> objects;  // detector inventory (real models only)
+    bool ego_visible = false;          // the wearer's hands / handlebar in view
+    MotionState motion;                // from the MCU's IMU classifier (+ phone GPS)
+    Ambient ambient = Ambient::unknown;  // the MCU's ambient sound label
 };
 
 enum class SensorKind : std::uint8_t {
     wake_word,  // Audio front end (MCU keyword spotting).
     touch,
     fall,       // IMU free fall + impact.
+    sound,      // Audio event classifier (code: SoundType, dir: SoundDir).
+    gaze,       // Head held still, looking down at something (gyro + pitch).
 };
 
 struct SensorEvent {
     SensorKind kind = SensorKind::touch;
     SimTime t = 0;
+    std::uint8_t code = 0;  // sound: SoundType
+    std::uint8_t dir = 0;   // sound: SoundDir
 };
 
 // Where a question for the agent should be answered.

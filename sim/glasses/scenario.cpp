@@ -18,7 +18,8 @@ std::string trim(const std::string& text) {
 
 bool known_command(const std::string& command) {
     return command == "scene" || command == "wake" || command == "say" || command == "tap" ||
-           command == "fall" || command == "end";
+           command == "fall" || command == "end" || command == "motion" || command == "imu_fall" ||
+           command == "wear" || command == "sound" || command == "ambient" || command == "head";
 }
 
 }  // namespace

@@ -54,6 +54,8 @@
 | 手机 → 眼镜 | `route_result` / `infer_result`，`{id, ok, decision \| error}` | 结果 |
 | 眼镜 → 手机 | `cancel`，`{id}` | 核心放弃了这次请求（超时、取消） |
 | 眼镜 → 手机 | `soc_event`、`soc_response`、`soc_status` | 眼镜听到的输入、显示的回复、电量与状态 |
+| 眼镜 → 手机 | `soc_action`，`{kind, payload}` | 佩戴者在眼镜上确认过的动作：`pay`（收款码，手机唤起支付 App）、`open_link`（打开网址）。手机端尚未处理，见 [soc-prompts.md](soc-prompts.md) 7.3 |
+| 眼镜 → 手机 | `infer` 里可选的 `device_context` | 眼镜知道的场景、运动、环境声；手机据此追加自己的传感器（[phone-context.md](phone-context.md)） |
 | 手机 → 眼镜 | `soc_input`，`{kind, text}` | 手机替眼镜输入文字或模拟传感器（`text` / `wake_word` / `gesture` / `threshold`） |
 
 核心类型的编码（`link_codec`）是严格的：超出固定容量的文本、缺字段或未知枚举值都会被拒绝，不会截断或猜测，保证两端看到的是同一个请求。

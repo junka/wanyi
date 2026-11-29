@@ -1,5 +1,6 @@
 #include "vlm_prompts.hpp"
 
+#include "scene_taxonomy.hpp"
 #include "tiered_inference.hpp"
 
 #include <algorithm>
@@ -16,20 +17,27 @@ constexpr const char* kSystem =
     "必须用简体中文回答，一两句话，不超过 30 个字，不要用英文和 Markdown。";
 
 constexpr VlmTemplate kTemplates[] = {
-    {VlmTask::ask, "ask", "【回答】根据画面回答问题。", 11, 1},
-    {VlmTask::describe, "describe", "【描述】用一句话说出画面里对佩戴者最重要的东西。", 17, 1},
+    {VlmTask::ask, "ask", "【回答】根据画面回答问题。", 9, 1},
+    {VlmTask::describe, "describe", "【描述】用一句话说出画面里对佩戴者最重要的东西。", 15, 1},
     {VlmTask::motion, "motion",
      "【变化】第一张是 1 秒前的画面，第二张是现在的画面。"
      "说出这 1 秒里什么在动、往哪个方向；没有明显变化就回答“无变化”。",
-     46, 2},
+     44, 2},
+    {VlmTask::translate, "translate", "【翻译】把画面里的外文翻译成中文，只输出译文。", 18, 1},
+    // Texts generated from the taxonomy (scene_taxonomy.cpp); fixed per domain.
+    {VlmTask::classify_domain, "classify_domain", "", 0, 1},
+    {VlmTask::classify_kind, "classify_kind", "", 0, 1},
 };
+
+constexpr std::uint32_t kQuestionPrefixTokens = 3;  // "\n问题："
+constexpr std::uint32_t kOcrPrefixTokens = 5;       // "\n识别到的文字："
 
 bool starts_with(const char* s, const char* prefix) {
     return std::strncmp(s, prefix, std::strlen(prefix)) == 0;
 }
 
 bool mentions_motion(const char* text) {
-    static const char* const kWords[] = {"动", "靠近", "过来", "变化", "移动", "走近", "开过来",
+    static const char* const kWords[] = {"在动", "动了", "靠近", "过来", "变化", "移动", "走近",
                                          "moving", "coming", "approach"};
     for (const char* w : kWords) {
         if (std::strstr(text, w) != nullptr) return true;
@@ -37,7 +45,14 @@ bool mentions_motion(const char* text) {
     return false;
 }
 
+const char* skip_spaces(const char* s) {
+    while (*s == ' ') ++s;
+    return s;
+}
+
 }  // namespace
+
+VlmPlan plan_text(const char* event_text);
 
 const char* vlm_system_prompt() { return kSystem; }
 
@@ -46,25 +61,62 @@ const VlmTemplate& vlm_template(VlmTask task) { return kTemplates[static_cast<in
 const char* vlm_task_name(VlmTask task) { return vlm_template(task).name; }
 
 VlmPlan plan_vlm(const char* event_text) {
+    VlmPlan plan = plan_text(event_text);
+    if (plan.template_tokens == 0) {
+        plan.template_id = static_cast<std::uint32_t>(plan.task);
+        plan.template_tokens = vlm_template(plan.task).tokens;
+    }
+    return plan;
+}
+
+VlmPlan plan_text(const char* event_text) {
     VlmPlan plan;
     const char* text = event_text != nullptr ? event_text : "";
-    std::string question;
+    // "[分类] 大类" / "[分类] 小类 <domain id>": the taxonomy's questions.
+    if (starts_with(text, "[分类]")) {
+        const std::string rest = skip_spaces(text + std::strlen("[分类]"));
+        SceneDomain domain = SceneDomain::unknown;
+        const std::size_t space = rest.find(' ');
+        if (space != std::string::npos && parse_domain(rest.substr(space + 1), domain)) {
+            plan.task = VlmTask::classify_kind;
+            plan.after = kind_prompt(domain);
+            plan.schema = kind_schema(domain);
+            plan.template_id = 200 + static_cast<std::uint32_t>(domain);
+        } else {
+            plan.task = VlmTask::classify_domain;
+            plan.after = domain_prompt();
+            plan.schema = domain_schema();
+            plan.template_id = 100;
+        }
+        plan.template_tokens = estimate_tokens(plan.after.c_str());
+        return plan;
+    }
     if (starts_with(text, "[场景]")) {
         plan.task = VlmTask::describe;
-    } else {
-        // "[语音] ..." and other source tags are not part of the question.
-        if (text[0] == '[') {
-            const char* close = std::strchr(text, ']');
-            if (close != nullptr) text = close + 1;
-        }
-        while (*text == ' ') ++text;
-        question = text;
-        plan.task = mentions_motion(text) ? VlmTask::motion : VlmTask::ask;
+        plan.after = vlm_template(plan.task).text;
+        return plan;
     }
-    plan.before = vlm_template(plan.task).text;
-    if (!question.empty()) {
-        plan.after = "问题：" + question;
-        plan.question_tokens = 2 + estimate_tokens(question.c_str());
+    if (starts_with(text, "[翻译]")) {
+        plan.task = VlmTask::translate;
+        const char* ocr = skip_spaces(text + std::strlen("[翻译]"));
+        plan.after = vlm_template(plan.task).text;
+        if (*ocr != '\0') {
+            plan.after += std::string("\n识别到的文字：") + ocr;
+            plan.question_tokens = kOcrPrefixTokens + estimate_tokens(ocr);
+        }
+        return plan;
+    }
+    // "[语音] ..." and other source tags are not part of the question.
+    if (text[0] == '[') {
+        const char* close = std::strchr(text, ']');
+        if (close != nullptr) text = close + 1;
+    }
+    text = skip_spaces(text);
+    plan.task = mentions_motion(text) ? VlmTask::motion : VlmTask::ask;
+    plan.after = vlm_template(plan.task).text;
+    if (*text != '\0') {
+        plan.after += std::string("\n问题：") + text;
+        plan.question_tokens = kQuestionPrefixTokens + estimate_tokens(text);
     }
     return plan;
 }
@@ -81,33 +133,42 @@ void VlmCacheModel::remember(std::uint32_t frame) {
 }
 
 SimTime VlmCacheModel::encode(std::uint32_t frame) {
-    if (vit_cached(frame)) {
-        remember(frame);
-        return 0;
-    }
+    const bool cached = vit_cached(frame);
     remember(frame);
+    if (cached) return 0;
     ++vit_runs_;
     return timing_.vit_ms;
 }
 
 VlmCost VlmCacheModel::admit(VlmTask task, const std::vector<std::uint32_t>& frames,
                              std::uint32_t question_tokens) {
+    VlmPlan plan;
+    plan.task = task;
+    plan.template_id = static_cast<std::uint32_t>(task);
+    plan.template_tokens = vlm_template(task).tokens;
+    plan.question_tokens = question_tokens;
+    return admit(plan, frames);
+}
+
+VlmCost VlmCacheModel::admit(const VlmPlan& plan, const std::vector<std::uint32_t>& frames) {
     using Kind = Segment::Kind;
+    const VlmTask task = plan.task;
+    const std::uint32_t question_tokens = plan.question_tokens;
     std::vector<Segment> prompt;
     prompt.push_back({Kind::system, 0, kVlmSystemTokens});
-    prompt.push_back({Kind::task, static_cast<std::uint32_t>(task), vlm_template(task).tokens});
     for (std::uint32_t f : frames) prompt.push_back({Kind::image, f, kVlmImageTokens});
+    prompt.push_back({Kind::task, plan.template_id, plan.template_tokens});
     // A question is never reused (its text differs, and the tail follows it).
     prompt.push_back({Kind::question, UINT32_MAX, question_tokens + kVlmTailTokens});
 
-    // Longest common prefix with the slot; the boot-time snapshots always
-    // cover system + template.
+    // Longest common prefix with the slot; the boot-time snapshot always
+    // covers the system prompt.
     std::size_t common = 0;
     while (common < prompt.size() && common < slot_.size() && prompt[common] == slot_[common] &&
            prompt[common].kind != Kind::question) {
         ++common;
     }
-    common = std::max<std::size_t>(common, 2);
+    common = std::max<std::size_t>(common, 1);
 
     VlmCost cost;
     cost.task = task;
@@ -138,12 +199,6 @@ VlmCost VlmCacheModel::admit(VlmTask task, const std::vector<std::uint32_t>& fra
     vit_runs_ += cost.vit_runs;
     vit_hits_ += cost.vit_hits;
     return cost;
-}
-
-std::size_t VlmCacheModel::snapshot_bytes() const {
-    std::size_t tokens = 0;
-    for (const VlmTemplate& t : kTemplates) tokens += kVlmSystemTokens + t.tokens;
-    return tokens * kVlmKvBytesPerToken;
 }
 
 }  // namespace agent::glasses

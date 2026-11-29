@@ -1,0 +1,45 @@
+#pragma once
+
+// A phone inside the simulator for runs without an iPhone: its sensors come
+// from a JSON timeline, its model is any IInferenceEngine (the cloud engine
+// when configured, else the stub), and PhoneContextEngine adds the phone's
+// sensors to the glasses' requests as the real app does
+// (docs/phone-context.md).
+//
+//   {"timeline": [
+//     {"t": 0,  "place": "星巴克", "category": "咖啡店", "locality": "上海市黄浦区",
+//      "country": "中国", "lat": 31.2345, "lon": 121.4789, "activity": "stationary",
+//      "speed_kmh": 0, "pressure_kpa": 100.9, "altitude_change_m": 0,
+//      "local_time": "周五 18:42", "battery": 76},
+//     {"t": 40, "activity": "cycling", "speed_kmh": 18, "course_deg": 45}
+//   ]}
+//
+// Each entry changes only the fields it names, from its time on.
+
+#include "phone_context.hpp"
+#include "sim_types.hpp"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace agent::glasses {
+
+class JsonPhoneSensors final : public link::IPhoneSensors {
+public:
+    using Clock = std::function<SimTime()>;
+    bool load(const std::string& path, std::string& error);
+    bool parse(const std::string& text, std::string& error);
+    void set_clock(Clock clock) { clock_ = std::move(clock); }
+    bool read(link::PhoneSnapshot& snapshot) override;
+
+private:
+    struct Entry {
+        SimTime t = 0;
+        std::string json;  // the entry, applied over the previous state
+    };
+    std::vector<Entry> entries_;
+    Clock clock_;
+};
+
+}  // namespace agent::glasses

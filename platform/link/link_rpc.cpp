@@ -443,6 +443,15 @@ std::string soc_input_frame(const char* kind, const std::string& text) {
     return frame;
 }
 
+std::string soc_action_frame(const char* kind, const std::string& payload) {
+    std::string frame = "{\"type\":\"soc_action\",\"kind\":";
+    json::append_string(frame, kind, std::strlen(kind));
+    frame += ",\"payload\":";
+    json::append_string(frame, payload);
+    frame += '}';
+    return frame;
+}
+
 bool read_soc_input(const std::string& frame, AgentEvent& event, std::string& error) {
     json::Value value;
     if (!parse_object(frame, value)) {

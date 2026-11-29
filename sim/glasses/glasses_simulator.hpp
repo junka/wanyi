@@ -16,12 +16,14 @@
 #include "camera.hpp"
 #include "devices.hpp"
 #include "ipc.hpp"
+#include "imu.hpp"
 #include "mcu_node.hpp"
 #include "models.hpp"
 #include "power.hpp"
 #include "scenario.hpp"
 #include "soc_node.hpp"
 
+#include <deque>
 #include <memory>
 #include <string>
 
@@ -66,7 +68,23 @@ struct SimSnapshot {
     std::array<double, kRailCount> rails_mwh{};
     SimTime soc_npu_ms = 0;  // The SoC's own language/vision model.
     SimTime soc_cpu_ms = 0;  // What stays on the SoC CPU around it.
+    // IMU (when one is attached): the MCU's verdict and features, the
+    // phone's GPS speed, and the last few seconds of samples for plots.
+    bool imu = false;
+    int imu_rate_hz = 0;
+    MotionState motion;
+    MotionFeatures motion_features;
+    float gps_kmh = -1;
+    std::vector<ImuSample> imu_recent;  // oldest first, kImuHistoryMs
+    bool worn = true;
+    Ambient ambient = Ambient::unknown;
+    HeadState head;
+    SoundSpec last_sound;               // type none until one was heard
+    std::uint32_t blurred = 0;          // MCU frames skipped for head motion
+    std::uint32_t gazes = 0;
 };
+
+constexpr SimTime kImuHistoryMs = 4000;
 
 class GlassesSimulator {
 public:
@@ -117,6 +135,11 @@ public:
     Display& display_mut() { return display_; }
     Speaker& speaker_mut() { return speaker_; }
 
+    // A 6-axis IMU for the MCU (imu.hpp), from JSON segments / recorded
+    // samples; scenarios can switch modes ("motion ride 18", "imu_fall").
+    void set_imu(ImuScript script);
+    const MotionState& mcu_motion() const;
+
 private:
     void step(SimTime t);
 
@@ -135,9 +158,15 @@ private:
     SimLocalLlm local_llm_;
     std::unique_ptr<McuNode> mcu_;
     std::unique_ptr<SocNode> soc_;
+    std::unique_ptr<ImuSimulator> imu_;
+    std::vector<ImuSample> imu_buf_;
+    std::deque<ImuSample> imu_history_;
+    std::vector<SoundSpec> sound_buf_;
+    SoundSpec last_sound_;
+    int camera_state_ = 1;  // 0 off (not worn), 1 MCU only, 2 SoC streaming
     Scenario scenario_;
     std::size_t next_step_ = 0;
-    bool camera_full_ = false;
+
 };
 
 }  // namespace agent::glasses

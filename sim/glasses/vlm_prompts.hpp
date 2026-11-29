@@ -6,18 +6,22 @@
 // Every request has the same shape, ordered from most to least stable so the
 // target can reuse the computed part of the prompt (prefix cache):
 //
-//   [system]      fixed, shared by all tasks                 70 tokens
-//   [template]    fixed per task, before the images          11-46 tokens
+//   [system]      fixed, shared by all tasks, + user header  73 tokens
 //   [image]...    one 448 tile each (<img> + 256 + </img>)  259 tokens each
-//   [question]    the user's words, after the images         varies
+//   [task]        fixed text per task, after the images      9-44 tokens
+//   [question]    the user's words or the OCR text           varies
 //   [tail]        end of turn + assistant header               5 tokens
+//
+// The images come before the task (InternVL's own "<image>\nquestion"
+// order), so one frame serves several tasks: decide, then act on the same
+// frame, reusing the image's KV (measured: 332 of ~350 tokens reused).
 //
 // What can be reused, and why:
 //   - KV of a prompt prefix: attention is causal, so the KV of a segment
 //     depends only on what comes before it. A request that starts with the
 //     same segments as the last one reuses their KV (same frame, another
-//     question: only the question and tail are new). The system + template
-//     KV of every task is computed once at boot and kept as a snapshot.
+//     task or question: only the task text, question and tail are new). The
+//     system prompt's KV is computed once at boot and kept as a snapshot.
 //   - ViT output of a frame: the vision encoder sees only the image, so its
 //     output (256 x 1024 after the projector, 512 KB fp16) does not depend
 //     on the position in the prompt. A frame encoded a second ago (watch
@@ -34,22 +38,25 @@
 namespace agent::glasses {
 
 enum class VlmTask : std::uint8_t {
-    ask,       // a question about what the wearer sees; the question follows the image
-    describe,  // "what am I looking at" (tap, scene trigger)
-    motion,    // what moved in the last second: the frame 1 s ago, then now
+    ask,        // a question about what the wearer sees
+    describe,   // "what am I looking at" (tap, scene trigger)
+    motion,     // what moved in the last second: the frame 1 s ago, then now
+    translate,  // foreign text in view; the OCR result goes along as a hint
+    classify_domain,  // scene domain (大类), JSON-constrained (scene_taxonomy.hpp)
+    classify_kind,    // scene kind (小类) within a domain, JSON-constrained
 };
 
 struct VlmTemplate {
     VlmTask task;
     const char* name;
-    const char* text;      // the user turn's text before the images
-    std::uint16_t tokens;  // "<|im_start|>user\n" + text, InternVL3.5 tokenizer
+    const char* text;      // the task text, after the images
+    std::uint16_t tokens;  // InternVL3.5 tokenizer
     std::uint8_t images;   // frames sent, oldest first
 };
 
 // Token counts measured with the InternVL3.5-1B tokenizer (llama.cpp
 // /tokenize), docs/soc-prompts.md.
-constexpr std::uint32_t kVlmSystemTokens = 70;  // the whole system turn
+constexpr std::uint32_t kVlmSystemTokens = 73;  // system turn + user header
 constexpr std::uint32_t kVlmImageTokens = 259;  // <img>, 256 visual tokens, </img>
 constexpr std::uint32_t kVlmTailTokens = 5;     // <|im_end|>, assistant header
 constexpr std::uint32_t kVlmKvBytesPerToken = 28 * 8 * 128 * 2 * 2;  // 112 KB fp16
@@ -58,14 +65,17 @@ const char* vlm_system_prompt();
 const VlmTemplate& vlm_template(VlmTask task);
 const char* vlm_task_name(VlmTask task);
 
-// The task and the text around the images for an event's text: "[场景] ..."
-// (a tap or scene trigger) describes, a question about movement compares
-// two frames, anything else asks about the current frame.
+// The task and the text after the images for an event's text: "[场景] ..."
+// (a tap or scene trigger) describes, "[翻译] <OCR text>" translates, a
+// question about movement compares two frames, anything else asks about
+// the current frame.
 struct VlmPlan {
     VlmTask task = VlmTask::ask;
-    std::string before;  // template text
-    std::string after;   // "问题：..." or empty
-    std::uint32_t question_tokens = 0;
+    std::uint32_t template_id = 0;      // distinct per fixed task text (cache identity)
+    std::uint32_t template_tokens = 0;
+    std::string after;                  // task text, then the question or OCR hint
+    std::uint32_t question_tokens = 0;  // what follows the task text, without the tail
+    std::string schema;                 // JSON schema to constrain the reply, if any
 };
 VlmPlan plan_vlm(const char* event_text);
 
@@ -102,15 +112,16 @@ public:
     // frames enter the ViT cache.
     VlmCost admit(VlmTask task, const std::vector<std::uint32_t>& frames,
                   std::uint32_t question_tokens);
+    VlmCost admit(const VlmPlan& plan, const std::vector<std::uint32_t>& frames);
     // Watch mode: put a frame's ViT output in the cache. Returns the NPU time
     // spent, 0 when the frame was already cached.
     SimTime encode(std::uint32_t frame);
     bool vit_cached(std::uint32_t frame) const;
 
     const VlmTargetTiming& timing() const { return timing_; }
-    // Memory the caches take on the target: one fp16 KV snapshot of
-    // system + template per task, and the ViT entries.
-    std::size_t snapshot_bytes() const;
+    // Memory the caches take on the target: the system prompt's fp16 KV
+    // snapshot, and the ViT entries.
+    std::size_t snapshot_bytes() const { return kVlmSystemTokens * kVlmKvBytesPerToken; }
     std::size_t vit_cache_bytes() const { return vit_entries_ * 256u * 1024u * 2u; }
 
     std::uint32_t requests() const { return requests_; }
@@ -121,8 +132,8 @@ public:
 
 private:
     struct Segment {
-        enum class Kind : std::uint8_t { system, task, image, question } kind;
-        std::uint32_t id;  // task, frame sequence; questions never match
+        enum class Kind : std::uint8_t { system, image, task, question } kind;
+        std::uint32_t id;  // frame sequence, task; questions never match
         std::uint32_t tokens;
         bool operator==(const Segment& o) const { return kind == o.kind && id == o.id; }
     };

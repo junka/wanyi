@@ -98,7 +98,7 @@ sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4     # 两张公共领域 / CC
 
 `--soc-vlm` 让 SoC 本地层用真实的图文模型回答。模型服务（llama.cpp 的 llama-server）由模拟器自己管理：启动时在眼镜开机前拉起并等模型加载完（约 5–20 秒），模拟器退出时一起关掉，包括关窗口、`/quit`、Ctrl-C；模拟器被强杀时，守护脚本在 1 秒内关掉它。所以窗口、视频、语音交互都直接可用，不用另开终端。服务日志写在 `$TMPDIR/wanyi_soc_vlm_<pid>.log`。`--soc-vlm-dir` 指定模型目录（默认 `sim/models`），`--llama-server` 指定可执行文件；`--soc-vlm http://…/v1` 则改用已经在跑的服务（例如另一台机器）。
 
-工作方式：模拟器把触发时的画面缩放成一块 448×448，连同问题发给本机 llama.cpp 服务的 InternVL3.5-1B（2k 上下文、贪心解码、回答最多 64 token），配置与生产的 W4A16 / NPU 版本对齐。难的问题（翻译、总结、解释、计划等）仍交给手机或云端。请求用固定的系统提示和任务模板（回答 / 描述 / 变化），按“模板 → 图片 → 问题”排列以便前缀缓存；回答按目标端的缓存行为计时（ViT 按帧、只算没缓存的 token），每次请求在日志里打出复用了多少，见 [soc-prompts.md](soc-prompts.md)。`--soc-vlm-watch` 让 SoC 醒着时每秒编码一帧进 ViT 缓存，供“什么在动”这类问题使用；`--fast` 时开启锁步，主机算得慢也不影响回放结果。报告的 Agent 一行给出 SoC 模型的 NPU 和 CPU 时间。上下文大小和对齐细节见 [soc-llm.md](soc-llm.md) 7.5–7.6。
+工作方式：模拟器把触发时的画面缩放成一块 448×448，连同问题发给本机 llama.cpp 服务的 InternVL3.5-1B（2k 上下文、贪心解码、回答最多 64 token），配置与生产的 W4A16 / NPU 版本对齐。难的问题（翻译、总结、解释、计划等）仍交给手机或云端。请求用固定的系统提示和任务模板（回答 / 描述 / 变化 / 翻译），按“系统 → 图片 → 任务 → 问题”排列以便前缀缓存；回答按目标端的缓存行为计时（ViT 按帧、只算没缓存的 token），每次请求在日志里打出复用了多少，见 [soc-prompts.md](soc-prompts.md)。`--soc-vlm-watch` 让 SoC 醒着时每秒编码一帧进 ViT 缓存，供“什么在动”这类问题使用；`--fast` 时开启锁步，主机算得慢也不影响回放结果。报告的 Agent 一行给出 SoC 模型的 NPU 和 CPU 时间。上下文大小和对齐细节见 [soc-llm.md](soc-llm.md) 7.5–7.6。
 
 ```bash
 brew install llama.cpp
@@ -111,6 +111,39 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 ```
 
 交互时在窗口或终端输入问题（相当于唤醒词加说话），或轻触，回答由 InternVL 看当时的画面给出。
+
+### 动作：扫码支付、翻译、读字、危险提醒
+
+轻触或说“扫一下 / 翻译 / 读一下”时，SoC 用确定的信号决定做什么：
+- 检测器规则判定的危险；
+- SoC 解码出的二维码，区分收款码和普通链接；
+- OCR 文字的语种，外文翻译、中文读出；
+- 都没有时由 VLM 描述。
+
+支付和链接要二次确认：8 秒内再轻触或说“确认”，才通过 `soc_action` 帧交给手机。二维码解码需要 `brew install zxing-cpp`。规则、实测和为什么不让 1B 模型选动作，见 [soc-prompts.md](soc-prompts.md) 第 7 节。轻触时先把场景分到“大类 › 小类”（出行、消费、阅读、社交、室内、户外）；规则拿不准时，逐级问 VLM 大类和小类，每一步都在同一帧上，图片只算一次。见 [scene-taxonomy.md](scene-taxonomy.md)。
+
+### IMU（6 轴）
+
+`--imu FILE.json` 给 MCU 接上一颗 6 轴 IMU。JSON 可以按时段写运动模式（由模拟器合成信号），也可以给录制的原始采样，还可以给 GPS 速度和跌倒时刻。MCU 据此判断静止、步行、跑步、骑行、乘车，并检测跌倒。运动状态随 trigger 传给 SoC，作为场景分类的证据。例如骑行时画面里看不出车把，也能直接判为“出行 › 骑行”。查看器和 SDL 窗口都会显示 IMU 的运动状态、特征和最近 4 秒的加速度与陀螺仪曲线；查看器上还有切换运动模式的按钮。格式、算法和实测见 [imu.md](imu.md)，示例在 `sim/scenarios/imu_commute.json`。
+
+### 佩戴检测、声音、陀螺仪
+
+同一个 JSON 时间线还可以写：
+- 佩戴状态：摘下后关相机，掉落不报跌倒；
+- 声音事件：喇叭、警笛、车铃立即提醒并说出方向；
+- 环境声：作为场景大类的证据；
+- 头部动作：转头时跳过模糊帧，低头盯着看时主动读字。
+
+说明见 [sensors.md](sensors.md)，示例在 `sim/scenarios/sensors_day.json`。
+
+### 仿真手机（手机传感器）
+
+`--phone-sim FILE.json` 在进程内放一部手机，不用真 iPhone。
+- 它的地点、运动、气压、时间来自 JSON 时间线（示例 `sim/scenarios/phone_day.json`）。
+- 眼镜交给手机的问题，会带上眼镜的场景，手机再按场景附加自己的传感器数据。
+- 模型用 `--cloud` 配置的引擎，没有配置时用本地桩回显。
+
+见 [phone-context.md](phone-context.md)。
 
 ### 第一视角素材
 
@@ -190,7 +223,10 @@ sim.add_app(&app);
 +5s      scene   text Exit          # 相对上一行 5 秒
 +3s      say     你好               # 唤醒词 + 说的话
 12s      tap                        # 轻触
-15s      fall                       # IMU 跌倒
+15s      fall                       # 跌倒（直接注入传感器事件）
+18s      motion  ride 18            # IMU 仿真切到骑行，手机 GPS 18 km/h
++20s     imu_fall                   # 经 IMU 信号合成一次跌倒（失重 + 撞击）
++2s      sound   horn left_back 85  # 声音事件；ambient / wear / head 见 docs/sensors.md
 +10s     end
 ```
 
@@ -216,7 +252,7 @@ ANTHROPIC_API_KEY=… ./build/wanyi_glasses_sim --cloud claude
 OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://api.deepseek.com/v1 --cloud-model deepseek-chat
 ```
 
-视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
+视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`、`--imu FILE.json`、`--phone-sim FILE.json`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
 
 ## 7. 走向真机
 

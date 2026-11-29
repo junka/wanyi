@@ -1,7 +1,11 @@
 #include "soc_node.hpp"
 
+#include "actions.hpp"
+#include "imu.hpp"
+#include "scene_taxonomy.hpp"
 #include "link_rpc.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -67,6 +71,20 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
                       static_cast<double>(c.ttft_ms) / 1000.0);
         log_(now_, "SoC", line);
     });
+    tiered_->set_device_context([this](std::uint32_t) {
+        // One "key: value" per line; the phone reads these to pick its own
+        // sensor fields (platform/link/phone_context.hpp).
+        static const char* const kMotion[] = {"unknown", "still", "walking", "running", "riding", "in_vehicle"};
+        std::string c;
+        if (!last_scene_path_.empty() && now_ - last_scene_at_ < 30000) {
+            c += "glasses scene: " + last_scene_path_ + "\n";
+        }
+        if (motion_.activity != Activity::unknown) {
+            c += std::string("glasses motion: ") + kMotion[static_cast<int>(motion_.activity)] + "\n";
+        }
+        if (ambient_ != Ambient::unknown) c += std::string("glasses ambient: ") + ambient_id(ambient_) + "\n";
+        return c;
+    });
     tiered_->set_hint_lookup([this](std::uint32_t event_id) {
         auto it = askers_.find(event_id);
         return it == askers_.end() ? Escalation::automatic : it->second.hint;
@@ -127,15 +145,17 @@ std::vector<FramePtr> SocNode::vlm_frames(std::uint32_t event_id) const {
 }
 
 void SocNode::record_event_frames(std::uint32_t event_id) {
-    if (!last_frame_) return;
+    const FramePtr base = pinned_frame_ ? pinned_frame_ : last_frame_;
+    if (!base) return;
     EventFrames f;
-    f.now = last_frame_;
+    f.now = base;
     // The frame about a second ago: the newest one already in the ViT cache
     // (watch mode) if it is 0.5-1.5 periods old, else the closest in time.
     const SimTime period = config_.vlm_watch_period_ms;
-    const SimTime want = last_frame_->t > period ? last_frame_->t - period : 0;
+    const SimTime want = base->t > period ? base->t - period : 0;
     for (auto h = history_.rbegin(); h != history_.rend(); ++h) {
-        const SimTime age = last_frame_->t - (*h)->t;
+        if ((*h)->t > base->t) continue;
+        const SimTime age = base->t - (*h)->t;
         if (age >= period / 2 && age <= period + period / 2 &&
             tiered_->vlm_cache().vit_cached((*h)->seq)) {
             f.before = *h;
@@ -146,7 +166,7 @@ void SocNode::record_event_frames(std::uint32_t event_id) {
         SimTime best = 0;
         for (const FramePtr& h : history_) {
             const SimTime d = h->t > want ? h->t - want : want - h->t;
-            if (h != last_frame_ && (!f.before || d < best)) {
+            if (h->t < base->t && (!f.before || d < best)) {
                 f.before = h;
                 best = d;
             }
@@ -263,6 +283,17 @@ std::string SocNode::take_utterance() {
 
 bool SocNode::phone_connected() const { return backends_.phone_up && backends_.phone_up(); }
 
+bool SocNode::hand_off(const std::string& kind, const std::string& payload) {
+    const bool sent = phone_connected() && backends_.mirror;
+    if (sent) {
+        backends_.mirror(link::soc_action_frame(kind.c_str(), payload));
+    }
+    if (log_) {
+        log_(now_, "SoC", (sent ? "交给手机：" : "手机未连接，无法交给手机：") + kind + " " + payload);
+    }
+    return sent;
+}
+
 void SocNode::log(const std::string& text) {
     if (log_) {
         log_(now_, current_app_ != nullptr ? current_app_->name() : "SoC", text);
@@ -281,7 +312,10 @@ void SocNode::deliver_reply(const AgentResponse& response) {
     const Escalation tier = tiered_->tier_of(response.event_id);
     SocApp* previous = current_app_;
     current_app_ = app;
+    auto frames = event_frames_.find(response.event_id);
+    pinned_frame_ = frames != event_frames_.end() ? frames->second.now : nullptr;
     const bool handled = app != nullptr && app->on_reply(response, tier, *this);
+    pinned_frame_ = nullptr;
     current_app_ = previous;
     if (!handled) {
         show(response.text.c_str());
@@ -316,14 +350,38 @@ void SocNode::run_scene() {
         if (now_ < scene_job_.done_at) {
             return;
         }
-        const SceneResult scene = scene_model_.analyze(*scene_job_.frame);
+        SceneResult scene = scene_model_.analyze(*scene_job_.frame);
+        const Frame& frame = *scene_job_.frame;
+        scene.motion = motion_;
+        scene.ambient = ambient_;
+        scene.motion.speed_kmh = backends_.phone_speed ? backends_.phone_speed() : -1.0f;
+        scene.motion.activity = refine_activity(motion_.activity, scene.motion.speed_kmh);
+        if (config_.read_qr && !frame.rgb.empty()) {
+            const std::vector<QrCode> codes = read_qr(frame.rgb.data(), frame.width, frame.height);
+            if (!codes.empty()) scene.qr = codes.front().text;
+        }
         ++stats_.scenes;
         scene_job_.active = false;
+        {
+            const ScenePath p = classify_scene(scene);
+            last_scene_path_ = std::string(domain_id(p.domain)) + "/" + scene_kind_info(p.kind).id + " (" + p.path() + ")";
+            last_scene_at_ = now_;
+        }
         if (log_) {
-            log_(now_, "SoC", "中模型：" + scene.caption + "（帧 " +
+            std::string motion;
+            if (scene.motion.activity != Activity::unknown) {
+                motion = std::string("；运动：") + activity_zh(scene.motion.activity);
+                if (scene.motion.speed_kmh >= 0) {
+                    motion += " " + std::to_string(static_cast<int>(scene.motion.speed_kmh + 0.5f)) + " km/h";
+                }
+            }
+            log_(now_, "SoC", "中模型：" + scene.caption +
+                                 (scene.qr.empty() ? "" : "；二维码：" + scene.qr) + motion + "（帧 " +
                                  std::to_string(scene.frame_seq) + "）");
         }
+        pinned_frame_ = scene_job_.frame;
         dispatch(scene_job_.trigger, &scene);
+        pinned_frame_ = nullptr;
         return;
     }
     if (triggers_.empty() || now_ < triggers_.front().ready_at) {
@@ -332,7 +390,7 @@ void SocNode::run_scene() {
     const Trigger trigger = triggers_.front().trigger;
     bool scene_needed = false;
     for (SocApp* app : apps_) {
-        scene_needed = scene_needed || (app->wants(trigger) && app->needs_scene(trigger));
+        scene_needed = scene_needed || (app->wants(trigger) && app->needs_scene_for(trigger, utterance_));
     }
     if (!scene_needed) {
         triggers_.pop_front();
@@ -347,12 +405,43 @@ void SocNode::run_scene() {
     if (frames_.empty()) {
         return;
     }
+    // A steady frame: the newest captured while the head was not turning
+    // fast (gyro metadata). If all are blurred, wait up to 400 ms for one.
+    FramePtr pick;
+    std::size_t blurred = 0;
+    for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
+        if ((*it)->gyro_rate <= kBlurGyroRate) {
+            pick = *it;
+            break;
+        }
+        ++blurred;
+    }
+    if (!pick) {
+        if (!blur_waiting_) {
+            blur_waiting_ = true;
+            blur_wait_since_ = now_;
+        }
+        if (now_ - blur_wait_since_ < 400) {
+            return;
+        }
+        pick = *std::min_element(frames_.begin(), frames_.end(), [](const FramePtr& a, const FramePtr& b) {
+            return a->gyro_rate < b->gyro_rate;
+        });
+    }
+    blur_waiting_ = false;
+    if (blurred > 0 && log_) {
+        log_(now_, "SoC", "跳过 " + std::to_string(blurred) + " 个转头模糊帧，用稳定帧 " +
+                             std::to_string(pick->seq));
+    }
     triggers_.pop_front();
     scene_job_.active = true;
     scene_job_.trigger = trigger;
-    scene_job_.frame = frames_.back();
+    scene_job_.frame = pick;
     frames_.clear();
-    const SimTime latency = scene_model_.latency_ms();
+    // The analyzers run side by side on their own units (detector on the NPU,
+    // OCR on the GPU / CPU, QR decoding on the CPU): the slowest one counts.
+    const SimTime latency = std::max<SimTime>(
+        scene_model_.latency_ms(), config_.read_qr && qr_reader_available() ? config_.qr_ms : 0);
     scene_job_.done_at = now_ + latency;
     power_.add_burst(Rail::soc, power_.profile().soc_infer_mw, latency);
 }
@@ -366,9 +455,18 @@ void SocNode::tick(SimTime now) {
     now_ = now;
     IpcMessage message;
     while (ipc_.receive(Core::soc, now_, message)) {
+        if (message.type == IpcType::motion) {
+            motion_.activity = message.trigger.motion;
+            motion_.confidence = message.trigger.score;
+            continue;
+        }
         if (message.type != IpcType::trigger) {
             continue;
         }
+        if (message.trigger.motion != Activity::unknown) {
+            motion_.activity = message.trigger.motion;
+        }
+        ambient_ = message.trigger.ambient;
         ++stats_.triggers;
         Pending pending;
         pending.trigger = message.trigger;

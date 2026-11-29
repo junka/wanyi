@@ -9,7 +9,7 @@
 //                     [--ocr-ignore X0,Y0,X1,Y1]...
 //                     [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]
 //                     [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N]
-//                     [--soc-vlm-watch]
+//                     [--soc-vlm-watch] [--imu FILE.json] [--phone-sim FILE.json]
 //                     [--scenario FILE] [--fast] [--speed N] [--until SEC]
 //                     [--view [PORT]] [--open] [--window] [--font FILE] [--shot SEC:FILE]...
 //                     [--phone] [--port N] [--pair-code CODE] [--no-mdns]
@@ -31,7 +31,10 @@
 #include "mini_json.hpp"
 #include "pairing_store.hpp"
 #include "ocr.hpp"
+#include "phone_context.hpp"
+#include "phone_sim.hpp"
 #include "vlm_prompts.hpp"
+#include "imu.hpp"
 #include "person_detector.hpp"
 #include "sample_apps.hpp"
 #include "viewer.hpp"
@@ -89,6 +92,8 @@ struct Options {
     double soc_vlm_prefill_tps = 700;
     double soc_vlm_tps = 20;
     bool soc_vlm_watch = false;
+    std::string imu;  // 6-axis IMU simulation (JSON, docs/imu.md)
+    std::string phone_sim;  // an in-process phone with JSON sensors (docs/phone-context.md)
     std::string scenario;
     bool fast = false;
     double speed = 1.0;
@@ -135,6 +140,8 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--soc-vlm-vit-ms" && v) o.soc_vlm_vit_ms = std::atoi(argv[++i]);
         else if (a == "--soc-vlm-prefill-tps" && v) o.soc_vlm_prefill_tps = std::atof(argv[++i]);
         else if (a == "--soc-vlm-watch") o.soc_vlm_watch = true;
+        else if (a == "--imu" && v) o.imu = argv[++i];
+        else if (a == "--phone-sim" && v) o.phone_sim = argv[++i];
         else if (a == "--soc-vlm-tps" && v) o.soc_vlm_tps = std::atof(argv[++i]);
         else if (a == "--ocr-ignore" && v) {
             std::array<float, 4> r{};
@@ -250,7 +257,8 @@ int main(int argc, char** argv) {
                      " [--mcu generic|n6] [--mcu-model FILE.onnx] [--mcu-model-ms N] [--mcu-threshold F]"
                      " [--soc-model FILE.onnx] [--ocr-dir DIR] [--ocr-ignore X0,Y0,X1,Y1]..."
                      " [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]"
-                     " [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N] [--soc-vlm-watch]"
+                     " [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N] [--soc-vlm-watch] [--imu FILE.json]"
+                     " [--phone-sim FILE.json]"
                      " [--scenario FILE] [--fast] [--speed N] [--until SEC] [--view [PORT]] [--open]"
                      " [--phone] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
                      " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL]"
@@ -391,6 +399,39 @@ int main(int argc, char** argv) {
 #endif
     backends.cloud = cloud.get();
 
+    // A phone in the process (no iPhone needed): its sensors from JSON, its
+    // model the cloud engine when there is one (else the stub), with the
+    // phone's sensor context added to every request the glasses delegate.
+    JsonPhoneSensors phone_sensors;
+    std::unique_ptr<linux_port::StubInferenceEngine> phone_stub;
+    std::unique_ptr<link::PhoneContextEngine> phone_sim;
+    if (!o.phone_sim.empty()) {
+        if (o.phone) {
+            std::cerr << "--phone-sim and --phone are exclusive\n";
+            return 2;
+        }
+        if (!phone_sensors.load(o.phone_sim, error)) {
+            std::cerr << error << '\n';
+            return 2;
+        }
+        phone_sensors.set_clock([&sim_ptr] { return sim_ptr != nullptr ? sim_ptr->now() : SimTime{0}; });
+        IInferenceEngine* inner = cloud.get();
+        if (inner == nullptr) {
+            phone_stub = std::make_unique<linux_port::StubInferenceEngine>();
+            inner = phone_stub.get();
+        }
+        phone_sim = std::make_unique<link::PhoneContextEngine>(
+            *inner, phone_sensors, [&log, &sim_ptr](const std::string& what) {
+                std::string line = what;
+                while (!line.empty() && line.back() == '\n') line.pop_back();
+                for (std::size_t at; (at = line.find('\n')) != std::string::npos;) line.replace(at, 1, "；");
+                log(sim_ptr != nullptr ? sim_ptr->now() : 0, "手机", line);
+            });
+        backends.phone = phone_sim.get();
+        backends.phone_up = [] { return true; };
+        log(0, "手机", "仿真手机：" + o.phone_sim + (cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));
+    }
+
     // The SoC's own vision-language model, served by llama.cpp with the
     // production configuration (llama_server.hpp); timing follows the target
     // (docs/soc-llm.md), not the host. By default the simulator owns the
@@ -432,15 +473,21 @@ int main(int argc, char** argv) {
         config.temperature = 0;
         config.http_timeout_ms = 60000;
         // Fixed prompts in prefix-cache order (vlm_prompts.hpp): the shared
-        // system prompt, the task template, the frames, then the question.
+        // system prompt, the frames, then the task text and the question.
         // No memory: the 1B model copies "Recent turns" instead of looking.
         config.system_prompt = vlm_system_prompt();
         config.user_parts = [](const InferenceRequest& request, std::string& before,
                                std::string& after) {
             const VlmPlan plan = plan_vlm(request.event.text.c_str());
-            before = plan.before;
+            before.clear();
             after = plan.after;
             return true;
+        };
+        // Classification steps are constrained to the taxonomy's labels.
+        config.response_format = [](const InferenceRequest& request) {
+            const VlmPlan plan = plan_vlm(request.event.text.c_str());
+            if (plan.schema.empty()) return std::string();
+            return R"({"type":"json_schema","json_schema":{"name":"scene","schema":)" + plan.schema + "}}";
         };
         soc_vlm = std::make_unique<openai::CurlChatInferenceEngine>(config);
         // One 448x448 tile per frame, as the production build is compiled
@@ -542,6 +589,17 @@ int main(int argc, char** argv) {
     }
     GlassesSimulator sim(config, backends, log, std::move(tiny), std::move(scene));
     sim_ptr = &sim;
+    if (!o.imu.empty()) {
+        ImuScript imu;
+        if (!load_imu_json(o.imu, imu, error)) {
+            std::cerr << error << '\n';
+            return 2;
+        }
+        log(0, "IMU", "6 轴 IMU 仿真：" + o.imu + "（" + std::to_string(imu.rate_hz) + " Hz，" +
+                         std::to_string(imu.segments.size()) + " 段，" + std::to_string(imu.samples.size()) +
+                         " 个录制采样）");
+        sim.set_imu(std::move(imu));
+    }
 
     // Camera input: a video file, or the synthetic picture.
     std::string source_name = "合成画面";
@@ -790,6 +848,49 @@ int main(int argc, char** argv) {
             json::append_string(status, std::string(label_name(truth.label)) +
                                             (truth.detail.empty() ? "" : " " + truth.detail));
             status += numbers;
+            const SimSnapshot snap = sim.snapshot();
+            if (snap.imu) {
+                // The IMU panel: verdict, features, and the last 4 s of samples
+                // thinned to ~25 Hz (flat [x, y, z, x, y, z, ...] per sensor).
+                status.pop_back();  // reopen the top-level object
+                char head[320];
+                std::snprintf(head, sizeof(head),
+                              ",\"imu\":{\"activity\":\"%s\",\"zh\":\"%s\",\"conf\":%u,\"gps\":%.1f,"
+                              "\"var\":%.3f,\"vib\":%.3f,\"per\":%.2f,\"cad\":%.2f,\"span\":%llu",
+                              activity_id(snap.motion.activity), activity_zh(snap.motion.activity),
+                              snap.motion.confidence, snap.gps_kmh, snap.motion_features.variation,
+                              snap.motion_features.vibration, snap.motion_features.periodicity,
+                              snap.motion_features.cadence_hz,
+                              static_cast<unsigned long long>(kImuHistoryMs));
+                char extra[400];
+                const bool heard = snap.last_sound.type != SoundType::none;
+                std::snprintf(extra, sizeof(extra),
+                              ",\"worn\":%s,\"ambient\":\"%s\",\"sound\":\"%s%s\",\"sound_ago\":%lld,"
+                              "\"head_rate\":%.2f,\"still_ms\":%llu,\"pitch\":%.1f,\"blurred\":%u,\"gazes\":%u",
+                              snap.worn ? "true" : "false", ambient_zh(snap.ambient),
+                              heard ? sound_dir_zh(snap.last_sound.dir) : "",
+                              heard ? sound_type_zh(snap.last_sound.type) : "",
+                              heard ? static_cast<long long>(snap.t) - static_cast<long long>(snap.last_sound.t) : -1LL,
+                              static_cast<double>(snap.head.rate),
+                              static_cast<unsigned long long>(snap.head.still_ms),
+                              static_cast<double>(snap.head.pitch_deg), snap.blurred, snap.gazes);
+                std::string a = ",\"a\":[", g = ",\"g\":[", ts = ",\"t\":[";
+                const std::size_t stride =
+                    static_cast<std::size_t>(std::max(1, snap.imu_rate_hz / 25));
+                bool first = true;
+                char num[96];
+                for (std::size_t i = 0; i < snap.imu_recent.size(); i += stride) {
+                    const ImuSample& x = snap.imu_recent[i];
+                    const char* sep = first ? "" : ",";
+                    std::snprintf(num, sizeof(num), "%s%.2f,%.2f,%.2f", sep, x.ax, x.ay, x.az);
+                    a += num;
+                    std::snprintf(num, sizeof(num), "%s%.3f,%.3f,%.3f", sep, x.gx, x.gy, x.gz);
+                    g += num;
+                    ts += sep + std::to_string(static_cast<long long>(snap.t) - static_cast<long long>(x.t));
+                    first = false;
+                }
+                status += head + std::string(extra) + a + "]" + g + "]" + ts + "]}}";
+            }
             view->publish_state(status);
             std::string line;
             while (view->next_command(line)) {

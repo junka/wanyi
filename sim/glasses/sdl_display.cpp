@@ -7,7 +7,9 @@
 #include <SDL3_ttf/SDL_ttf.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -114,6 +116,75 @@ struct SdlDisplay::Impl {
         color(c);
         const SDL_FRect rect{x, y, w, h};
         SDL_RenderRect(renderer, &rect);
+    }
+
+    // The IMU strip: activity, features, and the last seconds of the
+    // accelerometer (three axes and |a|) as a plot.
+    float draw_imu(float x, float y, float w) {
+        if (!status.imu) return y;
+        const MotionState& m = status.motion;
+        const MotionFeatures& f = status.motion_features;
+        std::string head = std::string("IMU 运动：") + activity_zh(m.activity);
+        if (m.confidence > 0) head += fmt(" %u%%", m.confidence);
+        if (status.gps_kmh >= 0) head += fmt(" · GPS %.0f km/h", static_cast<double>(status.gps_kmh));
+        draw_text(head, x, y, small, m.activity == Activity::unknown ? kDim : kOk);
+        y += 18;
+        std::string sensors = std::string(status.worn ? "戴着" : "摘下") + " · 环境声 " + ambient_zh(status.ambient);
+        const bool heard = status.last_sound.type != SoundType::none;
+        const bool fresh = heard && status.t - status.last_sound.t < 5000;
+        if (heard) {
+            sensors += std::string(" · ") + sound_dir_zh(status.last_sound.dir) + sound_type_zh(status.last_sound.type) +
+                       fmt(" %.0f s 前", static_cast<double>(status.t - status.last_sound.t) / 1000.0);
+        }
+        draw_text(sensors, x, y, small, !status.worn || fresh ? kWarn : kText);
+        y += 18;
+        draw_text(fmt("头部 %.2f rad/s%s · 静止 %.0f s · 低头 %.0f° · 模糊 %u · 注视 %u",
+                      static_cast<double>(status.head.rate), status.head.rate > kBlurGyroRate ? "（模糊）" : "",
+                      static_cast<double>(status.head.still_ms) / 1000.0, static_cast<double>(status.head.pitch_deg),
+                      status.blurred, status.gazes),
+                  x, y, small, kDim);
+        y += 18;
+        draw_text(fmt("波动 %.2f  振动 %.2f  步频周期性 %.2f%s", static_cast<double>(f.variation),
+                      static_cast<double>(f.vibration), static_cast<double>(f.periodicity),
+                      f.periodicity > 0.5f ? fmt(" @ %.1f Hz", static_cast<double>(f.cadence_hz)).c_str() : ""),
+                  x, y, small, kDim);
+        y += 20;
+        const float h = 58;
+        std::string range;
+        fill(x, y, w, h, Color{11, 13, 17, 255});
+        const std::vector<ImuSample>& s = status.imu_recent;
+        if (s.size() >= 2) {
+            float lo = 1e9f, hi = -1e9f;
+            std::vector<std::array<float, 4>> v(s.size());
+            for (std::size_t i = 0; i < s.size(); ++i) {
+                v[i] = {s[i].ax, s[i].ay, s[i].az, std::sqrt(s[i].ax * s[i].ax + s[i].ay * s[i].ay + s[i].az * s[i].az)};
+                for (float c : v[i]) { lo = std::min(lo, c); hi = std::max(hi, c); }
+            }
+            if (hi - lo < 4) { const float mid = (hi + lo) / 2; lo = mid - 2; hi = mid + 2; }
+            const auto px = [&](SimTime t) {
+                return x + w - static_cast<float>(status.t - t) / static_cast<float>(kImuHistoryMs) * w;
+            };
+            const auto py = [&](float val) { return y + h - 3 - (val - lo) / (hi - lo) * (h - 6); };
+            const Color colors[4] = {Color{255, 107, 107, 255}, kOk, kAccent, kWarn};
+            std::vector<SDL_FPoint> pts(s.size());
+            // |a| first and doubled, the axes over it (ay and |a| overlap at rest).
+            for (int k : {3, 0, 1, 2}) {
+                const float dy = k == 3 ? 1.0f : 0.0f;
+                for (float off : {0.0f, dy}) {
+                    for (std::size_t i = 0; i < s.size(); ++i) {
+                        pts[i] = {px(s[i].t), py(v[i][static_cast<std::size_t>(k)]) + off};
+                    }
+                    color(colors[k]);
+                    SDL_RenderLines(renderer, pts.data(), static_cast<int>(pts.size()));
+                    if (dy == 0.0f) break;
+                }
+            }
+            range = fmt(" · %.0f…%.0f m/s²", static_cast<double>(lo), static_cast<double>(hi));
+        }
+        outline(x, y, w, h, kLine);
+        y += h + 4;
+        draw_text("ax 红  ay 绿  az 蓝  |a| 橙 · 最近 4 s" + range, x, y, small, kDim);
+        return y + 22;
     }
 
     const TextTexture* text_texture(const std::string& text, Size size, Color c, int wrap) {
@@ -439,6 +510,7 @@ struct SdlDisplay::Impl {
             y += 20;
         }
         y += 8;
+        y = draw_imu(x, y, w);
 
         // Input / help.
         if (typing) {

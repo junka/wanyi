@@ -9,6 +9,7 @@
 #include "link_rpc.hpp"
 #include "linux_adapters.hpp"
 #include "pairing_store.hpp"
+#include "phone_context.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -346,12 +347,137 @@ bool test_soc_input() {
 
 }  // namespace
 
+// The phone's sensors at a coffee shop, riding speed when asked.
+class FakePhoneSensors final : public link::IPhoneSensors {
+public:
+    bool read(link::PhoneSnapshot& s) override {
+        s = link::PhoneSnapshot{};
+        s.has_location = true;
+        s.latitude = 31.23456;
+        s.longitude = 121.47891;
+        s.accuracy_m = 12;
+        s.place = "星巴克";
+        s.place_category = "咖啡店";
+        s.locality = "上海市黄浦区";
+        s.country = "中国";
+        s.activity = "cycling";
+        s.activity_confidence = 90;
+        s.speed_kmh = 18;
+        s.course_deg = 45;
+        s.has_pressure = true;
+        s.pressure_kpa = 100.9f;
+        s.altitude_change_m = 12;
+        s.local_time = "周五 18:42";
+        return true;
+    }
+};
+
+// Calls phone_sensors once, then a glasses tool, then replies.
+class ScriptedEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        seen.push_back(request);
+        id = static_cast<RequestId>(seen.size());
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        decision = AgentDecision{};
+        const InferenceRequest& r = seen[id - 1];
+        if (r.steps.count == 0) {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("phone_sensors");
+            decision.tool_args.assign("motion");
+        } else if (r.steps.count == 1) {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("echo");
+            decision.tool_args.assign("hi");
+        } else {
+            decision.text.assign("ok");
+        }
+        return PollStatus::ready;
+    }
+    void cancel(RequestId) noexcept override {}
+    std::vector<InferenceRequest> seen;
+};
+
+bool test_phone_context() {
+    const link::GlassesContext g = link::parse_glasses_context(
+        "glasses scene: commerce/pay_code (消费 › 收款码)\nglasses motion: still\nglasses ambient: restaurant\n");
+    bool ok = expect(g.domain == "commerce" && g.kind == "pay_code" && g.motion == "still" && g.ambient == "restaurant",
+                     "the glasses' context is read from the device context");
+    ok = expect((link::phone_fields_for(g) & link::kPhonePlace) != 0 &&
+                    (link::phone_fields_for(g) & link::kPhoneMotion) == 0,
+                "commerce: the place, not the motion") && ok;
+    const link::GlassesContext riding = link::parse_glasses_context("glasses motion: riding\n");
+    ok = expect((link::phone_fields_for(riding) & link::kPhoneMotion) != 0, "riding: the motion") && ok;
+    FakePhoneSensors sensors;
+    link::PhoneSnapshot snap;
+    sensors.read(snap);
+    const std::string all = link::format_phone_block(snap, link::kPhoneAll);
+    ok = expect(all.find("phone place: 星巴克（咖啡店），上海市黄浦区，中国") != std::string::npos &&
+                    all.find("cycling (90%), 18 km/h，朝东北") != std::string::npos &&
+                    all.find("+12 m") != std::string::npos && all.find("31.23") == std::string::npos,
+                "phone block: place, motion, altitude; no coordinates unless asked") && ok;
+    ok = expect(link::format_phone_block(snap, link::parse_phone_fields("coords")).find("31.23456") != std::string::npos,
+                "coordinates only on explicit request") && ok;
+
+    ScriptedEngine inner;
+    std::vector<std::string> notes;
+    link::PhoneContextEngine engine(inner, sensors, [&notes](const std::string& n) { notes.push_back(n); });
+    InferenceRequest request;
+    request.event.text.assign("这家店叫什么");
+    request.device_context.assign("glasses scene: commerce/dining (消费 › 用餐)\n");
+    request.tools.count = 1;
+    request.tools.items[0].name.assign("echo");
+    RequestId id = 0;
+    ok = expect(engine.submit(request, id), "the phone engine accepts the request") && ok;
+    AgentDecision d;
+    PollStatus st = engine.poll(id, d);
+    ok = expect(st == PollStatus::pending && engine.phone_tool_calls() == 1,
+                "phone_sensors is answered on the phone, the model asked again") && ok;
+    const InferenceRequest& first = inner.seen[0];
+    const std::string ctx(first.device_context.c_str());
+    ok = expect(ctx.find("glasses scene: commerce/dining") == 0 && ctx.find("phone place: 星巴克") != std::string::npos &&
+                    ctx.find("phone motion") == std::string::npos,
+                "by scene, the phone adds its place to the glasses' context") && ok;
+    bool tool_offered = false;
+    for (std::size_t i = 0; i < first.tools.count; ++i) {
+        tool_offered = tool_offered || (std::string(first.tools.items[i].name.c_str()) == "phone_sensors" &&
+                                        !first.tools.items[i].description.empty());
+    }
+    ok = expect(tool_offered, "the model is offered phone_sensors next to the glasses' tools") && ok;
+    ok = expect(inner.seen.size() == 2 && inner.seen[1].steps.count == 1 &&
+                    std::string(inner.seen[1].steps.items[0].result.c_str()).find("18 km/h") != std::string::npos,
+                "the tool result goes back to the model as a step") && ok;
+    st = engine.poll(id, d);
+    ok = expect(st == PollStatus::ready && d.kind == DecisionKind::call_tool &&
+                    std::string(d.tool_name.c_str()) == "echo",
+                "a glasses tool call goes back to the glasses") && ok;
+
+    std::string wire;
+    link::write_inference_request(wire, first);
+    claude::json::Value v;
+    std::string error;
+    InferenceRequest back;
+    ok = expect(claude::json::parse(wire, v, error) && link::read_inference_request(v, back) &&
+                    std::string(back.device_context.c_str()) == ctx,
+                "the device context crosses the link") && ok;
+    std::string old_wire;
+    InferenceRequest plain;
+    link::write_inference_request(old_wire, plain);
+    ok = expect(old_wire.find("device_context") == std::string::npos && claude::json::parse(old_wire, v, error) &&
+                    link::read_inference_request(v, back) && back.device_context.empty(),
+                "without context the frame is unchanged (older peers)") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_crypto();
     ok = test_codec() && ok;
     ok = test_soc_input() && ok;
     ok = test_pairing() && ok;
     ok = test_remote_core() && ok;
+    ok = test_phone_context() && ok;
     if (!ok) {
         return 1;
     }

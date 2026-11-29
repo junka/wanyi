@@ -32,7 +32,7 @@ std::uint16_t crc16_ccitt(const std::uint8_t* data, std::size_t size) noexcept {
 std::size_t encode_ipc(const IpcMessage& message, std::uint8_t* out, std::size_t capacity) noexcept {
     const char* text = message.type == IpcType::hud ? message.text : message.trigger.detail;
     const std::size_t text_len = std::strlen(text);
-    const std::size_t payload = 9 + text_len;
+    const std::size_t payload = 11 + text_len;
     const std::size_t total = 3 + payload + 2;
     if (total > capacity || payload > 255) {
         return 0;
@@ -49,6 +49,8 @@ std::size_t encode_ipc(const IpcMessage& message, std::uint8_t* out, std::size_t
     for (int b = 0; b < 4; ++b) {
         out[i++] = static_cast<std::uint8_t>(t.frame_seq >> (8 * b));
     }
+    out[i++] = static_cast<std::uint8_t>(t.motion);
+    out[i++] = static_cast<std::uint8_t>(t.ambient);
     out[i++] = static_cast<std::uint8_t>(text_len);
     std::memcpy(out + i, text, text_len);
     i += text_len;
@@ -59,7 +61,7 @@ std::size_t encode_ipc(const IpcMessage& message, std::uint8_t* out, std::size_t
 }
 
 bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message) noexcept {
-    if (size < 5 || data[0] != 0xA5 || size != 3u + data[2] + 2u || data[2] < 9) {
+    if (size < 5 || data[0] != 0xA5 || size != 3u + data[2] + 2u || data[2] < 11) {
         return false;
     }
     const std::uint16_t crc = crc16_ccitt(data, size - 2);
@@ -67,7 +69,7 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
         return false;
     }
     message = IpcMessage{};
-    if (data[1] < 1 || data[1] > 4 || data[3] > 3 || data[4] >= kLabelCount) {
+    if (data[1] < 1 || data[1] > 5 || data[3] > 3 || data[4] >= kLabelCount || data[11] > 5 || data[12] > 5) {
         return false;
     }
     message.type = static_cast<IpcType>(data[1]);
@@ -80,8 +82,10 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
     for (int b = 0; b < 4; ++b) {
         t.frame_seq |= static_cast<std::uint32_t>(data[7 + b]) << (8 * b);
     }
-    const std::size_t text_len = data[11];
-    if (12 + text_len != size - 2) {
+    t.motion = static_cast<Activity>(data[11]);
+    t.ambient = static_cast<Ambient>(data[12]);
+    const std::size_t text_len = data[13];
+    if (14 + text_len != size - 2) {
         return false;
     }
     char* target = message.type == IpcType::hud ? message.text : t.detail;
@@ -90,7 +94,7 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
     if (text_len >= capacity) {
         return false;
     }
-    std::memcpy(target, data + 12, text_len);
+    std::memcpy(target, data + 14, text_len);
     target[text_len] = '\0';
     return true;
 }

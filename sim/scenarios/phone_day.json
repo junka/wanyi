@@ -1,0 +1,12 @@
+{
+  "timeline": [
+    {"t": 0, "place": "南京东路步行街", "category": "商业街", "locality": "上海市黄浦区", "country": "中国",
+     "lat": 31.2367, "lon": 121.4805, "accuracy_m": 15, "activity": "walking", "activity_confidence": 80,
+     "speed_kmh": 4, "course_deg": 90, "pressure_kpa": 101.2, "altitude_change_m": 0,
+     "local_time": "周五 18:40", "battery": 76},
+    {"t": 20, "place": "星巴克（南京东路店）", "category": "咖啡店", "activity": "stationary",
+     "speed_kmh": 0, "local_time": "周五 18:41"},
+    {"t": 40, "place": "", "category": "", "locality": "上海市黄浦区", "activity": "cycling",
+     "activity_confidence": 90, "speed_kmh": 18, "course_deg": 45, "local_time": "周五 18:42"}
+  ]
+}

@@ -41,14 +41,25 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     custom_scene_ = std::move(scene);
     ISceneModel& scene_model =
         custom_scene_ ? *custom_scene_ : static_cast<ISceneModel&>(scene_model_);
+    if (!backends.phone_speed) {
+        backends.phone_speed = [this] { return imu_ ? imu_->gps_speed(now_) : -1.0f; };
+    }
     soc_ = std::make_unique<SocNode>(config_.soc, camera_, ipc_, scene_model, local_llm_, speaker_,
                                      power_, std::move(backends), log_);
     McuNode* mcu = mcu_.get();
     SocNode* soc = soc_.get();
     camera_.set_mcu_sink([mcu](const FramePtr& frame) { mcu->on_frame(frame); });
+    camera_.set_gyro_probe([this] { return imu_ ? imu_->gyro_rate() : 0.0f; });
     camera_.set_soc_sink([soc](const FramePtr& frame) { soc->on_frame(frame); });
     power_.set(Rail::camera, config_.power.camera_low_mw, 0);
 }
+
+void GlassesSimulator::set_imu(ImuScript script) {
+    mcu_->set_imu_rate(script.rate_hz);
+    imu_ = std::make_unique<ImuSimulator>(std::move(script), config_.seed);
+}
+
+const MotionState& GlassesSimulator::mcu_motion() const { return mcu_->motion(); }
 
 void GlassesSimulator::set_scene(Label label, const std::string& detail) {
     camera_.set_scene({label, detail});
@@ -110,6 +121,68 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         tap();
     } else if (step.command == "fall") {
         fall();
+    } else if (step.command == "wear" || step.command == "sound" || step.command == "ambient" ||
+               step.command == "head") {
+        if (!imu_) set_imu(ImuScript{});
+        std::istringstream args(step.args);
+        std::string a, b;
+        float c = -1, d = -1;
+        args >> a >> b >> c >> d;
+        if (step.command == "wear") {
+            if (a != "on" && a != "off") {
+                error = "wear takes on|off";
+                return false;
+            }
+            imu_->set_worn(a == "on", now_);
+        } else if (step.command == "sound") {
+            SoundSpec sound;
+            sound.t = now_;
+            if (!parse_sound_type(a, sound.type) || (!b.empty() && !parse_sound_dir(b, sound.dir))) {
+                error = "sound takes speech|horn|siren|bike_bell|dog_bark|alarm [front|left|right|back|left_back|right_back] [dB]";
+                return false;
+            }
+            if (c > 0) sound.level = static_cast<std::uint8_t>(c);
+            imu_->add_sound(sound);
+        } else if (step.command == "ambient") {
+            Ambient ambient = Ambient::unknown;
+            if (!parse_ambient(a, ambient)) {
+                error = "ambient takes quiet_indoor|street|restaurant|vehicle_cabin|nature";
+                return false;
+            }
+            imu_->set_ambient(ambient, now_);
+        } else {
+            HeadAction h;
+            h.from = now_;
+            if (a == "turn") {
+                h.kind = b == "right" ? HeadAction::Kind::turn_right : HeadAction::Kind::turn_left;
+                h.until = now_ + 600;
+            } else if (a == "dwell") {
+                h.kind = HeadAction::Kind::dwell;
+                h.pitch_deg = std::strtof(b.empty() ? "25" : b.c_str(), nullptr);
+                h.until = now_ + static_cast<SimTime>((c > 0 ? c : 3.0f) * 1000);
+            } else {
+                error = "head takes turn left|right, or dwell <pitch degrees> <seconds>";
+                return false;
+            }
+            imu_->add_head(h);
+        }
+    } else if (step.command == "motion" || step.command == "imu_fall") {
+        if (!imu_) set_imu(ImuScript{});
+        if (step.command == "imu_fall") {
+            imu_->add_fall(now_);
+        } else {
+            std::istringstream args(step.args);
+            std::string mode;
+            float speed = -1;
+            args >> mode >> speed;
+            Activity activity = Activity::still;
+            if (!parse_activity(mode, activity)) {
+                error = "motion takes still|walk|run|ride|vehicle [km/h]";
+                return false;
+            }
+            imu_->set_mode(activity, speed, now_);
+            if (log_) log_(now_, "IMU", "仿真运动：" + std::string(activity_zh(activity)));
+        }
     } else if (step.command != "end") {
         error = "unknown command " + step.command;
         return false;
@@ -135,12 +208,37 @@ void GlassesSimulator::step(SimTime t) {
         ++next_step_;
     }
     camera_.tick(now_);
+    if (imu_) {
+        // Proximity, audio and IMU front ends of the MCU.
+        const bool worn = imu_->worn(now_);
+        mcu_->on_wear(worn);
+        camera_.set_powered(worn);
+        mcu_->set_ambient(imu_->ambient(now_));
+        sound_buf_.clear();
+        imu_->sounds_until(now_, sound_buf_);
+        for (const SoundSpec& s : sound_buf_) {
+            mcu_->on_sound(s.type, s.dir, s.level);
+            last_sound_ = s;
+        }
+        imu_buf_.clear();
+        imu_->samples_until(now_, imu_buf_);
+        for (const ImuSample& s : imu_buf_) {
+            mcu_->on_imu(s);
+            imu_history_.push_back(s);
+        }
+        while (!imu_history_.empty() && now_ - imu_history_.front().t > kImuHistoryMs) {
+            imu_history_.pop_front();
+        }
+    }
     mcu_->tick(now_);
     soc_->tick(now_);
-    const bool full = camera_.soc_stream();
-    if (full != camera_full_) {
-        camera_full_ = full;
-        power_.set(Rail::camera, full ? config_.power.camera_full_mw : config_.power.camera_low_mw,
+    const int camera_state = !camera_.powered() ? 0 : camera_.soc_stream() ? 2 : 1;
+    if (camera_state != camera_state_) {
+        camera_state_ = camera_state;
+        power_.set(Rail::camera,
+                   camera_state == 0   ? 0.0
+                   : camera_state == 2 ? config_.power.camera_full_mw
+                                       : config_.power.camera_low_mw,
                    now_);
     }
     power_.advance(now_);
@@ -197,6 +295,20 @@ SimSnapshot GlassesSimulator::snapshot() const {
     }
     for (std::size_t i = 0; i < kRailCount; ++i) {
         s.rails_mwh[i] = power_.energy_mwh(static_cast<Rail>(i));
+    }
+    if (imu_) {
+        s.imu = true;
+        s.imu_rate_hz = imu_->rate_hz();
+        s.motion = mcu_->motion();
+        s.motion_features = mcu_->motion_features();
+        s.gps_kmh = imu_->gps_speed(now_);
+        s.imu_recent.assign(imu_history_.begin(), imu_history_.end());
+        s.worn = mcu_->worn();
+        s.ambient = mcu_->ambient();
+        s.head = mcu_->head();
+        s.last_sound = last_sound_;
+        s.blurred = mcu_->stats().blurred;
+        s.gazes = mcu_->stats().gazes;
     }
     s.soc_npu_ms = soc_->inference().npu_ms();
     s.soc_cpu_ms = soc_->inference().cpu_ms();

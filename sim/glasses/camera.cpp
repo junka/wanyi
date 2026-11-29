@@ -26,6 +26,7 @@ FramePtr MipiCamera::capture(SimTime t, bool for_mcu) {
     frame->seq = seq_ + 1;
     frame->t = t;
     frame->truth = truth_;
+    frame->gyro_rate = gyro_probe_ ? gyro_probe_() : 0.0f;
     if (!source_->next(truth_, frame->seq, frame->rgb)) {
         ended_ = true;
         return nullptr;
@@ -78,6 +79,9 @@ void MipiCamera::tick(SimTime now) {
             observer_(frame, CameraTap::sensor);
         }
         // Both receivers get the same buffer: no copy, no re-capture.
+        if (!powered_) {
+            continue;
+        }
         if (for_mcu) {
             ++mcu_frames_;
             if (mcu_sink_) mcu_sink_(frame);

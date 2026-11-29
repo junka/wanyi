@@ -109,6 +109,17 @@ public:
     virtual std::string take_utterance() = 0;
     virtual bool phone_connected() const = 0;
     virtual void log(const std::string& text) = 0;
+    // A real vision-language model runs on the SoC (InternVL), not only the
+    // simulated keyword model: local translation and description are good.
+    virtual bool local_vision_model() const { return false; }
+    // Hands a confirmed action to the phone (kind "pay" / "open_link" with
+    // the QR text); the phone opens the payment app or the link. False when
+    // the phone is not connected.
+    virtual bool hand_off(const std::string& kind, const std::string& payload) {
+        (void)kind;
+        (void)payload;
+        return false;
+    }
 };
 
 class SocApp {
@@ -119,6 +130,12 @@ public:
     // Run the medium vision model on a fresh frame before on_trigger.
     virtual bool needs_scene(const Trigger& trigger) const {
         return trigger.reason == TriggerReason::perception;
+    }
+    // The same, knowing what the user said after the wake word (empty for
+    // other triggers): a voice command about what is in view needs a scene.
+    virtual bool needs_scene_for(const Trigger& trigger, const std::string& utterance) const {
+        (void)utterance;
+        return needs_scene(trigger);
     }
     // scene is null when needs_scene was false.
     virtual void on_trigger(const Trigger& trigger, const SceneResult* scene, SocContext& ctx) = 0;

@@ -1,5 +1,6 @@
 #include "mcu_node.hpp"
 
+#include <cstdio>
 #include <cstring>
 
 namespace agent::glasses {
@@ -103,6 +104,12 @@ void McuNode::add_skill(McuSkill* skill) {
 
 void McuNode::on_frame(const FramePtr& frame) {
     ++stats_.frames_in;
+    // Gyro metadata says the head was turning fast: the frame is blurred,
+    // skip it rather than spend the NPU on it (the next one comes in 1 s).
+    if (frame->gyro_rate > kBlurGyroRate) {
+        ++stats_.blurred;
+        return;
+    }
     if (frames_.size() >= 2) {
         frames_.pop_front();
         ++stats_.frames_dropped;
@@ -111,10 +118,47 @@ void McuNode::on_frame(const FramePtr& frame) {
 }
 
 void McuNode::on_sensor(SensorKind kind, SimTime now) {
+    SensorEvent event;
+    event.kind = kind;
+    event.t = now;
+    on_sensor_event(event);
+}
+
+void McuNode::on_sensor_event(const SensorEvent& event) {
     if (sensors_.size() >= 8) {
         sensors_.pop_front();
     }
-    sensors_.push_back({kind, now});
+    sensors_.push_back(event);
+}
+
+void McuNode::on_wear(bool worn) {
+    if (worn == worn_) return;
+    worn_ = worn;
+    frames_.clear();
+    if (log_) {
+        log_(now_, "MCU", worn ? "佩戴检测：戴上，打开相机" : "佩戴检测：摘下，关闭相机，暂停感知和跌倒检测");
+    }
+}
+
+void McuNode::on_sound(SoundType type, SoundDir dir, std::uint8_t level) {
+    if (!worn_ || type == SoundType::none) return;
+    ++stats_.sounds;
+    if (log_) {
+        log_(now_, "MCU", std::string("声音：") + sound_dir_zh(dir) + sound_type_zh(type) + " " +
+                             std::to_string(level) + " dB");
+    }
+    SensorEvent event;
+    event.kind = SensorKind::sound;
+    event.t = now_;
+    event.code = static_cast<std::uint8_t>(type);
+    event.dir = static_cast<std::uint8_t>(dir);
+    on_sensor_event(event);
+}
+
+void McuNode::set_ambient(Ambient ambient) {
+    if (ambient == ambient_) return;
+    ambient_ = ambient;
+    if (log_) log_(now_, "MCU", std::string("环境声：") + ambient_zh(ambient));
 }
 
 void McuNode::show(const char* text) { display_.show(now_, Core::mcu, text); }
@@ -131,6 +175,8 @@ void McuNode::send_trigger(const Trigger& trigger, const char* skill_name) {
     message.type = IpcType::trigger;
     message.trigger = trigger;
     message.trigger.t = now_;
+    message.trigger.motion = motion_.state().activity;
+    message.trigger.ambient = ambient_;
     if (!ipc_.send(Core::mcu, message, now_)) {
         if (log_) {
             log_(now_, "MCU", "核间队列已满，触发被丢弃");
@@ -226,14 +272,75 @@ void McuNode::run_ipc() {
                 soc_awake_ = false;
                 break;
             case IpcType::trigger:
+            case IpcType::motion:
                 break;
         }
+    }
+}
+
+void McuNode::on_imu(const ImuSample& sample) { motion_.push(sample); }
+
+void McuNode::run_imu() {
+    if (!worn_) {
+        motion_.take_fall();  // a dropped pair of glasses also falls and hits the floor
+        return;
+    }
+    // Gaze: the head held still for 2 s while looking down at something
+    // (pitch 10-50 degrees for 1.5 s: standing still looking ahead is not
+    // reading), standing or sitting. Once per dwell, at most every 20 s.
+    const HeadState h = motion_.head(now_);
+    const Activity act = motion_.state().activity;
+    const bool down = h.pitch_deg >= 10 && h.pitch_deg <= 50;
+    if (!down) {
+        pitch_ok_since_ = -1;
+        gaze_armed_ = true;
+    } else if (pitch_ok_since_ < 0) {
+        pitch_ok_since_ = static_cast<std::int64_t>(now_);
+    }
+    if (h.still_ms < 500) gaze_armed_ = true;
+    const bool down_long = down && static_cast<std::int64_t>(now_) - pitch_ok_since_ >= 1500;
+    if (gaze_armed_ && h.still_ms >= 2000 && down_long &&
+        (act == Activity::still || act == Activity::unknown) &&
+        static_cast<std::int64_t>(now_) - last_gaze_ >= 20000) {
+        gaze_armed_ = false;
+        last_gaze_ = static_cast<std::int64_t>(now_);
+        ++stats_.gazes;
+        if (log_) {
+            char line[96];
+            std::snprintf(line, sizeof(line), "陀螺仪：头部静止 %.1f s，低头 %.0f°，判定在看东西",
+                          static_cast<double>(h.still_ms) / 1000.0, static_cast<double>(h.pitch_deg));
+            log_(now_, "MCU", line);
+        }
+        on_sensor(SensorKind::gaze, now_);
+    }
+    if (motion_.take_fall()) {
+        if (log_) log_(now_, "MCU", "IMU：失重后撞击，判定跌倒");
+        on_sensor(SensorKind::fall, now_);
+    }
+    if (!motion_.update(now_)) {
+        return;
+    }
+    const MotionState& m = motion_.state();
+    const MotionFeatures& f = motion_.features();
+    if (log_) {
+        char line[160];
+        std::snprintf(line, sizeof(line), "IMU：%s（波动 %.2f，振动 %.2f，步频周期性 %.2f @ %.1f Hz）",
+                      activity_zh(m.activity), f.variation, f.vibration, f.periodicity, f.cadence_hz);
+        log_(now_, "MCU", line);
+    }
+    if (soc_awake_) {
+        IpcMessage message;
+        message.type = IpcType::motion;
+        message.trigger.motion = m.activity;
+        message.trigger.score = m.confidence;
+        ipc_.send(Core::mcu, message, now_);
     }
 }
 
 void McuNode::tick(SimTime now) {
     now_ = now;
     run_ipc();
+    run_imu();
     run_sensors();
     run_perception();
     core_->tick(static_cast<std::uint32_t>(now));

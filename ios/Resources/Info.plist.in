@@ -30,6 +30,10 @@
 	<string>开启语音唤醒后，应用在前台时用麦克风监听你设置的唤醒词。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>语音输入、通话和唤醒词需要语音识别。优先在本机识别；若系统未开启“听写”，音频会发送给 Apple 识别。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>眼镜或你提问时，把所在地点（店名、街区）和移动速度提供给 Agent，让回答更贴合当下；坐标只在需要导航时使用。</string>
+	<key>NSMotionUsageDescription</key>
+	<string>识别你在步行、骑行还是乘车，以及上下楼时的高度变化，帮助 Agent 和眼镜判断场景。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>在局域网内寻找并连接你的 AI 眼镜，替眼镜完成任务路由和大模型请求；也用于连接局域网内的本地模型服务（如 Ollama）。</string>
 	<key>NSBonjourServices</key>

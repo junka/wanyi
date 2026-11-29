@@ -47,6 +47,9 @@ struct ChatConfig {
     // (llama.cpp, an on-device runtime) reuses the template and the image
     // across questions. Returning false falls back to the default content.
     std::function<bool(const InferenceRequest&, std::string& before, std::string& after)> user_parts;
+    // A JSON value sent as "response_format" for this request (e.g. a
+    // json_schema the server enforces with constrained decoding); empty omits it.
+    std::function<std::string(const InferenceRequest&)> response_format;
 };
 
 struct RouterChatConfig {
