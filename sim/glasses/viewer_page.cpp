@@ -24,7 +24,12 @@ header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 600; }
   color: var(--dim); font-size: 12px; white-space: nowrap; }
 .chip b { color: var(--text); font-weight: 600; }
 .chip.on b { color: var(--ok); } .chip.warn b { color: var(--warn); }
-main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; padding: 16px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; padding: 16px; align-items: start; }
+.cols3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.cols3 h3 { font-size: 12px; font-weight: 600; color: var(--accent); margin: 0 0 6px; }
+.pair2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+@media (max-width: 1100px) { .pair2 { grid-template-columns: 1fr; } }
+@media (max-width: 700px) { .cols3 { grid-template-columns: 1fr; } }
 @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
 .panel h2 { font-size: 12px; font-weight: 600; color: var(--dim); margin: 0 0 8px; letter-spacing: .04em; }
@@ -114,6 +119,103 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
       <div class="caption" id="caption" style="opacity:0"></div>
     </div>
     <div class="panel">
+      <h2>统计</h2>
+      <div class="cols3">
+        <div><h3>MCU（常开）</h3><div class="grid2" id="statsMcu"></div></div>
+        <div><h3>SoC</h3><div class="grid2" id="statsSoc"></div></div>
+        <div><h3>手机 / 云端</h3><div class="grid2" id="statsPhone"></div></div>
+      </div>
+      <div class="sub" id="statsPower"></div>
+    </div>
+    <div class="pair2">
+      <div class="panel">
+        <h2>传感器（IMU 6 轴、佩戴检测、麦克风，MCU 读取）</h2>
+        <div class="row">
+          <span class="chip" id="imuChip">运动 <b id="imuAct">未接 IMU</b></span>
+          <span class="chip">手机 GPS <b id="imuGps">–</b></span>
+          <span class="chip" id="wearChip">佩戴 <b id="wear">–</b></span>
+          <span class="chip">环境声 <b id="ambient">–</b></span>
+          <span class="chip" id="soundChip">声音 <b id="sound">–</b></span>
+        </div>
+        <div class="feat">
+          <div><span>头部角速度</span><b id="hRate">–</b></div><div><span>头部静止</span><b id="hStill">–</b></div>
+          <div><span>俯仰（低头为正）</span><b id="hPitch">–</b></div><div><span>模糊帧 / 注视</span><b id="hCount">–</b></div>
+        </div>
+        <div class="feat">
+          <div><span>波动</span><b id="fVar">–</b></div><div><span>振动</span><b id="fVib">–</b></div>
+          <div><span>步频周期性</span><b id="fPer">–</b></div><div><span>步频</span><b id="fCad">–</b></div>
+        </div>
+        <canvas class="plot" id="imuAcc" height="96"></canvas>
+        <div class="legend"><span><i style="background:#ff6b6b"></i>ax</span><span><i style="background:#4cd97b"></i>ay</span>
+          <span><i style="background:#6aa8ff"></i>az</span><span><i style="background:#ffb547"></i>|a|</span>
+          <span id="accRange">加速度 m/s² · 最近 4 s</span></div>
+        <canvas class="plot" id="imuGyro" height="64"></canvas>
+        <div class="legend"><span><i style="background:#ff6b6b"></i>gx</span><span><i style="background:#4cd97b"></i>gy</span>
+          <span><i style="background:#6aa8ff"></i>gz</span><span id="gyroRange">角速度 rad/s</span></div>
+        <div class="row" style="margin-top:8px">
+          <button onclick="cmd('/motion still 0')">静止</button>
+          <button onclick="cmd('/motion walk 4')">步行</button>
+          <button onclick="cmd('/motion run 10')">跑步</button>
+          <button onclick="cmd('/motion ride 18')">骑行</button>
+          <button onclick="cmd('/motion vehicle 45')">乘车</button>
+          <button onclick="cmd('/imu_fall')">IMU 跌倒</button>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button onclick="toggleWear()" id="wearBtn">摘下</button>
+          <button onclick="cmd('/sound horn left_back 85')">左后方喇叭</button>
+          <button onclick="cmd('/sound siren front 90')">警笛</button>
+          <button onclick="cmd('/head turn left')">转头</button>
+          <button onclick="cmd('/head dwell 30 4')">低头注视 4 s</button>
+          <select onchange="if (this.value) cmd('/ambient ' + this.value); this.value = ''">
+            <option value="">环境声…</option><option value="street">街道</option><option value="restaurant">餐厅</option>
+            <option value="vehicle_cabin">车厢</option><option value="quiet_indoor">安静室内</option><option value="nature">自然</option>
+          </select>
+        </div>
+        <div class="sub">按钮切换仿真的运动模式（含 GPS 速度）；MCU 每秒判断一次，切换约滞后 3 秒。</div>
+      </div>
+      <div class="panel">
+        <h2>手机通知（iPhone ANCS → 眼镜 SoC 的蓝牙，SoC 过滤后交给 MCU 显示和振动）</h2>
+        <div class="row">
+          <span class="chip" id="ancsChip">蓝牙 <b id="ancs">–</b></span>
+          <span class="chip">收到 / 显示 <b id="nCount">0 / 0</b></span>
+          <span class="chip">蓝牙唤醒 SoC <b id="btWakes">0</b></span>
+          <span class="chip">眼镜时间 <b id="nClock">–</b></span>
+          <span class="chip" id="ringChip" style="display:none">📞 <b>来电提醒中（轻触静音）</b></span>
+        </div>
+        <div class="compose">
+          <select id="nApp">
+            <option value="com.tencent.xin social">微信</option>
+            <option value="com.apple.MobileSMS social">短信</option>
+            <option value="com.apple.mobilecal schedule">日历</option>
+            <option value="com.apple.mobilemail email">邮件</option>
+            <option value="com.taobao.taobao4iphone other">淘宝</option>
+            <option value="com.netease.news news">新闻</option>
+            <option value="com.alipay.iphoneclient business_finance">支付宝</option>
+          </select>
+          <input id="nTitle" placeholder="标题（发送人）" value="张三">
+          <input id="nText" placeholder="正文" value="晚上一起吃饭吗">
+          <button onclick="sendNotice()">推送</button>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button onclick="cmd('/notify com.apple.MobileSMS social 95588 | 您的验证码是 386521，5 分钟内有效')">验证码短信</button>
+          <button onclick="cmd('/notify com.apple.MobileSMS social 10690000 | 双十一大促，全场五折，回T退订')">短信广告</button>
+          <button onclick="flood()">群消息 ×5</button>
+          <button onclick="cmd('/notify com.tencent.xin social 李四 | 邀请你语音通话')">微信语音通话</button>
+          <button onclick="cmd('/call 妈妈 8')">来电（不接）</button>
+          <button onclick="cmd('/call 爸爸 4 answered')">来电（接听）</button>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button onclick="toggleRange()" id="rangeBtn">手机走出蓝牙范围</button>
+          <button onclick="cmd('/clock 23:30')">深夜 23:30</button>
+          <button onclick="cmd('/clock 12:00')">中午 12:00</button>
+          <button onclick="cmd('/tap')">轻触</button>
+        </div>
+        <table class="ntable" id="nRecent"></table>
+        <table class="ntable" id="nApps"></table>
+        <div class="sub">规则来自 --notify-rules，或连接的手机 App（设置 › AI 眼镜 › 通知转发）。深夜按钮配合免打扰规则使用。</div>
+      </div>
+    </div>
+    <div class="panel">
       <h2>日志</h2>
       <div id="log"></div>
     </div>
@@ -142,92 +244,6 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
       <div class="sub" id="hudLayers">640×400 全彩 · 黑色在光波导上是透明的</div>
       <div class="sub" style="margin-top:8px">显示记录</div>
       <div class="oled" id="oled"></div>
-    </div>
-    <div class="panel">
-      <h2>传感器（IMU 6 轴、佩戴检测、麦克风，MCU 读取）</h2>
-      <div class="row">
-        <span class="chip" id="imuChip">运动 <b id="imuAct">未接 IMU</b></span>
-        <span class="chip">手机 GPS <b id="imuGps">–</b></span>
-        <span class="chip" id="wearChip">佩戴 <b id="wear">–</b></span>
-        <span class="chip">环境声 <b id="ambient">–</b></span>
-        <span class="chip" id="soundChip">声音 <b id="sound">–</b></span>
-      </div>
-      <div class="feat">
-        <div><span>头部角速度</span><b id="hRate">–</b></div><div><span>头部静止</span><b id="hStill">–</b></div>
-        <div><span>俯仰（低头为正）</span><b id="hPitch">–</b></div><div><span>模糊帧 / 注视</span><b id="hCount">–</b></div>
-      </div>
-      <div class="feat">
-        <div><span>波动</span><b id="fVar">–</b></div><div><span>振动</span><b id="fVib">–</b></div>
-        <div><span>步频周期性</span><b id="fPer">–</b></div><div><span>步频</span><b id="fCad">–</b></div>
-      </div>
-      <canvas class="plot" id="imuAcc" height="96"></canvas>
-      <div class="legend"><span><i style="background:#ff6b6b"></i>ax</span><span><i style="background:#4cd97b"></i>ay</span>
-        <span><i style="background:#6aa8ff"></i>az</span><span><i style="background:#ffb547"></i>|a|</span>
-        <span id="accRange">加速度 m/s² · 最近 4 s</span></div>
-      <canvas class="plot" id="imuGyro" height="64"></canvas>
-      <div class="legend"><span><i style="background:#ff6b6b"></i>gx</span><span><i style="background:#4cd97b"></i>gy</span>
-        <span><i style="background:#6aa8ff"></i>gz</span><span id="gyroRange">角速度 rad/s</span></div>
-      <div class="row" style="margin-top:8px">
-        <button onclick="cmd('/motion still 0')">静止</button>
-        <button onclick="cmd('/motion walk 4')">步行</button>
-        <button onclick="cmd('/motion run 10')">跑步</button>
-        <button onclick="cmd('/motion ride 18')">骑行</button>
-        <button onclick="cmd('/motion vehicle 45')">乘车</button>
-        <button onclick="cmd('/imu_fall')">IMU 跌倒</button>
-      </div>
-      <div class="row" style="margin-top:6px">
-        <button onclick="toggleWear()" id="wearBtn">摘下</button>
-        <button onclick="cmd('/sound horn left_back 85')">左后方喇叭</button>
-        <button onclick="cmd('/sound siren front 90')">警笛</button>
-        <button onclick="cmd('/head turn left')">转头</button>
-        <button onclick="cmd('/head dwell 30 4')">低头注视 4 s</button>
-        <select onchange="if (this.value) cmd('/ambient ' + this.value); this.value = ''">
-          <option value="">环境声…</option><option value="street">街道</option><option value="restaurant">餐厅</option>
-          <option value="vehicle_cabin">车厢</option><option value="quiet_indoor">安静室内</option><option value="nature">自然</option>
-        </select>
-      </div>
-      <div class="sub">按钮切换仿真的运动模式（含 GPS 速度）；MCU 每秒判断一次，切换约滞后 3 秒。</div>
-    </div>
-    <div class="panel">
-      <h2>手机通知（iPhone ANCS → 眼镜 SoC 的蓝牙，SoC 过滤后交给 MCU 显示和振动）</h2>
-      <div class="row">
-        <span class="chip" id="ancsChip">蓝牙 <b id="ancs">–</b></span>
-        <span class="chip">收到 / 显示 <b id="nCount">0 / 0</b></span>
-        <span class="chip">蓝牙唤醒 SoC <b id="btWakes">0</b></span>
-        <span class="chip">眼镜时间 <b id="nClock">–</b></span>
-        <span class="chip" id="ringChip" style="display:none">📞 <b>来电提醒中（轻触静音）</b></span>
-      </div>
-      <div class="compose">
-        <select id="nApp">
-          <option value="com.tencent.xin social">微信</option>
-          <option value="com.apple.MobileSMS social">短信</option>
-          <option value="com.apple.mobilecal schedule">日历</option>
-          <option value="com.apple.mobilemail email">邮件</option>
-          <option value="com.taobao.taobao4iphone other">淘宝</option>
-          <option value="com.netease.news news">新闻</option>
-          <option value="com.alipay.iphoneclient business_finance">支付宝</option>
-        </select>
-        <input id="nTitle" placeholder="标题（发送人）" value="张三">
-        <input id="nText" placeholder="正文" value="晚上一起吃饭吗">
-        <button onclick="sendNotice()">推送</button>
-      </div>
-      <div class="row" style="margin-top:6px">
-        <button onclick="cmd('/notify com.apple.MobileSMS social 95588 | 您的验证码是 386521，5 分钟内有效')">验证码短信</button>
-        <button onclick="cmd('/notify com.apple.MobileSMS social 10690000 | 双十一大促，全场五折，回T退订')">短信广告</button>
-        <button onclick="flood()">群消息 ×5</button>
-        <button onclick="cmd('/notify com.tencent.xin social 李四 | 邀请你语音通话')">微信语音通话</button>
-        <button onclick="cmd('/call 妈妈 8')">来电（不接）</button>
-        <button onclick="cmd('/call 爸爸 4 answered')">来电（接听）</button>
-      </div>
-      <div class="row" style="margin-top:6px">
-        <button onclick="toggleRange()" id="rangeBtn">手机走出蓝牙范围</button>
-        <button onclick="cmd('/clock 23:30')">深夜 23:30</button>
-        <button onclick="cmd('/clock 12:00')">中午 12:00</button>
-        <button onclick="cmd('/tap')">轻触</button>
-      </div>
-      <table class="ntable" id="nRecent"></table>
-      <table class="ntable" id="nApps"></table>
-      <div class="sub">规则来自 --notify-rules，或连接的手机 App（设置 › AI 眼镜 › 通知转发）。深夜按钮配合免打扰规则使用。</div>
     </div>
     <div class="panel">
       <h2>控制</h2>
@@ -266,10 +282,6 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
         </div>
         <div class="sub">视频画面由模拟模型“识别”：用标注（或场景脚本）告诉模型画面里是什么。</div>
       </div>
-    </div>
-    <div class="panel">
-      <h2>统计</h2>
-      <div class="grid2" id="stats"></div>
     </div>
   </div>
 </main>
@@ -570,28 +582,38 @@ function status(s) {
   if (s.soc === 'active') icons.push('● SoC');
   if (s.link === '已连接') icons.push('📱');
   $('icons').textContent = icons.join('  ');
-  const rows = [
-    ['MCU 推理', s.mcu_inferences], ['MCU CPU', s.mcu_cpu.toFixed(1) + '%'],
-    ['触发 SoC', s.triggers], ['SoC 清醒', s.awake_pct.toFixed(0) + '%'],
+  const fill = (id, rows) => {
+    const box = $(id);
+    box.innerHTML = '';
+    rows.forEach(([k, v]) => {
+      const a = document.createElement('span'); a.textContent = k;
+      const b = document.createElement('span'); b.textContent = v;
+      box.appendChild(a); box.appendChild(b);
+    });
+  };
+  const mwh = v => v.toFixed(3) + ' mWh';
+  const n = s.notify || { received: 0, shown: 0, bt_wakes: 0, bt_awake_ms: 0, state: '–' };
+  fill('statsMcu', [
+    ['小模型推理', s.mcu_inferences], ['CPU', s.mcu_cpu.toFixed(1) + '%'],
+    ['已收帧', s.mcu_frames], ['触发 SoC', s.triggers],
+    ['MCU 能耗', mwh(s.rails.mcu)], ['相机能耗', mwh(s.rails.camera)],
+  ]);
+  fill('statsSoc', [
+    ['状态', socNames[s.soc] || s.soc], ['清醒', s.awake_pct.toFixed(0) + '%'],
     ['冷启动/恢复', s.boots + ' / ' + s.resumes], ['中模型分析', s.scenes],
-    ['SoC 中模型答', s.tiers.soc], ['手机答', s.tiers.phone],
-    ['云端答', s.tiers.cloud], ['离线回复', s.tiers.offline],
-    ['MCU 能耗', s.rails.mcu.toFixed(3) + ' mWh'], ['相机能耗', s.rails.camera.toFixed(3) + ' mWh'],
-    ['SoC 能耗', s.rails.soc.toFixed(3) + ' mWh'], ['无线能耗', s.rails.radio.toFixed(3) + ' mWh'],
-  ];
-  if (s.notify) {
-    rows.push(['通知 收到/显示', s.notify.received + ' / ' + s.notify.shown]);
-    rows.push(['蓝牙唤醒 SoC', s.notify.bt_wakes + ' 次 · ' + (s.notify.bt_awake_ms / 1000).toFixed(1) + ' s']);
-  }
+    ['本地模型答', s.tiers.soc], ['离线回复', s.tiers.offline],
+    ['蓝牙唤醒', n.bt_wakes + ' 次 · ' + (n.bt_awake_ms / 1000).toFixed(1) + ' s'], ['SoC 能耗', mwh(s.rails.soc)],
+  ]);
+  fill('statsPhone', [
+    ['链路', s.link], ['蓝牙 ANCS', ancsNames[n.state] || n.state],
+    ['手机答', s.tiers.phone], ['云端答', s.tiers.cloud],
+    ['通知 收到/显示', n.received + ' / ' + n.shown], ['无线能耗', mwh(s.rails.radio)],
+  ]);
+  $('statsPower').textContent = '整机平均 ' + s.avg_mw.toFixed(0) + ' mW · 按此续航 ' +
+    (s.battery_h > 0 ? s.battery_h.toFixed(1) + ' h' : '–');
   imu(s.imu);
   notify(s.notify);
   drawHud(s.ui);
-  $('stats').innerHTML = '';
-  rows.forEach(([k, v]) => {
-    const a = document.createElement('span'); a.textContent = k;
-    const b = document.createElement('span'); b.textContent = v;
-    $('stats').appendChild(a); $('stats').appendChild(b);
-  });
 }
 
 const es = new EventSource('/events');
