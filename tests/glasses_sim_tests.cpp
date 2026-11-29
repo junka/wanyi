@@ -980,7 +980,8 @@ bool test_hud_apps() {
     ok = expect(top() == "nav" && nav != nullptr && has_text("河南中路") && rig.sim->mcu().navigating(),
                 "voice starts navigation; the MCU draws the guidance") && ok;
     rig.sim->run_until(36500);
-    ok = expect(top() == "call" && has_text("妈妈") && rig.sim->display().screen().card(HudLayer::app) != nullptr &&
+    ok = expect(rig.sim->display().screen().visible().back()->name == "call" && has_text("妈妈") &&
+                    rig.sim->display().screen().card(HudLayer::app) != nullptr &&
                     rig.sim->display().screen().card(HudLayer::app)->name == "nav",
                 "a call covers navigation, which keeps running underneath") && ok;
     rig.sim->run_until(42000);
@@ -997,6 +998,63 @@ bool test_hud_apps() {
     ok = expect(!arrived && v.turn == Turn::left && v.step_meters == 80, "after the first turn: the next one") && ok;
     nav_view(r, r.total_meters() + 1, 4.5, arrived);
     ok = expect(arrived, "past the end: arrived") && ok;
+    return ok;
+}
+
+bool test_microled_panel() {
+    MicroLedPanel panel;
+    Framebuffer f(640, 480);
+    panel.present(f, 0);
+    bool ok = expect(!panel.on() && panel.power_mw() < 1.0, "an all-black frame keeps the emissive panel off");
+    for (int y = 100; y < 120; ++y) {
+        for (int x = 200; x < 260; ++x) {
+            std::uint8_t* p = &f.rgb[(static_cast<std::size_t>(y) * 640 + x) * 3];
+            p[0] = p[1] = p[2] = 255;
+        }
+    }
+    panel.present(f, 10);
+    const MicroLedPanel::Stats st = panel.stats();
+    ok = expect(panel.on() && st.windows == 1 && st.last_x == 200 && st.last_y == 100 && st.last_w == 60 &&
+                    st.last_h == 20 && panel.trace().back() == "0x29",
+                "only the changed window is sent (0x2A/0x2B/0x2C), then display on") && ok;
+    const double small = panel.power_mw();
+    std::fill(f.rgb.begin(), f.rgb.end(), std::uint8_t{255});
+    panel.present(f, 20);
+    ok = expect(panel.power_mw() > small * 3 && panel.stats().full == 1 && panel.apl() > 0.99,
+                "a white screen: a full write and far more power than a small lit area") && ok;
+    const std::uint64_t bytes = panel.stats().bytes;
+    panel.present(f, 30);
+    ok = expect(panel.stats().bytes == bytes, "an unchanged frame sends nothing") && ok;
+    f.clear();
+    panel.present(f, 40);
+    ok = expect(!panel.on() && panel.trace().back() == "0x28", "black again: display off") && ok;
+
+    HudRasterizer raster;
+    std::string error;
+    if (raster.load_fonts("", error)) {
+        Framebuffer t(640, 480);
+        raster.render(call_card("妈妈", "电话 · 来电", false).widgets, t, 0, 40);
+        std::size_t lit_top = 0, lit_bottom = 0;
+        for (int y = 0; y < 480; ++y) {
+            for (int x = 0; x < 640; ++x) {
+                const std::uint8_t* p = &t.rgb[(static_cast<std::size_t>(y) * 640 + x) * 3];
+                if (p[0] > 200 && p[1] > 200 && p[2] > 200) (y < 240 ? lit_top : lit_bottom)++;
+            }
+        }
+        ok = expect(lit_top > 500 && lit_bottom == 0, "the call card's text is drawn, in the top half only") && ok;
+    }
+    HudScreen screen;
+    NavView v;
+    v.dest = "星巴克";
+    screen.set(HudLayer::app, nav_card(v), 0);
+    screen.set(HudLayer::alert, call_card("妈妈", "电话 · 来电", false), 0);
+    const std::vector<const HudCard*> vis = screen.visible();
+    ok = expect(vis.size() == 2 && vis[0]->name == "nav" && vis[1]->name == "call",
+                "a call over the top half keeps navigation visible below") && ok;
+    PayView pay;
+    pay.what = "微信收款码";
+    screen.set(HudLayer::alert, pay_card(pay), 0);
+    ok = expect(screen.visible().size() == 1, "a payment card owns the whole screen") && ok;
     return ok;
 }
 
@@ -1436,6 +1494,7 @@ int main() {
     ok = test_sound_events() && ok;
     ok = test_phone_notices() && ok;
     ok = test_hud_apps() && ok;
+    ok = test_microled_panel() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

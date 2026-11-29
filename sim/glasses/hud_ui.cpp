@@ -158,8 +158,8 @@ const HudCard* HudScreen::card(HudLayer layer) const {
 std::vector<const HudCard*> HudScreen::visible() const {
     std::vector<const HudCard*> out;
     const Slot& alert = slots_[static_cast<std::size_t>(HudLayer::alert)];
-    if (alert.used) {
-        out.push_back(&alert.card);  // a call or a payment owns the screen
+    if (alert.used && alert.card.full_screen) {
+        out.push_back(&alert.card);  // a payment owns the screen
         return out;
     }
     const Slot& app = slots_[static_cast<std::size_t>(HudLayer::app)];
@@ -171,6 +171,7 @@ std::vector<const HudCard*> HudScreen::visible() const {
     }
     const Slot& toast = slots_[static_cast<std::size_t>(HudLayer::toast)];
     if (toast.used) out.push_back(&toast.card);
+    if (alert.used) out.push_back(&alert.card);  // a call over the top half
     return out;
 }
 
@@ -233,19 +234,34 @@ HudCard line_card(const std::string& line, SimTime ttl_ms) {
 }
 
 HudCard call_card(const std::string& caller, const std::string& via, bool silenced) {
+    // The top half: what was below (navigation, the watch face) stays in the
+    // bottom half, so a call does not hide the way.
     HudCard c;
     c.name = "call";
-    c.widgets.push_back(box(WidgetType::frame, 120, 70, 400, 260, palette::ok));
-    c.widgets.push_back(text(120, 130, via, 22, palette::ok, false, 1, 400));
-    c.widgets.push_back(text(120, 200, caller, 52, palette::text, true, 1, 400));
-    c.widgets.push_back(text(120, 290, silenced ? "已静音 · 请在手机上接听" : "轻触静音 · 在手机上接听", 18,
-                             palette::dim, false, 1, 400));
+    c.full_screen = false;
+    c.widgets.push_back(box(WidgetType::rect, 16, 8, kHudWidth - 32, 184, Rgb{12, 26, 18}));
+    c.widgets.push_back(box(WidgetType::rect, 16, 8, 8, 184, palette::ok));
+    c.widgets.push_back(text(48, 52, via, 22, palette::ok, true));
+    c.widgets.push_back(text(48, 122, caller, 56, palette::text, true, 0, kHudWidth - 96));
+    c.widgets.push_back(text(48, 168, silenced ? "已静音 · 请在手机上接听" : "轻触静音 · 在手机上接听", 20,
+                             silenced ? palette::dim : palette::text));
     return c;
 }
 
-HudCard nav_card(const NavView& v) {
+HudCard nav_card(const NavView& v, bool compact) {
     HudCard c;
     c.name = "nav";
+    if (compact) {
+        c.widgets.push_back(box(WidgetType::arrow, 32, 214, 110, 110, palette::nav, static_cast<std::uint8_t>(v.turn)));
+        c.widgets.push_back(text(168, 268, meters(v.step_meters), 48, palette::text, true));
+        c.widgets.push_back(text(170, 308, std::string(turn_zh(v.turn)) + (v.street.empty() ? "" : " · " + v.street), 24,
+                                 palette::nav, false, 0, kHudWidth - 200));
+        c.widgets.push_back(text(40, 372, "剩余 " + meters(v.left_meters) + " · 约 " + std::to_string(std::max(1, v.minutes)) +
+                                              " 分钟",
+                                 20, palette::dim));
+        c.widgets.push_back(text(0, 372, v.dest, 20, palette::dim, false, 2, kHudWidth - 40));
+        return c;
+    }
     c.widgets.push_back(box(WidgetType::arrow, 40, 70, 170, 170, palette::nav, static_cast<std::uint8_t>(v.turn)));
     c.widgets.push_back(text(240, 140, meters(v.step_meters), 64, palette::text, true));
     c.widgets.push_back(text(242, 190, std::string(turn_zh(v.turn)) + (v.street.empty() ? "" : " · " + v.street), 26,

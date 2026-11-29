@@ -42,7 +42,7 @@ void NotifyCenter::on_notice(const link::PhoneNotice& notice, link::AncsEvent ev
             notice.category == link::AncsCategory::incoming_call ? "电话 · 来电"
                                                                   : app + (notice.message.contains("视频", 6) ? " · 视频通话" : " · 语音通话");
         if (out_.ring_start) out_.ring_start(notice.title.c_str(), via, max_ms);
-        if (out_.toast) out_.toast(app, notice.title.c_str(), via, d.line.c_str());  // logged; the call card covers it
+        if (out_.record) out_.record(d.line.c_str());  // the call card shows it; just the log line
     }
     if (!d.speech.empty() && out_.speak) out_.speak(d.speech.c_str());
 }

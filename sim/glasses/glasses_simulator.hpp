@@ -17,6 +17,7 @@
 #include "devices.hpp"
 #include "ipc.hpp"
 #include "imu.hpp"
+#include "microled_panel.hpp"
 #include "mcu_node.hpp"
 #include "models.hpp"
 #include "power.hpp"
@@ -47,6 +48,8 @@ struct GlassesConfig {
     // Hold virtual time while the SoC waits for a host model (fast replays),
     // so the host's speed never leaks into the target's timing.
     bool lockstep = false;
+    // A CJK .ttf/.ttc for the display renderer (empty: system fonts).
+    std::string font;
 };
 
 // Applies the STM32N6 figures: an RGB NN pipe of nn_size, NPU latency and
@@ -161,11 +164,17 @@ public:
     const NotifyCenter& notify() const { return soc_->notify(); }
     bool take_notify_stats_changed() { return soc_->notify().take_stats_changed(); }
     const link::AncsSession& ancs() const { return *ancs_; }
+    // The micro-display panel (microled_panel.hpp): what it shows, its link
+    // traffic and power. The MCU redraws and sends a frame when the screen
+    // changes.
+    const MicroLedPanel& panel() const { return panel_; }
+    const HudRasterizer& rasterizer() const { return raster_; }
     bool phone_in_range() const { return phone_gatt_.connected(); }
     // The viewer's notification panel: ANCS state, counts, Bluetooth wakes,
     // the last decisions and per-app statistics, as one JSON object.
     std::string notify_json() const;
     std::string notify_report() const;
+    std::string panel_report() const;
 
 private:
     void step(SimTime t);
@@ -210,6 +219,15 @@ private:
     SimTime next_home_ = 0;
     std::string home_key_;
     std::uint32_t seen_notices_ = 0;  // shown count at the last look (tap)
+    // The watch face shows for a while after the last interaction or card,
+    // then the screen goes black (the emissive panel turns off).
+    SimTime last_ui_ = 0;
+    // The panel and the frame the MCU renders for it.
+    void refresh_panel();
+    HudRasterizer raster_;
+    MicroLedPanel panel_;
+    Framebuffer frame_{640, 480};
+    std::uint32_t drawn_version_ = ~0u;
 
 };
 

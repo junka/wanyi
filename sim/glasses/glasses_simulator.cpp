@@ -64,6 +64,11 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     nav.active = [mcu] { return mcu->navigating(); };
     soc_->set_nav_hooks(std::move(nav));
     mcu_->set_speed_probe([this] { return imu_ ? imu_->gps_speed(now_) : -1.0f; });
+    // The micro-display: fonts for the MCU's renderer, and the panel's power-on.
+    std::string font_error;
+    if (!raster_.load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
+    panel_.init(0);
+    power_.set(Rail::display, panel_.power_mw(), 0);
     // The SoC's BlueZ side of ANCS, and an iPhone in range that connects.
     ancs_ = std::make_unique<link::AncsSession>(phone_gatt_, soc_->notify().listener());
     soc_->set_notify_worn([mcu] { return mcu->worn(); });
@@ -86,6 +91,7 @@ void GlassesSimulator::set_scene(Label label, const std::string& detail) {
 }
 
 void GlassesSimulator::wake_word() {
+    last_ui_ = now_;
     if (log_) {
         log_(now_, "麦克风", "（唤醒词）");
     }
@@ -93,6 +99,7 @@ void GlassesSimulator::wake_word() {
 }
 
 void GlassesSimulator::say(const std::string& text) {
+    last_ui_ = now_;
     if (log_) {
         log_(now_, "麦克风", "（唤醒词）" + text);
     }
@@ -106,10 +113,12 @@ void GlassesSimulator::tap() {
         log_(now_, "触控", "轻触");
     }
     seen_notices_ = soc_->notify().shown();  // a look clears the unread badge
+    last_ui_ = now_;
     mcu_->on_sensor(SensorKind::touch, now_);
 }
 
 void GlassesSimulator::swipe(bool forward) {
+    last_ui_ = now_;
     if (log_) log_(now_, "触控", forward ? "前滑" : "后滑");
     SensorEvent e;
     e.kind = SensorKind::touch;
@@ -118,7 +127,36 @@ void GlassesSimulator::swipe(bool forward) {
     mcu_->on_sensor_event(e);
 }
 
+// The MCU renders the screen into a frame and sends what changed to the
+// panel; the panel's draw follows the light it emits.
+void GlassesSimulator::refresh_panel() {
+    const std::uint32_t version = display_.screen().version();
+    if (version == drawn_version_) return;
+    drawn_version_ = version;
+    std::vector<Widget> widgets;
+    for (const HudCard* card : display_.screen().visible()) {
+        widgets.insert(widgets.end(), card->widgets.begin(), card->widgets.end());
+    }
+    // The 640x400 UI area centered on the 640x480 panel.
+    raster_.render(widgets, frame_, (frame_.width - kHudWidth) / 2, (frame_.height - kHudHeight) / 2);
+    panel_.present(frame_, now_);
+    power_.set(Rail::display, panel_.power_mw(), now_);
+}
+
 void GlassesSimulator::refresh_home() {
+    constexpr SimTime kHomeTimeoutMs = 10000;
+    const HudScreen& screen = display_.screen();
+    if (screen.card(HudLayer::app) != nullptr || screen.card(HudLayer::toast) != nullptr ||
+        screen.card(HudLayer::alert) != nullptr) {
+        last_ui_ = now_;  // something is up: the watch face comes back after it
+    }
+    if (now_ - last_ui_ > kHomeTimeoutMs) {
+        if (screen.card(HudLayer::home) != nullptr) {
+            display_.clear_card(HudLayer::home);
+            home_key_.clear();
+        }
+        return;
+    }
     HomeInfo info;
     info.minute_of_day = soc_->notify().minute_of_day(now_);
     const double used = power_.total_mwh();
@@ -352,6 +390,7 @@ void GlassesSimulator::step(SimTime t) {
         next_home_ = now_ + 1000;
         refresh_home();
     }
+    refresh_panel();
     camera_.tick(now_);
     if (imu_) {
         // Proximity, audio and IMU front ends of the MCU.
@@ -471,6 +510,17 @@ SimSnapshot GlassesSimulator::snapshot() const {
     return s;
 }
 
+std::string GlassesSimulator::panel_report() const {
+    const MicroLedPanel::Stats& st = panel_.stats();
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "  显示屏（%dx%d MicroLED，MIPI DSI 命令模式）：刷新 %u 次，写窗口 %u 个（整屏 %u），"
+                  "链路 %.1f KB / %.1f ms；当前 %s，平均亮度 %.1f%%\n",
+                  panel_.spec().width, panel_.spec().height, st.presents, st.windows, st.full,
+                  static_cast<double>(st.bytes) / 1024.0, st.link_ms, panel_.on() ? "点亮" : "关闭", panel_.apl() * 100.0);
+    return line;
+}
+
 // "  通知：..." lines for the report; empty when no notification arrived.
 std::string GlassesSimulator::notify_report() const {
     const NotifyCenter& n = soc_->notify();
@@ -564,6 +614,7 @@ std::string GlassesSimulator::report() const {
         "  Agent：SoC 中模型 %u，手机 %u，云端 %u，离线 %u（SoC 模型 NPU %.1f s，CPU %.2f s）\n"
         "  核间：%u 帧 / %u 字节，CRC 错误 %u，丢弃 %u\n"
         "%s"
+        "%s"
         "  功耗：%s",
         static_cast<double>(now_) / 1000.0, m.frames_in, m.frames_dropped, m.inferences,
         now_ > 0 ? 100.0 * static_cast<double>(m.busy_ms) / static_cast<double>(now_) : 0.0,
@@ -573,7 +624,7 @@ std::string GlassesSimulator::report() const {
         tiers.count(Escalation::cloud), tiers.count(Escalation::automatic),
         static_cast<double>(tiers.npu_ms()) / 1000.0, static_cast<double>(tiers.cpu_ms()) / 1000.0,
         ipc_.frames(),
-        ipc_.bytes(), ipc_.crc_errors(), ipc_.dropped(), notify_report().c_str(), power_.report(now_).c_str());
+        ipc_.bytes(), ipc_.crc_errors(), ipc_.dropped(), notify_report().c_str(), panel_report().c_str(), power_.report(now_).c_str());
     return text;
 }
 

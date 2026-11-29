@@ -127,6 +127,9 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
     };
     out.speak = [this](const char* text) { speak(text); };
     out.worn = [this] { return notify_worn_ ? notify_worn_() : true; };
+    out.record = [this](const std::string& line) {
+        if (display_ != nullptr) display_->record(now_, Core::soc, line);
+    };
     out.ring_start = [this](const std::string& caller, const std::string& via, SimTime max_ms) {
         IpcMessage ring;
         ring.type = IpcType::ring_start;

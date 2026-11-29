@@ -38,6 +38,7 @@ struct NotifyOutputs {
     // without it show(line) is used.
     std::function<void(const std::string&, const std::string&, const std::string&, const std::string&)> toast;
     std::function<void(const std::string&, const std::string&, SimTime)> ring_start;  // caller, via, how long
+    std::function<void(const std::string&)> record;  // log a shown line without a card
     std::function<void()> ring_stop;
     std::function<void(const std::string&)> log;
 };

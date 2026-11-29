@@ -10,6 +10,7 @@ const char* rail_name(Rail rail) noexcept {
         case Rail::camera: return "相机";
         case Rail::soc: return "SoC";
         case Rail::radio: return "无线";
+        case Rail::display: return "显示屏";
     }
     return "?";
 }

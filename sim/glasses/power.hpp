@@ -10,8 +10,8 @@
 
 namespace agent::glasses {
 
-enum class Rail : std::uint8_t { mcu, camera, soc, radio };
-constexpr std::size_t kRailCount = 4;
+enum class Rail : std::uint8_t { mcu, camera, soc, radio, display };
+constexpr std::size_t kRailCount = 5;
 const char* rail_name(Rail rail) noexcept;
 
 // Typical figures for a glasses-class design; tune per hardware.

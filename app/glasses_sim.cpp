@@ -601,6 +601,7 @@ int main(int argc, char** argv) {
         }
         scene = std::move(vision);
     }
+    config.font = o.font;
     GlassesSimulator sim(config, backends, log, std::move(tiny), std::move(scene));
     sim_ptr = &sim;
     if (!o.notify_rules.empty()) {
@@ -790,6 +791,7 @@ int main(int argc, char** argv) {
     const auto start = std::chrono::steady_clock::now();
     SimTime last_link_status = 0;
     SimTime last_notify_stats = 0;
+    std::uint32_t published_panel = ~0u;
     SimTime last_view_status = 0;
     link::LinkState last_link = link::LinkState::stopped;
     while (!quit) {
@@ -857,7 +859,7 @@ int main(int argc, char** argv) {
                 "\"mcu_inferences\":%u,\"mcu_cpu\":%.2f,\"triggers\":%u,\"boots\":%u,\"resumes\":%u,"
                 "\"scenes\":%u,\"awake_pct\":%.1f,\"avg_mw\":%.1f,\"battery_h\":%.2f,"
                 "\"listening\":%s,\"tiers\":{\"soc\":%u,\"phone\":%u,\"cloud\":%u,\"offline\":%u},"
-                "\"rails\":{\"mcu\":%.4f,\"camera\":%.4f,\"soc\":%.4f,\"radio\":%.4f}}",
+                "\"rails\":{\"mcu\":%.4f,\"camera\":%.4f,\"soc\":%.4f,\"radio\":%.4f,\"display\":%.4f}}",
                 config.camera.fps, o.mcu_fps, o.soc_fps, sim.camera().mcu_frames(),
                 sim.camera().soc_frames(), m.inferences,
                 now > 0 ? 100.0 * static_cast<double>(m.busy_ms) / static_cast<double>(now) : 0.0,
@@ -868,7 +870,7 @@ int main(int argc, char** argv) {
                 tiers.count(Escalation::local), tiers.count(Escalation::phone),
                 tiers.count(Escalation::cloud), tiers.count(Escalation::automatic),
                 p.energy_mwh(Rail::mcu), p.energy_mwh(Rail::camera), p.energy_mwh(Rail::soc),
-                p.energy_mwh(Rail::radio));
+                p.energy_mwh(Rail::radio), p.energy_mwh(Rail::display));
             std::string status = "{\"type\":\"status\",\"t\":" + std::to_string(now) + ",\"soc\":\"" +
                                  soc_power_name(sim.soc().power()) + "\",\"agent\":\"" +
                                  to_string(sim.soc().agent_state()) + "\",\"link\":";
@@ -926,7 +928,37 @@ int main(int argc, char** argv) {
             }
             // The notification panel (ANCS on the SoC, docs/phone-notify.md).
             status.pop_back();
-            status += ",\"notify\":" + sim.notify_json() + ",\"ui\":" + sim.display().screen_json() + "}";
+            status += ",\"notify\":" + sim.notify_json() + ",\"ui\":" + sim.display().screen_json();
+            // The micro-display: its pixels as the "oled" stream when they change, and the driver.
+            const MicroLedPanel& panel = sim.panel();
+            if (enc != nullptr && panel.stats().version != published_panel) {
+                published_panel = panel.stats().version;
+                auto shot = std::make_shared<Frame>();
+                shot->t = sim.now();
+                shot->width = panel.pixels().width;
+                shot->height = panel.pixels().height;
+                shot->rgb = panel.pixels().rgb;
+                enc->submit("oled", shot, false);
+            }
+            const MicroLedPanel::Stats& ps = panel.stats();
+            char pnum[400];
+            std::snprintf(pnum, sizeof(pnum),
+                          ",\"panel\":{\"on\":%s,\"apl\":%.4f,\"mw\":%.1f,\"presents\":%u,\"windows\":%u,"
+                          "\"full\":%u,\"kb\":%.1f,\"link_ms\":%.2f,\"win\":[%d,%d,%d,%d],\"version\":%u,"
+                          "\"font\":%s,\"name\":",
+                          panel.on() ? "true" : "false", panel.apl(), panel.power_mw(), ps.presents, ps.windows, ps.full,
+                          static_cast<double>(ps.bytes) / 1024.0, ps.link_ms, ps.last_x, ps.last_y, ps.last_w, ps.last_h,
+                          ps.version, sim.rasterizer().has_font() ? "true" : "false");
+            status += pnum;
+            json::append_string(status, panel.spec().name);
+            status += ",\"trace\":[";
+            bool first_cmd = true;
+            for (const std::string& c : panel.trace()) {
+                if (!first_cmd) status += ",";
+                first_cmd = false;
+                json::append_string(status, c);
+            }
+            status += "]}}";
             view->publish_state(status);
             std::string line;
             while (view->next_command(line)) {

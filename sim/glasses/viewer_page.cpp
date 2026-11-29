@@ -64,8 +64,10 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; pa
 .sub { font-size: 12px; color: var(--dim); margin-top: 6px; }
 
 /* The micro-display itself (monochrome green panel). */
-#hudCanvas { width: 100%; aspect-ratio: 640 / 400; display: block; background: #000; border-radius: 10px;
-  box-shadow: inset 0 0 0 1px #262a33; }
+#oledImg { width: 100%; aspect-ratio: 640 / 480; display: block; background: #000; border-radius: 10px;
+  outline: 1px solid #262a33; image-rendering: pixelated; }
+.drv { margin-top: 6px; font-size: 12px; }
+.dcs { margin-top: 6px; font: 11px/1.45 ui-monospace, Menlo, monospace; color: #59606c; white-space: pre; overflow: hidden; }
 .oled { background: #000; border-radius: 8px; padding: 10px 12px; min-height: 120px;
   font-family: ui-monospace, "SF Mono", Menlo, monospace; color: var(--hud); font-size: 13px; }
 .oled div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -240,8 +242,10 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
         <div class="sub" style="margin:0">手机 App：设置 › AI 眼镜 › 打开“连接 AI 眼镜” → 输入配对码</div>
         <div class="code" id="pairCode">––––––</div>
       </div>
-      <canvas id="hudCanvas" width="640" height="400"></canvas>
-      <div class="sub" id="hudLayers">640×400 全彩 · 黑色在光波导上是透明的</div>
+      <img id="oledImg" alt="显示屏像素">
+      <div class="sub" id="hudLayers">640×480 MicroLED · 黑色像素不发光（在光波导上是透明的）</div>
+      <div class="grid2 drv" id="panelInfo"></div>
+      <div class="dcs" id="dcsTrace"></div>
       <div class="sub" style="margin-top:8px">显示记录</div>
       <div class="oled" id="oled"></div>
     </div>
@@ -557,6 +561,37 @@ function drawHud(ui) {
   $('hudLayers').textContent = '640×400 全彩 · 黑色在光波导上是透明的 · 当前：' + (ui.layers.join(' + ') || '空');
 }
 
+// The micro-display: the panel's pixels (the "oled" stream) and its driver.
+let panelVersion = -1;
+function loadOled(v) {
+  const img = $('oledImg');
+  img.onerror = () => setTimeout(() => { if (panelVersion === v) img.src = '/frame/oled.jpg?v=' + v + '&r=' + Date.now(); }, 300);
+  img.src = '/frame/oled.jpg?v=' + v;
+  // The JPEG is encoded off the simulation thread: fetch once more so a
+  // screen that then stays still is not left on the previous frame.
+  setTimeout(() => { if (panelVersion === v) img.src = '/frame/oled.jpg?v=' + v + '&again=1'; }, 400);
+}
+function panel(p, ui) {
+  if (!p) return;
+  if (p.version !== panelVersion) { panelVersion = p.version; loadOled(p.version); }
+  $('hudLayers').textContent = p.name + ' · 当前：' + ((ui && ui.layers.join(' + ')) || '空') +
+    (p.font ? '' : ' · 未找到中文字体');
+  const rows = [
+    ['状态', p.on ? '点亮' : '关闭（全黑，0x28）'], ['平均亮度', (p.apl * 100).toFixed(1) + '%'],
+    ['显示屏功耗', p.mw.toFixed(1) + ' mW'], ['刷新 / 窗口', p.presents + ' / ' + p.windows + '（整屏 ' + p.full + '）'],
+    ['最近窗口', p.win[2] ? p.win[2] + '×' + p.win[3] + ' @ ' + p.win[0] + ',' + p.win[1] : '–'],
+    ['DSI 链路', p.kb.toFixed(1) + ' KB · ' + p.link_ms.toFixed(1) + ' ms'],
+  ];
+  const box = $('panelInfo');
+  box.innerHTML = '';
+  rows.forEach(([k, v]) => {
+    const a = document.createElement('span'); a.textContent = k;
+    const b = document.createElement('span'); b.textContent = v;
+    box.appendChild(a); box.appendChild(b);
+  });
+  $('dcsTrace').textContent = 'DCS ' + p.trace.slice(-6).join('\n    ');
+}
+
 const socNames = { off: '关机', booting: '启动中', active: '清醒', sleeping: '休眠' };
 function status(s) {
   simNow = s.t;
@@ -597,6 +632,7 @@ function status(s) {
     ['小模型推理', s.mcu_inferences], ['CPU', s.mcu_cpu.toFixed(1) + '%'],
     ['已收帧', s.mcu_frames], ['触发 SoC', s.triggers],
     ['MCU 能耗', mwh(s.rails.mcu)], ['相机能耗', mwh(s.rails.camera)],
+    ['显示屏能耗', mwh(s.rails.display || 0)],
   ]);
   fill('statsSoc', [
     ['状态', socNames[s.soc] || s.soc], ['清醒', s.awake_pct.toFixed(0) + '%'],
@@ -613,7 +649,7 @@ function status(s) {
     (s.battery_h > 0 ? s.battery_h.toFixed(1) + ' h' : '–');
   imu(s.imu);
   notify(s.notify);
-  drawHud(s.ui);
+  panel(s.panel, s.ui);
 }
 
 const es = new EventSource('/events');

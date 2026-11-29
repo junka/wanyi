@@ -288,6 +288,7 @@ void McuNode::run_ipc() {
                 next_ring_ = now_ + 2000;  // the SoC already buzzed once
                 ring_pulses_ = 0;
                 display_.set_card(now_, HudLayer::alert, call_card(ring_caller_, ring_via_, false));
+                next_nav_ = now_;  // navigation moves to the bottom half now
                 break;
             }
             case IpcType::ring_stop:
@@ -296,6 +297,7 @@ void McuNode::run_ipc() {
                 if (const HudCard* c = display_.screen().card(HudLayer::alert); c != nullptr && c->name == "call") {
                     display_.clear_card(HudLayer::alert);
                 }
+                next_nav_ = now_;  // and back to the full layout
                 break;
             case IpcType::awake_notice:
                 soc_awake_ = true;
@@ -370,7 +372,9 @@ void McuNode::run_nav() {
         if (log_) log_(now_, "MCU", "导航：" + std::to_string(view.step_meters) + " 米后" + turn_zh(view.turn) +
                                       (view.street.empty() ? "" : "进入" + view.street));
     }
-    display_.set_card(now_, HudLayer::app, nav_card(view));
+    const HudCard* alert = display_.screen().card(HudLayer::alert);
+    const bool call_up = alert != nullptr && alert->name == "call";  // over the top half
+    display_.set_card(now_, HudLayer::app, nav_card(view, call_up));
 }
 
 void McuNode::on_imu(const ImuSample& sample) { motion_.push(sample); }

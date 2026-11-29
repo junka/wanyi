@@ -54,6 +54,9 @@ struct HudCard {
     std::string name;       // "home", "nav", "menu", ...
     std::vector<Widget> widgets;
     SimTime ttl_ms = 0;     // 0: stays until replaced or cleared
+    // An alert that covers the whole screen; false: it draws over what is
+    // below (a call in the top half while navigation stays visible).
+    bool full_screen = true;
 };
 
 // One JSON object per screen: {"layers":["home","toast"],"w":[{...},...]}.
@@ -116,7 +119,8 @@ struct NavView {
     int total_meters = 1;
     int minutes = 0;
 };
-HudCard nav_card(const NavView& view);
+// compact: the bottom half only (a call card is over the top half).
+HudCard nav_card(const NavView& view, bool compact = false);
 
 // A walking route (the phone's maps app computes it on a product; the
 // simulator makes one up for any destination).
