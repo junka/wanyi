@@ -23,6 +23,7 @@
 
 #include <array>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -47,6 +48,8 @@ public:
     void on_sensor(SensorKind kind, SimTime now);
     void tick(SimTime now);
 
+    using PerceptionObserver = std::function<void(const PerceptionResult&)>;
+    void set_perception_observer(PerceptionObserver observer) { observer_ = std::move(observer); }
     const McuStats& stats() const { return stats_; }
     bool soc_awake() const override { return soc_awake_; }
     std::uint32_t haptics() const { return haptics_; }
@@ -72,6 +75,7 @@ private:
     PowerMeter& power_;
     LogSink log_;
     std::vector<McuSkill*> skills_;
+    PerceptionObserver observer_;
     SimTime now_ = 0;
 
     // Fixed-depth queues, as FreeRTOS queues would be.

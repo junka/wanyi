@@ -1,0 +1,13 @@
+# Real-vision demo: only the wearer's actions; what is in view comes from the
+# models (sim/tools/make_demo_video.sh builds the matching video).
+#
+#   ./build-strict/wanyi_glasses_sim --video /tmp/glasses_demo.mp4 --once \
+#     --scenario sim/scenarios/real_vision.txt --mcu n6 \
+#     --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
+#     --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models --window
+#
+# 时间    命令   参数
+14s       tap                      # 看一看：SoC 中模型描述人和车
+23s       tap                      # 看到霓虹招牌：OCR 读出英文，交给手机/云端翻译
+26s       say    这是什么地方         # 复杂一点的问题
+32s       end

@@ -35,6 +35,9 @@ public:
     virtual ~ILocalLlm() = default;
     // Whether this request is within the model's ability (cheap check).
     virtual bool can_answer(const InferenceRequest& request) = 0;
+    // With a real on-device model behind the tier, everything it does not
+    // decline stays local; the default declines what can_answer rejects.
+    virtual bool declines(const InferenceRequest& request) { return !can_answer(request); }
     virtual AgentDecision answer(const InferenceRequest& request) = 0;
     virtual SimTime latency_ms() const = 0;
 };
@@ -76,6 +79,8 @@ public:
     explicit SimLocalLlm(SimTime latency_ms = 450) : latency_ms_(latency_ms) {}
     void set_scene(const SceneResult& scene) { scene_ = scene; }
     bool can_answer(const InferenceRequest& request) override;
+    // Translation, explanation, planning, writing and long requests.
+    bool declines(const InferenceRequest& request) override;
     AgentDecision answer(const InferenceRequest& request) override;
     SimTime latency_ms() const override { return latency_ms_; }
 

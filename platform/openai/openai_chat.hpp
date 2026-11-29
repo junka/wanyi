@@ -14,6 +14,7 @@
 #include "claude_router.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,21 @@ struct ChatConfig {
     std::vector<claude::ToolSpec> tools;
     // Declare InferenceRequest::tools instead of the fixed list above.
     bool per_request_tools = false;
+    // Sent when set: an output cap (0 omits it) and the sampling
+    // temperature (negative omits it; 0 is greedy, matching on-device builds).
+    std::uint32_t max_tokens = 0;
+    double temperature = -1;
+    // Replaces the shared agent system prompt when set.
+    std::string system_prompt;
+    // Send only the event text, without memory or task context. Small
+    // on-device models copy earlier answers from "Recent turns" instead of
+    // looking at the image, so the SoC VLM tier runs without them.
+    bool event_only = false;
+    // Builds the user turn as [before][images...][after] instead: fixed text
+    // first and the varying question last, so a server with a prefix cache
+    // (llama.cpp, an on-device runtime) reuses the template and the image
+    // across questions. Returning false falls back to the default content.
+    std::function<bool(const InferenceRequest&, std::string& before, std::string& after)> user_parts;
 };
 
 struct RouterChatConfig {

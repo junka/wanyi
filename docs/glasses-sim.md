@@ -81,6 +81,41 @@ cmake --preset strict && cmake --build --preset strict
 node sim/tools/screenshot.mjs http://127.0.0.1:8090/ view.png 3000
 ```
 
+### MCU 用真实模型（STM32N6）
+
+`--mcu n6` 套用 STM32N6 的参数：ISP 给 MCU 输出一路 RGB 的 NN 图像，NPU 延迟和功耗用公开数据估算。`--mcu-model` 在主机上用 ONNX Runtime 运行 ST Model Zoo 的 int8 人体检测模型（与芯片上部署的是同一个文件），这样“人”由视频像素决定，检测框会画在画面和 MCU 输入上。`--soc-model` 让 SoC 唤醒后用更大的模型复核（COCO 80 类模型还能识别车辆和其他物体，近在前方的车辆算危险），`--ocr-dir` 让 SoC 用 PP-OCRv4 读出画面里的文字。选型、出处、解码细节和验证结果见 [mcu-perception.md](mcu-perception.md)。
+
+```bash
+sim/tools/fetch_models.sh --accept-st-license --ocr   # ST 模型为 SLA0044 许可，都不进仓库
+sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4     # 两张公共领域 / CC0 照片拼成的视频
+./build-strict/wanyi_glasses_sim --video /tmp/glasses_demo.mp4 --once \
+  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+  --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
+  --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models --window
+```
+
+### SoC 本地图文模型（InternVL3.5-1B）
+
+`--soc-vlm` 让 SoC 本地层用真实的图文模型回答。模型服务（llama.cpp 的 llama-server）由模拟器自己管理：启动时在眼镜开机前拉起并等模型加载完（约 5–20 秒），模拟器退出时一起关掉，包括关窗口、`/quit`、Ctrl-C；模拟器被强杀时，守护脚本在 1 秒内关掉它。所以窗口、视频、语音交互都直接可用，不用另开终端。服务日志写在 `$TMPDIR/wanyi_soc_vlm_<pid>.log`。`--soc-vlm-dir` 指定模型目录（默认 `sim/models`），`--llama-server` 指定可执行文件；`--soc-vlm http://…/v1` 则改用已经在跑的服务（例如另一台机器）。
+
+工作方式：模拟器把触发时的画面缩放成一块 448×448，连同问题发给本机 llama.cpp 服务的 InternVL3.5-1B（2k 上下文、贪心解码、回答最多 64 token），配置与生产的 W4A16 / NPU 版本对齐。难的问题（翻译、总结、解释、计划等）仍交给手机或云端。请求用固定的系统提示和任务模板（回答 / 描述 / 变化），按“模板 → 图片 → 问题”排列以便前缀缓存；回答按目标端的缓存行为计时（ViT 按帧、只算没缓存的 token），每次请求在日志里打出复用了多少，见 [soc-prompts.md](soc-prompts.md)。`--soc-vlm-watch` 让 SoC 醒着时每秒编码一帧进 ViT 缓存，供“什么在动”这类问题使用；`--fast` 时开启锁步，主机算得慢也不影响回放结果。报告的 Agent 一行给出 SoC 模型的 NPU 和 CPU 时间。上下文大小和对齐细节见 [soc-llm.md](soc-llm.md) 7.5–7.6。
+
+```bash
+brew install llama.cpp
+sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
+./build-strict/wanyi_glasses_sim --video sim/media/pov/walk_nanjing_road.mp4 --once \
+  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+  --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
+  --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models \
+  --soc-vlm --window
+```
+
+交互时在窗口或终端输入问题（相当于唤醒词加说话），或轻触，回答由 InternVL 看当时的画面给出。
+
+### 第一视角素材
+
+`sim/tools/fetch_pov_clips.sh` 下载骑电动车、骑自行车、骑摩托和步行的第一视角宽屏片段（Wikimedia Commons，CC BY，附署名文件），`sim/tools/eval_pov.sh` 用真实模型批量回放并输出结果表。素材清单、评估结果和据此做的修正（只对离得近的人触发、过滤佩戴者自己的手、屏蔽视频水印）见 [pov-datasets.md](pov-datasets.md)。
+
 ## 3. 时间、确定性与功耗
 
 - 全部组件跑在同一个虚拟毫秒时钟上，每毫秒推进一次。随机性（小模型漏检、误检）来自固定种子，所以同一个场景加同一个种子，每次回放结果都一样。`--fast` 尽可能快地跑完，交互模式和手机互联时按墙钟推进（`--speed` 可以加速）。
@@ -181,14 +216,14 @@ ANTHROPIC_API_KEY=… ./build/wanyi_glasses_sim --cloud claude
 OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://api.deepseek.com/v1 --cloud-model deepseek-chat
 ```
 
-视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
+视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
 
 ## 7. 走向真机
 
 | 模拟器里的部分 | 真机上替换成 |
 | --- | --- |
-| `SimTinyModel` | MCU 上的 TFLite Micro / 厂商 NPU 分类器，输入换成 CSI 收到的真实缩略图 |
-| `SimSceneModel`、`SimLocalLlm` | SoC 上的中等视觉模型和小语言模型（NPU / GPU 推理运行时） |
+| `SimTinyModel` / `VisionTinyModel` | STM32N6 上由 ST Edge AI Core 编译的同一个 int8 模型（Neural-ART NPU），输入是 ISP 的 NN 通路 |
+| `SimSceneModel`、`SimLocalLlm`（或 `--soc-vlm` 的 llama.cpp） | SoC 上的中等视觉模型和 InternVL3.5-1B（QAIRT 编译，只在 NPU 上运行） |
 | `MipiCamera` + `VideoFileSource` | 真实传感器：SoC 侧 V4L2，MCU 侧 DCMI/CSI 驱动；分路由硬件完成，MCU 侧缩略图由 ISP 或硬件缩放产生 |
 | `IpcLink` | UART/SPI 驱动；帧格式（`encode_ipc` / `decode_ipc`）不变，MCU 侧没有 JSON、没有堆分配 |
 | `McuNode` 的各个“任务” | FreeRTOS 任务和队列（帧队列深度 2、传感器队列深度 8），`McuSkill` 原样编译 |
@@ -197,7 +232,7 @@ OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://
 
 ## 8. 当前限制
 
-- 模型是模拟的：小模型和中模型读取场景脚本或页面标注给出的“真值”（带漏检、误检），不看像素；像素已经按真实路径送到两个核（MCU 缩略图、SoC 全帧），接入真模型后直接可用。
+- 默认模型是模拟的：读取场景脚本或页面标注给出的“真值”（带漏检、误检）。人、车辆和其他物体、危险（车辆近在前方）、文字都可以换成真实模型（`--mcu-model`、`--soc-model`、`--ocr-dir`）；认脸、手势、非车辆类危险仍依赖标注。
 - 视频解码依赖 ffmpeg 命令行工具；查看器只监听本机。
 - 语音只模拟了唤醒词和识别结果，没有音频流；SoC 休眠时与手机的连接视为保持（相当于 Wi-Fi 唤醒）。
 - MCU 部分目前编译为主机 C++，还没有用 FreeRTOS 工具链交叉编译；`McuNode` 内部使用了 `std::deque` 和 `AgentCore` 的验证存储，移植时要换成静态队列和裁剪过的存储。

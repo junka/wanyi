@@ -56,10 +56,22 @@ struct Frame {
     int height = 0;
     std::vector<std::uint8_t> rgb;  // width * height * 3, the SoC's view.
     SceneTruth truth;
-    // The MCU's view: binned 8-bit luma, what a tiny model gets.
+    // The MCU's view: binned 8-bit luma, what a simple tiny model gets.
     std::array<std::uint8_t, kThumbW * kThumbH> thumb{};
+    // The MCU's NN input when the camera has an NN pipe (STM32N6 DCMIPP):
+    // RGB, nn_size x nn_size, stretched. Filled on MCU frames only.
+    int nn_size = 0;
+    std::vector<std::uint8_t> nn;
 };
 using FramePtr = std::shared_ptr<const Frame>;
+
+// A detection box in thousandths of the frame (fixed size for the MCU).
+struct PerceptionBox {
+    std::uint16_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    std::uint8_t score = 0;  // 0..100
+    Label label = Label::none;
+    std::uint8_t class_id = 0;  // Detector class (COCO index), for display.
+};
 
 // Tiny-model output on the MCU (fixed size, no heap).
 struct PerceptionResult {
@@ -67,6 +79,9 @@ struct PerceptionResult {
     SimTime t = 0;
     Label label = Label::none;
     std::uint8_t score = 0;  // 0..100
+    // Boxes of a detector (none for a classifier), best first.
+    std::array<PerceptionBox, 4> boxes{};
+    std::uint8_t box_count = 0;
 };
 
 enum class TriggerReason : std::uint8_t {

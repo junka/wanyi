@@ -21,6 +21,9 @@ struct CameraConfig {
     // Synthetic source size (a video source sets its own).
     int width = 640;
     int height = 360;
+    // MCU NN pipe (STM32N6 DCMIPP ancillary pipe): RGB, nn_size x nn_size,
+    // stretched, on MCU frames. 0 keeps only the 64x48 luma thumbnail.
+    int nn_size = 0;
 };
 
 enum class CameraTap : std::uint8_t { sensor, mcu, soc };
@@ -41,6 +44,7 @@ public:
     void set_soc_stream(bool on) { soc_stream_ = on; }
     bool soc_stream() const { return soc_stream_; }
 
+    void set_nn_size(int size) { config_.nn_size = size; }
     void set_scene(SceneTruth truth) { truth_ = std::move(truth); }
     const SceneTruth& scene() const { return truth_; }
 
@@ -56,7 +60,7 @@ public:
     bool ended() const { return ended_; }
 
 private:
-    FramePtr capture(SimTime t);
+    FramePtr capture(SimTime t, bool for_mcu);
     std::uint32_t divider(std::uint32_t tap_fps) const;
 
     CameraConfig config_;

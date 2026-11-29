@@ -60,16 +60,21 @@ SceneResult SimSceneModel::analyze(const Frame& frame) {
     return result;
 }
 
-bool SimLocalLlm::can_answer(const InferenceRequest& request) {
+bool SimLocalLlm::declines(const InferenceRequest& request) {
     const Text& text = request.event.text;
     static const char* kHard[] = {"翻译", "总结", "解释", "为什么", "怎么", "计划", "写", "意思",
                                   "translate", "explain"};
     for (const char* word : kHard) {
         if (contains(text, word)) {
-            return false;
+            return true;
         }
     }
-    if (text.size() > 60) {
+    return text.size() > 60;
+}
+
+bool SimLocalLlm::can_answer(const InferenceRequest& request) {
+    const Text& text = request.event.text;
+    if (declines(request)) {
         return false;
     }
     return contains(text, "你好") || contains(text, "看到") || contains(text, "是谁") ||

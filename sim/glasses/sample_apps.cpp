@@ -5,19 +5,41 @@
 namespace agent::glasses {
 namespace {
 
+bool has_latin(const std::string& text) {
+    for (unsigned char c : text) {
+        if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') return true;
+    }
+    return false;
+}
+
 // --- MCU skills (bounded, no heap) -----------------------------------------
 
 class LabelSkill final : public McuSkill {
 public:
+    // min_height: with boxes (a detector), only a detection at least this
+    // tall (thousandths of the frame) counts: someone close, not a crowd.
     LabelSkill(const char* name, Label label, std::uint8_t min_score, Debouncer debouncer,
-               const char* instant_text = nullptr)
+               const char* instant_text = nullptr, std::uint16_t min_height = 0)
         : name_(name), label_(label), min_score_(min_score), debouncer_(debouncer),
-          instant_text_(instant_text) {}
+          instant_text_(instant_text), min_height_(min_height) {}
 
     const char* name() const override { return name_; }
 
     bool on_perception(const PerceptionResult& result, McuContext& ctx, Trigger& wake) override {
-        if (result.label != label_ || result.score < min_score_ || !debouncer_.hit(ctx.now())) {
+        if (result.label != label_ || result.score < min_score_) {
+            return false;
+        }
+        if (min_height_ > 0 && result.box_count > 0) {
+            bool close = false;
+            for (std::size_t i = 0; i < result.box_count; ++i) {
+                const PerceptionBox& b = result.boxes[i];
+                close = close || (b.label == label_ && b.y1 - b.y0 >= min_height_);
+            }
+            if (!close) {
+                return false;
+            }
+        }
+        if (!debouncer_.hit(ctx.now())) {
             return false;
         }
         if (instant_text_ != nullptr) {
@@ -36,6 +58,7 @@ private:
     std::uint8_t min_score_;
     Debouncer debouncer_;
     const char* instant_text_;
+    std::uint16_t min_height_;
 };
 
 class SensorSkill final : public McuSkill {
@@ -112,11 +135,7 @@ public:
         if (scene == nullptr || scene->text.empty()) {
             return;
         }
-        bool latin = false;
-        for (unsigned char c : scene->text) {
-            latin = latin || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');
-        }
-        if (!latin) {
+        if (!has_latin(scene->text)) {
             ctx.show(scene->text);
             return;
         }
@@ -146,12 +165,23 @@ public:
     }
 };
 
+// Touch: describe what is in front; with text in view, read it (and have it
+// translated when it is not Chinese).
 class LookAround final : public SocApp {
 public:
     const char* name() const override { return "看一看"; }
     bool wants(const Trigger& t) const override { return t.reason == TriggerReason::touch; }
     bool needs_scene(const Trigger&) const override { return true; }
-    void on_trigger(const Trigger&, const SceneResult*, SocContext& ctx) override {
+    void on_trigger(const Trigger&, const SceneResult* scene, SocContext& ctx) override {
+        if (scene != nullptr && !scene->text.empty()) {
+            if (has_latin(scene->text)) {
+                ctx.ask("翻译成中文：" + scene->text);
+            } else {
+                ctx.show(scene->text);
+                ctx.speak("上面写着：" + scene->text);
+            }
+            return;
+        }
         ctx.ask("[场景] 我看到了什么？", Escalation::local);
     }
 };
@@ -160,8 +190,10 @@ public:
 
 SampleApps SampleApps::create() {
     SampleApps apps;
+    // Someone close enough to greet (box >= 30% of the frame height), not
+    // every passer-by in a crowd.
     apps.skills.push_back(std::make_unique<LabelSkill>("熟人检测", Label::person, 70,
-                                                       Debouncer(2, 2500, 15000)));
+                                                       Debouncer(2, 2500, 15000), nullptr, 300));
     apps.skills.push_back(std::make_unique<LabelSkill>("文字检测", Label::text, 70,
                                                        Debouncer(2, 2500, 20000)));
     apps.skills.push_back(std::make_unique<LabelSkill>("危险检测", Label::hazard, 60,

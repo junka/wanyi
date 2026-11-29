@@ -4,6 +4,12 @@
 // See docs/glasses-sim.md.
 //
 //   wanyi_glasses_sim [--video FILE] [--once] [--width N] [--mcu-fps N] [--soc-fps N]
+//                     [--mcu generic|n6] [--mcu-model FILE.onnx] [--mcu-model-ms N]
+//                     [--mcu-threshold F] [--soc-model FILE.onnx] [--ocr-dir DIR]
+//                     [--ocr-ignore X0,Y0,X1,Y1]...
+//                     [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]
+//                     [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N]
+//                     [--soc-vlm-watch]
 //                     [--scenario FILE] [--fast] [--speed N] [--until SEC]
 //                     [--view [PORT]] [--open] [--window] [--font FILE] [--shot SEC:FILE]...
 //                     [--phone] [--port N] [--pair-code CODE] [--no-mdns]
@@ -20,8 +26,13 @@
 #include "link_discovery.hpp"
 #include "link_endpoint.hpp"
 #include "link_rpc.hpp"
+#include "jpeg.hpp"
+#include "llama_server.hpp"
 #include "mini_json.hpp"
 #include "pairing_store.hpp"
+#include "ocr.hpp"
+#include "vlm_prompts.hpp"
+#include "person_detector.hpp"
 #include "sample_apps.hpp"
 #include "viewer.hpp"
 #if defined(AGENT_HAVE_SDL3)
@@ -34,11 +45,13 @@
 
 #include <sys/stat.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -59,6 +72,23 @@ struct Options {
     int width = 640;
     std::uint32_t mcu_fps = 1;
     std::uint32_t soc_fps = 10;
+    std::string mcu = "generic";
+    std::string mcu_model;
+    int mcu_model_ms = 0;
+    double mcu_threshold = 0.45;
+    std::string soc_model;
+    std::string ocr_dir;
+    std::vector<std::array<float, 4>> ocr_ignore;
+    // SoC vision-language model: "auto" starts llama-server for the run
+    // (same lifetime as the simulator); an http URL uses a running server.
+    std::string soc_vlm;
+    std::string soc_vlm_dir = "sim/models";
+    std::string llama_server = "llama-server";
+    // Target timing (docs/soc-prompts.md): ViT per frame, prefill and decode rates.
+    int soc_vlm_vit_ms = 800;
+    double soc_vlm_prefill_tps = 700;
+    double soc_vlm_tps = 20;
+    bool soc_vlm_watch = false;
     std::string scenario;
     bool fast = false;
     double speed = 1.0;
@@ -92,6 +122,25 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--mcu-fps" && v) o.mcu_fps = static_cast<std::uint32_t>(std::atoi(argv[++i]));
         else if (a == "--soc-fps" && v) o.soc_fps = static_cast<std::uint32_t>(std::atoi(argv[++i]));
         else if (a == "--scenario" && v) o.scenario = argv[++i];
+        else if (a == "--mcu" && v) o.mcu = argv[++i];
+        else if (a == "--mcu-model" && v) o.mcu_model = argv[++i];
+        else if (a == "--mcu-model-ms" && v) o.mcu_model_ms = std::atoi(argv[++i]);
+        else if (a == "--mcu-threshold" && v) o.mcu_threshold = std::atof(argv[++i]);
+        else if (a == "--soc-model" && v) o.soc_model = argv[++i];
+        else if (a == "--ocr-dir" && v) o.ocr_dir = argv[++i];
+        else if (a == "--soc-vlm") {
+            o.soc_vlm = v && std::strncmp(argv[i + 1], "http", 4) == 0 ? argv[++i] : "auto";
+        } else if (a == "--soc-vlm-dir" && v) o.soc_vlm_dir = argv[++i];
+        else if (a == "--llama-server" && v) o.llama_server = argv[++i];
+        else if (a == "--soc-vlm-vit-ms" && v) o.soc_vlm_vit_ms = std::atoi(argv[++i]);
+        else if (a == "--soc-vlm-prefill-tps" && v) o.soc_vlm_prefill_tps = std::atof(argv[++i]);
+        else if (a == "--soc-vlm-watch") o.soc_vlm_watch = true;
+        else if (a == "--soc-vlm-tps" && v) o.soc_vlm_tps = std::atof(argv[++i]);
+        else if (a == "--ocr-ignore" && v) {
+            std::array<float, 4> r{};
+            if (std::sscanf(argv[++i], "%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3]) != 4) return false;
+            o.ocr_ignore.push_back(r);
+        }
         else if (a == "--fast") o.fast = true;
         else if (a == "--speed" && v) o.speed = std::atof(argv[++i]);
         else if (a == "--until" && v) o.until_s = std::atof(argv[++i]);
@@ -123,6 +172,7 @@ bool parse(int argc, char** argv, Options& o) {
     }
     if (o.open_browser && o.view_port < 0) o.view_port = 8090;
     return o.speed > 0 && o.width >= 64 && o.mcu_fps > 0 && o.soc_fps > 0 &&
+           (o.mcu == "generic" || o.mcu == "n6") &&
            !(o.fast && (o.view_port >= 0 || o.window));
 }
 
@@ -184,6 +234,12 @@ std::string event_json(const char* type, SimTime t, const char* key, const std::
     return out + "}";
 }
 
+// "person", or the detector's class name with the glasses label.
+std::string box_tag(const PerceptionBox& b) {
+    const std::string name = b.label == Label::person ? "人" : coco_class_zh(b.class_id);
+    return b.label == Label::hazard ? "危险·" + name : name;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -191,6 +247,10 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, o)) {
         std::cerr << "usage: " << argv[0]
                   << " [--video FILE] [--once] [--width N] [--mcu-fps N] [--soc-fps N]"
+                     " [--mcu generic|n6] [--mcu-model FILE.onnx] [--mcu-model-ms N] [--mcu-threshold F]"
+                     " [--soc-model FILE.onnx] [--ocr-dir DIR] [--ocr-ignore X0,Y0,X1,Y1]..."
+                     " [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]"
+                     " [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N] [--soc-vlm-watch]"
                      " [--scenario FILE] [--fast] [--speed N] [--until SEC] [--view [PORT]] [--open]"
                      " [--phone] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
                      " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL]"
@@ -331,12 +391,156 @@ int main(int argc, char** argv) {
 #endif
     backends.cloud = cloud.get();
 
+    // The SoC's own vision-language model, served by llama.cpp with the
+    // production configuration (llama_server.hpp); timing follows the target
+    // (docs/soc-llm.md), not the host. By default the simulator owns the
+    // server process: it starts here, before the glasses boot, and stops
+    // when the simulator exits (including Ctrl-C and closing the window).
+#if defined(AGENT_HAVE_CURL)
+    LlamaServer soc_vlm_server;
+    std::unique_ptr<openai::CurlChatInferenceEngine> soc_vlm;
+    if (!o.soc_vlm.empty()) {
+        std::string vlm_url = o.soc_vlm;
+        if (o.soc_vlm == "auto") {
+            LlamaServerOptions server = internvl_server_options(o.soc_vlm_dir);
+            server.binary = o.llama_server;
+            const char* tmp = std::getenv("TMPDIR");
+            std::string dir = tmp != nullptr && *tmp != '\0' ? tmp : "/tmp";
+            while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+            server.log_path = dir + "/wanyi_soc_vlm_" +
+                              std::to_string(::getpid()) + ".log";
+            LlamaServer::install_signal_stop();
+            log(0, "SoC", "启动本地图文模型 llama-server（InternVL3.5-1B，2k 上下文），加载中…");
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!soc_vlm_server.start(server, error)) {
+                std::cerr << error << '\n';
+                return 1;
+            }
+            const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            char loaded[64];
+            std::snprintf(loaded, sizeof(loaded), "%.1f s", load_s);
+            vlm_url = soc_vlm_server.base_url();
+            log(0, "SoC", "模型已就绪（" + std::string(loaded) + "，端口 " +
+                             std::to_string(soc_vlm_server.port()) + "，日志 " + server.log_path +
+                             "），随模拟器退出而关闭");
+        }
+        openai::ChatConfig config;
+        config.base_url = vlm_url;
+        config.model = "internvl3.5-1b";
+        config.vision = true;
+        config.max_tokens = 64;
+        config.temperature = 0;
+        config.http_timeout_ms = 60000;
+        // Fixed prompts in prefix-cache order (vlm_prompts.hpp): the shared
+        // system prompt, the task template, the frames, then the question.
+        // No memory: the 1B model copies "Recent turns" instead of looking.
+        config.system_prompt = vlm_system_prompt();
+        config.user_parts = [](const InferenceRequest& request, std::string& before,
+                               std::string& after) {
+            const VlmPlan plan = plan_vlm(request.event.text.c_str());
+            before = plan.before;
+            after = plan.after;
+            return true;
+        };
+        soc_vlm = std::make_unique<openai::CurlChatInferenceEngine>(config);
+        // One 448x448 tile per frame, as the production build is compiled
+        // for; the motion task gets the frame of a second ago first.
+        soc_vlm->set_image_lookup([&sim_ptr](std::uint32_t event_id) {
+            std::vector<claude::ImageInput> images;
+            if (sim_ptr == nullptr) return images;
+            for (const FramePtr& frame : sim_ptr->soc().vlm_frames(event_id)) {
+                if (!frame || frame->rgb.empty()) continue;
+                std::vector<std::uint8_t> tile;
+                resize_nearest_rgb(frame->rgb.data(), frame->width, frame->height, 448, tile);
+                images.push_back({"image/jpeg", base64_encode(encode_jpeg(tile.data(), 448, 448, 85))});
+            }
+            return images;
+        });
+        backends.local_model = soc_vlm.get();
+        backends.local_timing.target.vit_ms = static_cast<SimTime>(o.soc_vlm_vit_ms);
+        backends.local_timing.target.prefill_tokens_per_s = o.soc_vlm_prefill_tps;
+        backends.local_timing.target.decode_tokens_per_s = o.soc_vlm_tps;
+        char timing[200];
+        std::snprintf(timing, sizeof(timing),
+                      "目标计时：ViT %d ms/帧，预填充 %.0f tok/s，生成 %.0f tok/s%s",
+                      o.soc_vlm_vit_ms, o.soc_vlm_prefill_tps, o.soc_vlm_tps,
+                      o.soc_vlm_watch ? "；watch 模式每秒编码一帧" : "");
+        log(0, "SoC", "本地图文模型 " + vlm_url + "（InternVL3.5-1B W4A16 对齐：单块 448、2k 上下文、"
+                         "固定提示+前缀缓存；" + timing + "）");
+    }
+#else
+    if (!o.soc_vlm.empty()) {
+        std::cerr << "built without libcurl: no --soc-vlm\n";
+        return 2;
+    }
+#endif
+
     GlassesConfig config;
     config.seed = o.seed;
+    config.lockstep = o.fast;  // fast replays wait for host models in virtual time
     config.camera.mcu_fps = o.mcu_fps;
     config.camera.soc_fps = o.soc_fps;
     config.soc.prefer_phone = o.prefer_phone;
-    GlassesSimulator sim(config, backends, log);
+    config.soc.vlm_watch = o.soc_vlm_watch;
+
+    // The MCU's tiny model: a real detector on the pixels, or annotations.
+    std::unique_ptr<ITinyModel> tiny;
+    std::string mcu_input = "64×48 灰度";
+    if (!o.mcu_model.empty()) {
+        auto detector = std::make_unique<OnnxPersonDetector>();
+        if (!detector->open(o.mcu_model, error)) {
+            std::cerr << "MCU 模型：" << error << '\n';
+            return 2;
+        }
+        const int size = detector->input_size();
+        apply_mcu_profile(config, o.mcu == "n6" ? McuProfile::stm32n6 : McuProfile::generic, size);
+        config.camera.nn_size = size;
+        VisionModelConfig vision;
+        vision.threshold = static_cast<float>(o.mcu_threshold);
+        vision.latency_ms = o.mcu_model_ms > 0 ? static_cast<SimTime>(o.mcu_model_ms)
+                                               : config.tiny_model.latency_ms;
+        log(0, "MCU", "小模型 " + o.mcu_model + "（输入 " + std::to_string(size) + "×" +
+                         std::to_string(size) + " RGB，阈值 " + std::to_string(vision.threshold).substr(0, 4) +
+                         "，虚拟延迟 " + std::to_string(vision.latency_ms) + " ms）：人来自画面像素，其余类别来自标注");
+        tiny = std::make_unique<VisionTinyModel>(std::move(detector), o.seed, vision, config.tiny_model);
+        mcu_input = std::to_string(size) + "² RGB";
+    } else {
+        apply_mcu_profile(config, o.mcu == "n6" ? McuProfile::stm32n6 : McuProfile::generic);
+        if (config.camera.nn_size > 0) {
+            mcu_input = std::to_string(config.camera.nn_size) + "² RGB";
+        }
+    }
+    if (o.mcu == "n6") {
+        log(0, "MCU", "STM32N6 配置：DCMIPP NN 通路 + Neural-ART 功耗估算（见 docs/mcu-perception.md）");
+    }
+    std::unique_ptr<ISceneModel> scene;
+    if (!o.soc_model.empty()) {
+        auto detector = std::make_unique<OnnxPersonDetector>();
+        if (!detector->open(o.soc_model, error)) {
+            std::cerr << "SoC 模型：" << error << '\n';
+            return 2;
+        }
+        std::unique_ptr<PaddleOcr> ocr;
+        if (!o.ocr_dir.empty()) {
+            ocr = std::make_unique<PaddleOcr>();
+            if (!ocr->open(o.ocr_dir + "/ch_PP-OCRv4_det_infer.onnx",
+                           o.ocr_dir + "/ch_PP-OCRv4_rec_infer.onnx",
+                           o.ocr_dir + "/ppocr_keys_v1.txt", error)) {
+                std::cerr << "OCR：" << error << '\n';
+                return 2;
+            }
+        }
+        log(0, "SoC", "中模型 " + o.soc_model + "（输入 " + std::to_string(detector->input_size()) +
+                         "，" + std::to_string(detector->spec().num_classes) + " 类）" +
+                         (ocr ? "+ PP-OCRv4 读字" : "，文字来自标注") + "；认脸仍来自标注");
+        auto vision = std::make_unique<VisionSceneModel>(std::move(detector), config.scene_model_ms,
+                                                         0.5f, std::move(ocr));
+        for (const auto& r : o.ocr_ignore) {
+            vision->add_ocr_ignore(r[0], r[1], r[2], r[3]);
+        }
+        scene = std::move(vision);
+    }
+    GlassesSimulator sim(config, backends, log, std::move(tiny), std::move(scene));
     sim_ptr = &sim;
 
     // Camera input: a video file, or the synthetic picture.
@@ -402,6 +606,27 @@ int main(int argc, char** argv) {
         if (win != nullptr) win->set_speech(t, text);
 #endif
         if (view != nullptr) view->publish_event(event_json("speech", t, "text", text));
+    });
+
+    sim.set_perception_observer([&](const PerceptionResult& result) {
+#if defined(AGENT_HAVE_SDL3)
+        if (win != nullptr) win->set_perception(result);
+#endif
+        if (view == nullptr) return;
+        std::string boxes = "[";
+        for (std::size_t i = 0; i < result.box_count; ++i) {
+            const PerceptionBox& b = result.boxes[i];
+            if (i != 0) boxes += ',';
+            boxes += "[" + std::to_string(b.x0) + "," + std::to_string(b.y0) + "," +
+                     std::to_string(b.x1) + "," + std::to_string(b.y1) + "," +
+                     std::to_string(b.score) + ",";
+            json::append_string(boxes, box_tag(b));
+            boxes += "]";
+        }
+        boxes += "]";
+        view->publish_event("{\"type\":\"det\",\"t\":" + std::to_string(result.t) + ",\"label\":\"" +
+                            label_name(result.label) + "\",\"score\":" + std::to_string(result.score) +
+                            ",\"boxes\":" + boxes + "}");
     });
 
     SampleApps apps = SampleApps::create();
@@ -557,6 +782,8 @@ int main(int argc, char** argv) {
                                  soc_power_name(sim.soc().power()) + "\",\"agent\":\"" +
                                  to_string(sim.soc().agent_state()) + "\",\"link\":";
             json::append_string(status, link_label);
+            status += ",\"mcu_input\":";
+            json::append_string(status, mcu_input);
             status += ",\"source\":";
             json::append_string(status, source_name);
             status += ",\"scene\":";

@@ -13,4 +13,7 @@ std::string encode_jpeg(const std::uint8_t* rgb, int width, int height, int qual
 // Same for 8-bit grayscale (one component).
 std::string encode_jpeg_gray(const std::uint8_t* gray, int width, int height, int quality = 75);
 
+// Standard base64 (RFC 4648) for embedding images in JSON requests.
+std::string base64_encode(const std::string& bytes);
+
 }  // namespace agent::glasses

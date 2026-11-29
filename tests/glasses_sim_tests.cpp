@@ -7,8 +7,12 @@
 #include "glasses_simulator.hpp"
 #include "jpeg.hpp"
 #include "linux_adapters.hpp"
+#include "llama_server.hpp"
+#include "ocr.hpp"
+#include "person_detector.hpp"
 #include "sample_apps.hpp"
 #include "viewer.hpp"
+#include "vlm_prompts.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -16,6 +20,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -450,6 +455,336 @@ bool test_viewer() {
     return ok;
 }
 
+// ST YOLOX-nano decoding on hand-made tensors: one strong cell per level,
+// anchor (0.5, 0.5) * input/stride, NMS removing the overlapping duplicate.
+bool test_yolox_decode() {
+    const int sizes[3] = {24, 12, 6};
+    std::vector<std::vector<float>> data;
+    for (int s : sizes) {
+        data.emplace_back(static_cast<std::size_t>(6 * s * s), 0.0f);
+        std::vector<float>& d = data.back();
+        for (int i = 0; i < s * s; ++i) d[static_cast<std::size_t>(4 * s * s + i)] = -10.0f;
+    }
+    // Level 0 (24x24), cell (x=12, y=10): tx=ty=0, tw=th=0 -> w=h=0.5, score sigmoid(4).
+    data[0][static_cast<std::size_t>(4 * 576 + 10 * 24 + 12)] = 4.0f;
+    // Level 1 (12x12), cell (x=6, y=5): nearly the same box, lower score -> NMS drops it.
+    data[1][static_cast<std::size_t>(4 * 144 + 5 * 12 + 6)] = 2.0f;
+    // Level 2 (6x6), cell (x=2, y=0): tw = ln 0.5 -> w = 0.25; the top edge clips at 0.
+    data[2][static_cast<std::size_t>(2 * 36 + 0 * 6 + 2)] = std::log(0.5f);
+    data[2][static_cast<std::size_t>(4 * 36 + 0 * 6 + 2)] = 3.0f;
+    std::vector<YoloLevel> levels = {{data[2].data(), 6, 6}, {data[0].data(), 24, 24},
+                                     {data[1].data(), 12, 12}};  // Any order.
+    const std::vector<Detection> out = decode_st_yoloxn(levels, 192, 0.5f, 0.5f);
+    bool ok = expect(out.size() == 2, "two boxes survive threshold and NMS");
+    if (out.size() == 2) {
+        const float cx = 12.5f / 24, cy = 10.5f / 24;
+        ok = expect(std::fabs(out[0].x0 - (cx - 0.25f)) < 1e-4f &&
+                        std::fabs(out[0].y1 - (cy + 0.25f)) < 1e-4f &&
+                        std::fabs(out[0].score - 1.0f / (1.0f + std::exp(-4.0f))) < 1e-5f,
+                    "xy = (sigmoid + grid) / dims, wh = exp * anchor / dims") && ok;
+        ok = expect(std::fabs((out[1].x1 - out[1].x0) - 0.25f) < 1e-4f && out[1].y0 == 0.0f,
+                    "the coarse level decodes with the same anchor and clips at 0") && ok;
+    }
+    return ok;
+}
+
+// COCO-80 head: 3 anchors on every level, 85 channels each, softmax classes.
+bool test_yolox_coco_decode() {
+    YoloxSpec spec;
+    bool ok = expect(YoloxSpec::from_channels(255, spec) && spec.num_classes == 80 &&
+                         spec.anchors.size() == 3 && !YoloxSpec::from_channels(100, spec),
+                     "head layouts are recognized by channel count");
+    YoloxSpec::from_channels(255, spec);
+    const int sizes[3] = {60, 30, 15};
+    std::vector<std::vector<float>> data;
+    for (int s : sizes) {
+        data.emplace_back(static_cast<std::size_t>(255 * s * s), 0.0f);
+        for (int a = 0; a < 3; ++a) {
+            for (int i = 0; i < s * s; ++i) {
+                data.back()[static_cast<std::size_t>((a * 85 + 4) * s * s + i)] = -10.0f;
+            }
+        }
+    }
+    // Level 0, anchor 1 (0.07, 0.25), cell (30, 30): a confident car (class 2).
+    const int plane = 3600;
+    const int base = 1 * 85 * plane;
+    const int cell = 30 * 60 + 30;
+    data[0][static_cast<std::size_t>(base + 4 * plane + cell)] = 5.0f;
+    data[0][static_cast<std::size_t>(base + (5 + 2) * plane + cell)] = 8.0f;
+    std::vector<YoloLevel> levels = {{data[0].data(), 60, 60}, {data[1].data(), 30, 30},
+                                     {data[2].data(), 15, 15}};
+    const std::vector<Detection> out = decode_st_yoloxn(levels, 480, 0.5f, 0.5f, 8, spec);
+    ok = expect(out.size() == 1 && out[0].class_id == 2, "the car is found with its class") && ok;
+    if (!out.empty()) {
+        ok = expect(std::fabs((out[0].x1 - out[0].x0) - 0.07f) < 1e-4f &&
+                        std::fabs((out[0].y1 - out[0].y0) - 0.25f) < 1e-4f,
+                    "the second anchor sizes the box (wh = exp * anchor / dims)") && ok;
+    }
+    // Hazard: a tall vehicle ahead; parked at the side or small is an object.
+    Detection car;
+    car.class_id = 2;
+    car.x0 = 0.35f; car.x1 = 0.65f; car.y0 = 0.3f; car.y1 = 0.9f;
+    Detection side = car;
+    side.x0 = 0.0f; side.x1 = 0.2f;
+    Detection far = car;
+    far.y0 = 0.6f; far.y1 = 0.7f;
+    Detection person = car;
+    person.class_id = 0;
+    // The wearer's hands on the handlebars vs someone standing ahead.
+    Detection hands;
+    hands.x0 = 0.09f; hands.x1 = 0.81f; hands.y0 = 0.62f; hands.y1 = 0.97f;
+    Detection standing;
+    standing.x0 = 0.45f; standing.x1 = 0.55f; standing.y0 = 0.2f; standing.y1 = 0.98f;
+    Detection lying = standing;
+    lying.y0 = 0.80f; lying.y1 = 0.90f; lying.x0 = 0.1f; lying.x1 = 0.6f;
+    ok = expect(is_ego_body(hands, 854, 480) && !is_ego_body(standing, 854, 480) &&
+                    is_ego_body(lying, 854, 480) && !is_ego_body(car, 854, 480),
+                "own hands and arms are not people; someone standing ahead is") && ok;
+    ok = expect(label_for_detection(car, spec) == Label::hazard &&
+                    label_for_detection(side, spec) == Label::object &&
+                    label_for_detection(far, spec) == Label::object &&
+                    label_for_detection(person, spec) == Label::person,
+                "only a close vehicle ahead is a hazard") && ok;
+    return ok;
+}
+
+bool test_ctc_decode() {
+    // 6 steps over classes {blank, 'E', 'X', space}: E E blank X blank space-ish.
+    const std::vector<std::string> keys = {"E", "X"};
+    const float probs[6][4] = {{0.1f, 0.9f, 0.0f, 0.0f}, {0.2f, 0.8f, 0.0f, 0.0f},
+                               {0.9f, 0.1f, 0.0f, 0.0f}, {0.1f, 0.0f, 0.9f, 0.0f},
+                               {0.1f, 0.0f, 0.1f, 0.8f}, {0.1f, 0.0f, 0.0f, 0.9f}};
+    float score = 0;
+    const std::string text = ctc_greedy_decode(&probs[0][0], 6, 4, keys, score);
+    return expect(text == "EX " && std::fabs(score - (0.9f + 0.9f + 0.8f) / 3) < 1e-5f,
+                  "greedy CTC drops blanks and repeats; the class after the keys is a space");
+}
+
+// PP-OCRv4 on the SoC, when the models are downloaded.
+bool test_real_ocr() {
+    const std::string dir = std::string(AGENT_SOURCE_DIR) + "/sim/models";
+    std::FILE* probe = std::fopen((dir + "/ch_PP-OCRv4_rec_infer.onnx").c_str(), "rb");
+    if (!onnxruntime_available() || probe == nullptr) {
+        if (probe) std::fclose(probe);
+        std::cout << "(OCR models missing: real OCR check skipped; sim/tools/fetch_models.sh --ocr)\n";
+        return true;
+    }
+    std::fclose(probe);
+    PaddleOcr ocr;
+    std::string error;
+    bool ok = expect(ocr.open(dir + "/ch_PP-OCRv4_det_infer.onnx", dir + "/ch_PP-OCRv4_rec_infer.onnx",
+                              dir + "/ppocr_keys_v1.txt", error),
+                     "PP-OCRv4 opens");
+    std::vector<std::uint8_t> gray(320 * 240 * 3, 128);
+    std::vector<OcrLine> lines;
+    ok = expect(ocr.read(gray.data(), 320, 240, lines, error) && lines.empty(),
+                "a flat frame has no text") && ok;
+    const char* sign = std::getenv("GLASSES_TEST_SIGN");  // e.g. a photo of a sign
+    const char* expected = std::getenv("GLASSES_TEST_SIGN_TEXT");
+    if (sign != nullptr && expected != nullptr && ffmpeg_available()) {
+        const std::string raw = "glasses_sim_sign.rgb";
+        if (std::system((std::string("ffmpeg -v error -y -i '") + sign +
+                         "' -vf scale=1280:854 -f rawvideo -pix_fmt rgb24 " + raw).c_str()) == 0) {
+            std::vector<std::uint8_t> rgb(1280 * 854 * 3);
+            std::FILE* f = std::fopen(raw.c_str(), "rb");
+            const std::size_t n = std::fread(rgb.data(), 1, rgb.size(), f);
+            std::fclose(f);
+            std::remove(raw.c_str());
+            bool found = false;
+            if (n == rgb.size() && ocr.read(rgb.data(), 1280, 854, lines, error)) {
+                for (const OcrLine& l : lines) found = found || l.text.find(expected) != std::string::npos;
+            }
+            ok = expect(found, "the sign's text is read") && ok;
+            std::cout << "(sign: " << lines.size() << " lines, " << ocr.last_ms() << " ms)\n";
+        }
+    }
+    return ok;
+}
+
+// STM32N6 profile: an RGB NN pipe on MCU frames and the NPU power figures.
+bool test_n6_profile() {
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    apply_mcu_profile(config, McuProfile::stm32n6, 192);
+    GlassesSimulator sim(config, {}, {});
+    int nn_frames = 0;
+    int other_with_nn = 0;
+    sim.camera_mut().set_observer([&](const FramePtr& f, CameraTap tap) {
+        if (tap == CameraTap::mcu) {
+            nn_frames += f->nn_size == 192 && f->nn.size() == 192u * 192u * 3u ? 1 : 0;
+        } else if (tap == CameraTap::sensor && f->seq % 30 != 0 && !f->nn.empty()) {
+            ++other_with_nn;
+        }
+    });
+    sim.run_until(60000);
+    bool ok = expect(nn_frames == 60 && other_with_nn == 0, "the NN pipe runs on MCU frames only");
+    // 10 mW in Stop + 60 inferences x 20 ms x 215 mW over a minute.
+    const double expected_mwh = (10.0 * 60 + 60 * 0.020 * 215.0) / 3600.0;
+    ok = expect(std::fabs(sim.power().energy_mwh(Rail::mcu) - expected_mwh) < 0.01,
+                "MCU energy follows the N6 figures") && ok;
+    return ok;
+}
+
+// The real ST model, when ONNX Runtime and the downloaded file are there.
+bool test_real_person_model() {
+    const std::string path = std::string(AGENT_SOURCE_DIR) + "/sim/models/st_yoloxn_d033_w025_192.onnx";
+    std::FILE* probe = std::fopen(path.c_str(), "rb");
+    if (!onnxruntime_available() || probe == nullptr) {
+        if (probe) std::fclose(probe);
+        std::cout << "(ONNX Runtime or model missing: real model check skipped; "
+                     "sim/tools/fetch_models.sh --accept-st-license)\n";
+        return true;
+    }
+    std::fclose(probe);
+    OnnxPersonDetector detector;
+    std::string error;
+    bool ok = expect(detector.open(path, error) && detector.input_size() == 192, "the ST model opens");
+    std::vector<std::uint8_t> gray(192 * 192 * 3, 128);
+    std::vector<Detection> people;
+    ok = expect(detector.detect(gray.data(), 192, 192, 0.45f, people, error) && people.empty(),
+                "a flat gray frame has nobody in it") && ok;
+    // Optional: a real photo with people (GLASSES_TEST_IMAGE, decoded by ffmpeg).
+    const char* image = std::getenv("GLASSES_TEST_IMAGE");
+    if (image != nullptr && ffmpeg_available()) {
+        const std::string raw = "glasses_sim_test.rgb";
+        const std::string cmd = std::string("ffmpeg -v error -y -i '") + image +
+                                "' -vf scale=640:480 -f rawvideo -pix_fmt rgb24 " + raw;
+        std::vector<std::uint8_t> rgb;
+        if (std::system(cmd.c_str()) == 0) {
+            std::FILE* f = std::fopen(raw.c_str(), "rb");
+            rgb.resize(640 * 480 * 3);
+            const std::size_t n = std::fread(rgb.data(), 1, rgb.size(), f);
+            std::fclose(f);
+            std::remove(raw.c_str());
+            ok = expect(n == rgb.size() && detector.detect(rgb.data(), 640, 480, 0.45f, people, error) &&
+                            people.size() >= 3,
+                        "people are found in the test photo") && ok;
+            std::cout << "(test photo: " << people.size() << " people, " << detector.last_ms()
+                      << " ms on the host)\n";
+        }
+    }
+    return ok;
+}
+
+// The SoC's real local model: answers from an async engine, timing from the
+// target figures, the virtual clock held while the host computes.
+class SlowEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        pending_ = request;
+        polls_ = 0;
+        id = ++next_;
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        if (id != next_) return PollStatus::failed;
+        if (++polls_ < 50) return PollStatus::pending;  // A slow host.
+        decision = AgentDecision{};
+        decision.text.assign("前方有很多行人");  // 7 CJK characters
+        return PollStatus::ready;
+    }
+    InferenceRequest pending_;
+    int polls_ = 0;
+    RequestId next_ = 0;
+};
+
+// The SoC model server fails cleanly (no orphan process, a clear error)
+// when its files are missing or the binary exits right away.
+bool test_llama_server_failures() {
+    LlamaServer server;
+    std::string error;
+    LlamaServerOptions options = internvl_server_options("/nonexistent");
+    bool ok = expect(!server.start(options, error) && !server.running() &&
+                         error.find("fetch_models.sh --internvl") != std::string::npos,
+                     "missing model files are reported with the download command");
+    char dir[] = "/tmp/wanyi_llama_XXXXXX";
+    if (::mkdtemp(dir) == nullptr) return false;
+    options.model = std::string(dir) + "/m.gguf";
+    options.mmproj = std::string(dir) + "/p.gguf";
+    for (const std::string& f : {options.model, options.mmproj}) {
+        std::FILE* file = std::fopen(f.c_str(), "w");
+        if (file != nullptr) std::fclose(file);
+    }
+    options.binary = "false";  // exits at once, like a missing llama-server
+    options.ready_timeout_ms = 5000;
+    error.clear();
+    ok = expect(!server.start(options, error) && !server.running() &&
+                    error.find("退出") != std::string::npos,
+                "a server that exits during startup is reported, not waited on") && ok;
+    std::remove(options.model.c_str());
+    std::remove(options.mmproj.c_str());
+    ::rmdir(dir);
+    return ok;
+}
+
+bool test_vlm_prompts_and_cache() {
+    VlmPlan p = plan_vlm("[场景] 我看到了什么？");
+    bool ok = expect(p.task == VlmTask::describe && p.after.empty(), "a scene trigger describes");
+    p = plan_vlm("[语音] 前面有人吗");
+    ok = expect(p.task == VlmTask::ask && p.after == "问题：前面有人吗" && p.question_tokens == 7,
+                "a question goes after the image, without its source tag") && ok;
+    ok = expect(plan_vlm("那辆车在靠近吗").task == VlmTask::motion, "movement compares two frames") && ok;
+    ok = expect(std::string(vlm_system_prompt()).find("简体中文") != std::string::npos,
+                "one fixed system prompt") && ok;
+
+    VlmCacheModel cache({0, 1000, 1000, 20});
+    VlmCost c = cache.admit(VlmTask::ask, {10}, 7);
+    ok = expect(c.prompt_tokens == 352 && c.cached_tokens == 81 && c.vit_runs == 1 && c.ttft_ms == 1271,
+                "cold frame: system + template from the snapshot, ViT and the rest computed") && ok;
+    c = cache.admit(VlmTask::ask, {10}, 4);
+    ok = expect(c.cached_tokens == 81 + 259 && c.vit_runs == 0 && c.ttft_ms == 9,
+                "same frame, new question: only the question and tail are new") && ok;
+    c = cache.admit(VlmTask::describe, {11}, 0);
+    ok = expect(c.cached_tokens == 87 && c.vit_runs == 1, "another task reuses its own snapshot") && ok;
+    ok = expect(cache.encode(20) == 1000 && cache.encode(20) == 0, "watch mode encodes a frame once") && ok;
+    c = cache.admit(VlmTask::motion, {20, 21}, 0);
+    ok = expect(c.cached_tokens == 116 && c.vit_hits == 1 && c.vit_runs == 1 && c.ttft_ms == 1000 + 523,
+                "motion: the frame of a second ago skips ViT, its KV is still computed") && ok;
+    ok = expect(!cache.vit_cached(10) && cache.vit_cached(20) && cache.vit_cached(21),
+                "the ViT cache keeps the two newest frames") && ok;
+    ok = expect(cache.snapshot_bytes() == 284u * 114688u, "three fp16 prefix snapshots, ~31 MiB") && ok;
+    return ok;
+}
+
+bool test_local_model_tier() {
+    bool ok = expect(estimate_tokens("前方有很多行人") == 7 && estimate_tokens("hello world!") == 3,
+                     "token estimate: one per CJK character, one per four other bytes");
+    SlowEngine engine;
+    SocBackends backends;
+    backends.local_model = &engine;
+    backends.local_timing.target = {0, 1000, 1000, 10};
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    sim.say("前面有人吗");  // Not a keyword of the simulated model: the real one answers.
+    sim.run_until(6000);
+    SimTime spoken_at = 0;
+    for (const ShownLine& line : sim.display().lines()) {
+        if (line.text == "前方有很多行人") spoken_at = line.t;
+    }
+    ok = expect(sim.soc().inference().count(Escalation::local) == 1 && spoken_at > 0,
+                "a general question stays on the SoC's real model") && ok;
+    // Wake (cold boot 900 ms) + ASR 300 ms, then the first token: ViT
+    // 1000 ms + 271 new prompt tokens at 1000/s (system and template come
+    // from the boot snapshot), then 7 reply tokens at 10/s: 1971 ms of NPU.
+    const VlmCacheModel& cache = sim.soc().inference().vlm_cache();
+    ok = expect(cache.requests() == 1 && cache.prompt_tokens() == 352 && cache.cached_tokens() == 81,
+                "the request is costed as system + template + one frame + question") && ok;
+    ok = expect(sim.soc().inference().npu_ms() == 1971, "NPU time follows the target timing") && ok;
+    ok = expect(spoken_at >= 900 + 300 + 1971 && spoken_at <= 900 + 300 + 1971 + 20,
+                "the answer lands after the modeled latency, however slow the host was") && ok;
+    ok = expect(engine.pending_.event.text.equals("前面有人吗"), "the model got the question") && ok;
+    ok = expect(sim.soc().inference().cpu_ms() == 3 + 4, "CPU time stays small (3 ms + 0.5 ms/token)") && ok;
+    return ok;
+}
+
 bool test_scenario_and_determinism() {
     Scenario s;
     std::string error;
@@ -483,9 +818,18 @@ int main() {
     ok = test_text() && ok;
     ok = test_fresh_frame_after_boot() && ok;
     ok = test_camera_taps() && ok;
+    ok = test_yolox_decode() && ok;
+    ok = test_n6_profile() && ok;
+    ok = test_real_person_model() && ok;
+    ok = test_yolox_coco_decode() && ok;
+    ok = test_ctc_decode() && ok;
+    ok = test_real_ocr() && ok;
     ok = test_jpeg() && ok;
     ok = test_video_source() && ok;
     ok = test_viewer() && ok;
+    ok = test_vlm_prompts_and_cache() && ok;
+    ok = test_local_model_tier() && ok;
+    ok = test_llama_server_failures() && ok;
     ok = test_scenario_and_determinism() && ok;
     if (!ok) {
         return 1;

@@ -7,7 +7,9 @@
 #include "openai_chat.hpp"
 
 #include <array>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace agent::openai {
 
@@ -25,6 +27,10 @@ public:
     void cancel(RequestId id) noexcept override;
 
     void set_tools(std::vector<claude::ToolSpec> tools) { config_.tools = std::move(tools); }
+    // Images shown with an event's requests (vision models), looked up by
+    // event id on every submit.
+    using ImageLookup = std::function<std::vector<claude::ImageInput>(std::uint32_t event_id)>;
+    void set_image_lookup(ImageLookup lookup) { images_ = std::move(lookup); }
     const std::string& last_error() const noexcept { return last_error_; }
 
 private:
@@ -43,6 +49,7 @@ private:
     void drive() noexcept;
 
     ChatConfig config_;
+    ImageLookup images_;
     void* multi_ = nullptr;
     std::array<Slot, kMaxInFlight> slots_{};
     RequestId next_id_ = 0;

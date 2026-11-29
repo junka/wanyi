@@ -2,6 +2,8 @@
 
 #include "mini_json.hpp"
 
+#include <cstdio>
+
 namespace agent::openai {
 namespace {
 
@@ -98,6 +100,29 @@ void append_tools(std::string& body, const std::vector<claude::ToolSpec>& tools)
     body += ']';
 }
 
+void append_tool_steps(std::string& body, const ToolSteps& steps) {
+    for (std::size_t i = 0; i < steps.count && i < steps.items.size(); ++i) {
+        const ToolStep& step = steps.items[i];
+        const std::string call_id = "call_" + std::to_string(i + 1);
+        std::string arguments = "{\"text\":";
+        json::append_string(arguments, step.args.c_str(), step.args.size());
+        arguments += '}';
+        body += ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":";
+        json::append_string(body, call_id);
+        body += ",\"type\":\"function\",\"function\":{\"name\":";
+        json::append_string(body, step.name.c_str(), step.name.size());
+        body += ",\"arguments\":";
+        json::append_string(body, arguments);
+        body += "}}]},{\"role\":\"tool\",\"tool_call_id\":";
+        json::append_string(body, call_id);
+        body += ",\"content\":";
+        std::string result = step.failed ? "error: " : "";
+        result.append(step.result.c_str(), step.result.size());
+        json::append_string(body, result);
+        body += '}';
+    }
+}
+
 std::string strip_code_fence(const std::string& text) {
     std::size_t begin = text.find('{');
     std::size_t end = text.rfind('}');
@@ -121,15 +146,58 @@ std::string build_chat_body(const ChatConfig& config, const InferenceRequest& re
                             const std::vector<claude::ImageInput>& images) {
     std::string body = "{\"model\":";
     json::append_string(body, config.model);
+    if (config.max_tokens > 0) {
+        body += ",\"max_tokens\":" + std::to_string(config.max_tokens);
+    }
+    if (config.temperature >= 0) {
+        char t[32];
+        std::snprintf(t, sizeof(t), ",\"temperature\":%.2f", config.temperature);
+        body += t;
+    }
     const std::vector<claude::ToolSpec> tools =
         config.per_request_tools ? claude::tools_from_catalog(request.tools) : config.tools;
     if (!tools.empty()) {
         append_tools(body, tools);
     }
     body += ",\"messages\":[{\"role\":\"system\",\"content\":";
-    json::append_string(body, claude::agent_system_prompt());
+    json::append_string(body, config.system_prompt.empty() ? std::string(claude::agent_system_prompt())
+                                                           : config.system_prompt);
     body += "},{\"role\":\"user\",\"content\":";
-    const std::string content = claude::build_user_content(request);
+    std::string before;
+    std::string after;
+    if (config.user_parts && config.user_parts(request, before, after)) {
+        if (images.empty() || !config.vision) {
+            json::append_string(body, after.empty() ? before : before + "\n" + after);
+        } else {
+            body += '[';
+            bool first = true;
+            const auto text_part = [&](const std::string& text) {
+                if (text.empty()) return;
+                body += first ? "" : ",";
+                body += "{\"type\":\"text\",\"text\":";
+                json::append_string(body, text);
+                body += '}';
+                first = false;
+            };
+            text_part(before);
+            for (const claude::ImageInput& image : images) {
+                body += first ? "" : ",";
+                body += "{\"type\":\"image_url\",\"image_url\":{\"url\":";
+                json::append_string(body, "data:" + image.media_type + ";base64," + image.base64);
+                body += "}}";
+                first = false;
+            }
+            text_part(after);
+            body += ']';
+        }
+        body += '}';
+        append_tool_steps(body, request.steps);
+        body += "]}";
+        return body;
+    }
+    const std::string content =
+        config.event_only ? std::string(request.event.text.c_str(), request.event.text.size())
+                          : claude::build_user_content(request);
     if (images.empty() || !config.vision) {
         json::append_string(body, content);
     } else {
@@ -144,30 +212,11 @@ std::string build_chat_body(const ChatConfig& config, const InferenceRequest& re
         body += ']';
     }
     body += '}';
-    const ToolSteps& steps = request.steps;
-    for (std::size_t i = 0; i < steps.count && i < steps.items.size(); ++i) {
-        const ToolStep& step = steps.items[i];
-        const std::string call_id = "call_" + std::to_string(i + 1);
-        std::string arguments = "{\"text\":";
-        json::append_string(arguments, step.args.c_str(), step.args.size());
-        arguments += '}';
-        body += ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":";
-        json::append_string(body, call_id);
-        body += ",\"type\":\"function\",\"function\":{\"name\":";
-        json::append_string(body, step.name.c_str(), step.name.size());
-        body += ",\"arguments\":";
-        json::append_string(body, arguments);
-        body += "}}]},{\"role\":\"tool\",\"tool_call_id\":";
-        json::append_string(body, call_id);
-        body += ",\"content\":";
-        std::string result = step.failed ? "error: " : "";
-        result.append(step.result.c_str(), step.result.size());
-        json::append_string(body, result);
-        body += '}';
-    }
+    append_tool_steps(body, request.steps);
     body += "]}";
     return body;
 }
+
 
 bool parse_chat_response(long http_status, const std::string& body, AgentDecision& decision,
                          std::string& error) {

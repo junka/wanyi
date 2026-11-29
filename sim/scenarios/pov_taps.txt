@@ -1,0 +1,8 @@
+# For first-person clips (sim/tools/fetch_pov_clips.sh): the wearer taps
+# every 15 s to ask "what is in front of me" (scene description / reading).
+# Everything else comes from the models on the video.
+15s   tap
++15s  tap
++15s  tap
++15s  tap
++12s  end

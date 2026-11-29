@@ -156,6 +156,9 @@ void McuNode::run_perception() {
         const PerceptionResult result = model_.infer(*in_model_);
         in_model_.reset();
         ++stats_.inferences;
+        if (observer_) {
+            observer_(result);
+        }
         for (std::size_t i = 0; i < skills_.size(); ++i) {
             Trigger wake;
             if (skills_[i]->on_perception(result, *this, wake)) {

@@ -1,5 +1,7 @@
 #include "camera.hpp"
 
+#include "person_detector.hpp"
+
 namespace agent::glasses {
 
 MipiCamera::MipiCamera(CameraConfig config)
@@ -19,7 +21,7 @@ std::uint32_t MipiCamera::divider(std::uint32_t tap_fps) const {
     return d == 0 ? 1 : d;
 }
 
-FramePtr MipiCamera::capture(SimTime t) {
+FramePtr MipiCamera::capture(SimTime t, bool for_mcu) {
     auto frame = std::make_shared<Frame>();
     frame->seq = seq_ + 1;
     frame->t = t;
@@ -53,6 +55,10 @@ FramePtr MipiCamera::capture(SimTime t) {
                 static_cast<std::uint8_t>(count > 0 ? sum / count : 0);
         }
     }
+    if (for_mcu && config_.nn_size > 0) {
+        frame->nn_size = config_.nn_size;
+        resize_nearest_rgb(frame->rgb.data(), w, h, config_.nn_size, frame->nn);
+    }
     return frame;
 }
 
@@ -63,7 +69,8 @@ void MipiCamera::tick(SimTime now) {
     while (next_ms_ <= now && !ended_) {
         const SimTime t = next_ms_;
         next_ms_ += period;
-        const FramePtr frame = capture(t);
+        const bool for_mcu = mcu_div > 0 && (seq_ + 1) % mcu_div == 0;
+        const FramePtr frame = capture(t, for_mcu);
         if (!frame) {
             break;
         }
@@ -71,7 +78,7 @@ void MipiCamera::tick(SimTime now) {
             observer_(frame, CameraTap::sensor);
         }
         // Both receivers get the same buffer: no copy, no re-capture.
-        if (mcu_div > 0 && frame->seq % mcu_div == 0) {
+        if (for_mcu) {
             ++mcu_frames_;
             if (mcu_sink_) mcu_sink_(frame);
             if (observer_) observer_(frame, CameraTap::mcu);

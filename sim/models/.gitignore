@@ -1,0 +1,8 @@
+# Model files are downloaded by sim/tools/fetch_models.sh and stay local:
+# ST model zoo weights are under ST's SLA0044 license (not redistributed here);
+# PP-OCR files are Apache-2.0 but large.
+*.onnx
+*.tflite
+*.keras
+*.gguf
+ppocr_keys_v1.txt

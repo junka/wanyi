@@ -27,6 +27,12 @@
 
 namespace agent::glasses {
 
+// Which MCU the simulation models (docs/mcu-perception.md).
+enum class McuProfile : std::uint8_t {
+    generic,  // A small Cortex-M with a 64x48 luma thumbnail.
+    stm32n6,  // STM32N6: DCMIPP NN pipe (RGB), Neural-ART NPU figures.
+};
+
 struct GlassesConfig {
     std::uint32_t seed = 1;
     CameraConfig camera;
@@ -36,7 +42,14 @@ struct GlassesConfig {
     IpcConfig ipc;
     SocConfig soc;
     PowerProfile power;
+    // Hold virtual time while the SoC waits for a host model (fast replays),
+    // so the host's speed never leaks into the target's timing.
+    bool lockstep = false;
 };
+
+// Applies the STM32N6 figures: an RGB NN pipe of nn_size, NPU latency and
+// power (public ST figures, see docs/mcu-perception.md; measure your board).
+void apply_mcu_profile(GlassesConfig& config, McuProfile profile, int nn_size = 192);
 
 // Everything a front end (web viewer, SDL window) shows about the state.
 struct SimSnapshot {
@@ -51,13 +64,21 @@ struct SimSnapshot {
     double mcu_cpu_pct = 0, awake_pct = 0, avg_mw = 0, battery_h = 0;
     std::array<std::uint32_t, 4> tiers{};  // By Escalation (automatic = offline).
     std::array<double, kRailCount> rails_mwh{};
+    SimTime soc_npu_ms = 0;  // The SoC's own language/vision model.
+    SimTime soc_cpu_ms = 0;  // What stays on the SoC CPU around it.
 };
 
 class GlassesSimulator {
 public:
-    GlassesSimulator(GlassesConfig config, SocBackends backends, LogSink log);
+    // tiny: the MCU's model; null uses the scene-annotation SimTinyModel.
+    GlassesSimulator(GlassesConfig config, SocBackends backends, LogSink log,
+                     std::unique_ptr<ITinyModel> tiny = nullptr,
+                     std::unique_ptr<ISceneModel> scene = nullptr);
 
     void add_skill(McuSkill* skill) { mcu_->add_skill(skill); }
+    void set_perception_observer(McuNode::PerceptionObserver observer) {
+        mcu_->set_perception_observer(std::move(observer));
+    }
     void add_app(SocApp* app) { soc_->add_app(app); }
     bool start(std::string& error) { return soc_->start(error); }
 
@@ -108,6 +129,8 @@ private:
     MipiCamera camera_;
     IpcLink ipc_;
     SimTinyModel tiny_model_;
+    std::unique_ptr<ITinyModel> custom_tiny_;
+    std::unique_ptr<ISceneModel> custom_scene_;
     SimSceneModel scene_model_;
     SimLocalLlm local_llm_;
     std::unique_ptr<McuNode> mcu_;

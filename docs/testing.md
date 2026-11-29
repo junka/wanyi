@@ -33,7 +33,7 @@ ctest --test-dir build -R apple_bridge --output-on-failure # iOS 桥接层（仅
 | `claude_adapter_tests` | Claude 请求/响应映射、curl 引擎对本地 HTTP |
 | `openai_chat_tests` | OpenAI 兼容请求体、图片、工具步骤、响应解析、JSON 模式路由 |
 | `link_tests` | SHA-256/HMAC 向量、编解码、配对/重连/取消配对、眼镜核心经回环 TCP 完成路由+推理+工具往返、离线回复 |
-| `glasses_sim_tests` | 眼镜模拟器：相机分路帧率（MCU 1 fps 常开、SoC 10 fps 仅清醒时、同一帧缓冲）、JPEG 编码（ffmpeg 解码校验）、视频文件输入、查看器 HTTP/SSE/MJPEG、核间帧与 CRC、场景解析、静默功耗、人→SoC→手机、唤醒词本地回答与休眠恢复、升级顺序（手机/云端/离线）、危险与跌倒的 MCU 即时反馈、启动期间画面变化、同种子回放一致 |
+| `glasses_sim_tests` | 眼镜模拟器：ST YOLOX-nano 解码（合成张量）、STM32N6 配置（NN 通路、功耗）、COCO 80 类解码与危险判定、CTC 解码、真实模型与 PP-OCRv4（有 ONNX Runtime 和模型文件时；`GLASSES_TEST_IMAGE` / `GLASSES_TEST_SIGN` 指定照片时检查人数和文字）、相机分路帧率（MCU 1 fps 常开、SoC 10 fps 仅清醒时、同一帧缓冲）、JPEG 编码（ffmpeg 解码校验）、视频文件输入、查看器 HTTP/SSE/MJPEG、核间帧与 CRC、场景解析、静默功耗、人→SoC→手机、唤醒词本地回答与休眠恢复、升级顺序（手机/云端/离线）、危险与跌倒的 MCU 即时反馈、启动期间画面变化、同种子回放一致 |
 | `apple_bridge_tests` | `AGTAgent` 全链路、NSURLSession 引擎、DeepSeek 兼容接口、眼镜链路配对与代推理 |
 | `claude_e2e` | 真实 Claude API，默认跳过；`AGENT_E2E=1 ANTHROPIC_API_KEY=… ctest --test-dir build -L e2e` |
 
@@ -180,6 +180,30 @@ node sim/tools/screenshot.mjs http://127.0.0.1:8090/ /tmp/view.png 3000
 # 原生窗口（需要 SDL3：brew install sdl3 sdl3_ttf），在第 6.4 秒和第 27.3 秒自动截图
 ./build-strict/wanyi_glasses_sim --video /tmp/demo.mp4 --scenario sim/scenarios/day_walk.txt \
   --window --until 28 --shot 6.4:/tmp/person.jpg --shot 27.3:/tmp/hazard.jpg
+
+# MCU 用真实模型（ONNX Runtime + ST model zoo，见 docs/mcu-perception.md）
+brew install onnxruntime && cmake --preset strict && cmake --build --preset strict
+sim/tools/fetch_models.sh --accept-st-license --ocr
+sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4
+./build-strict/wanyi_glasses_sim --video /tmp/glasses_demo.mp4 --once \
+  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+  --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
+  --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models --fast --until 34
+# 第一视角素材批量评估（docs/pov-datasets.md）
+sim/tools/fetch_pov_clips.sh && sim/tools/eval_pov.sh
+# SoC 本地图文模型（InternVL3.5-1B，llama.cpp，2k 上下文；docs/soc-llm.md 7.5–7.6）
+brew install llama.cpp && sim/tools/fetch_models.sh --internvl
+./build-strict/wanyi_glasses_sim --video sim/media/pov/walk_nanjing_road.mp4 --once \
+  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+  --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
+  --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models \
+  --soc-vlm --fast --until 70        # 模拟器自己启动并关闭 llama-server
+# 交互：同样的参数去掉 --fast --until，加 --window；退出后 pgrep llama-server 应为空
+# 报告里看 “SoC 中模型 N … （SoC 模型 NPU x s，CPU y s）”；每次请求一行“图文模型[任务]：提示…复用 KV…ViT…”
+# 加 --soc-vlm-watch 对比运动问题的 ViT 命中和 NPU 时间（docs/soc-prompts.md）
+# 用照片检验真实模型：有人的照片统计人数，招牌照片检查读出的文字
+GLASSES_TEST_IMAGE=/path/to/people.jpg GLASSES_TEST_SIGN=/path/to/sign.jpg \
+  GLASSES_TEST_SIGN_TEXT=BOULEVARD ./build/glasses_sim_tests
 
 # 用播放器看某一路画面
 ffplay http://127.0.0.1:8090/stream/mcu

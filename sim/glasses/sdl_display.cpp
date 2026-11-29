@@ -1,6 +1,7 @@
 #include "sdl_display.hpp"
 
 #include "jpeg.hpp"
+#include "person_detector.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -91,6 +92,7 @@ struct SdlDisplay::Impl {
     std::string speech;
     SimTime speech_t = 0;
     SimSnapshot status;
+    PerceptionResult perception;
     std::string link = "未开启";
     std::string source = "合成画面";
     bool typing = false;
@@ -172,8 +174,9 @@ struct SdlDisplay::Impl {
             return;
         }
         const Frame& f = *image.pending;
-        const int w = image.thumbnail ? Frame::kThumbW : f.width;
-        const int h = image.thumbnail ? Frame::kThumbH : f.height;
+        const bool nn = image.thumbnail && f.nn_size > 0 && !f.nn.empty();
+        const int w = nn ? f.nn_size : image.thumbnail ? Frame::kThumbW : f.width;
+        const int h = nn ? f.nn_size : image.thumbnail ? Frame::kThumbH : f.height;
         if (image.texture == nullptr || image.w != w || image.h != h) {
             if (image.texture != nullptr) SDL_DestroyTexture(image.texture);
             image.texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB24,
@@ -187,7 +190,9 @@ struct SdlDisplay::Impl {
             image.w = w;
             image.h = h;
         }
-        if (image.thumbnail) {
+        if (nn) {
+            SDL_UpdateTexture(image.texture, nullptr, f.nn.data(), w * 3);
+        } else if (image.thumbnail) {
             std::vector<std::uint8_t> rgb(static_cast<std::size_t>(w) * h * 3);
             for (std::size_t i = 0; i < f.thumb.size(); ++i) {
                 rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = f.thumb[i];
@@ -259,8 +264,34 @@ struct SdlDisplay::Impl {
         shot_path.clear();
     }
 
+    // Detection boxes (thousandths of the frame) over an image rect.
+    void draw_boxes(const SDL_FRect& r, bool labels) {
+        if (perception.box_count == 0 || status.t > perception.t + 1600) {
+            return;
+        }
+        for (std::size_t i = 0; i < perception.box_count; ++i) {
+            const PerceptionBox& b = perception.boxes[i];
+            const float bx = r.x + r.w * static_cast<float>(b.x0) / 1000.0f;
+            const float by = r.y + r.h * static_cast<float>(b.y0) / 1000.0f;
+            const float bw = r.w * static_cast<float>(b.x1 - b.x0) / 1000.0f;
+            const float bh = r.h * static_cast<float>(b.y1 - b.y0) / 1000.0f;
+            const Color yellow = b.label == Label::hazard ? Color{255, 107, 107, 255}
+                                                          : Color{255, 216, 77, 255};
+            outline(bx, by, bw, bh, yellow);
+            outline(bx + 1, by + 1, bw - 2, bh - 2, yellow);
+            if (labels) {
+                const std::string name = b.label == Label::person ? "人" : coco_class_zh(b.class_id);
+                const std::string tag = (b.label == Label::hazard ? "危险·" : "") + name + " " +
+                                        std::to_string(b.score) + "%";
+                fill(bx, by - 16, text_width(tag, small) + 8, 16, yellow);
+                draw_text(tag, bx + 4, by - 15, small, Color{0, 0, 0, 255});
+            }
+        }
+    }
+
     void draw_view(float x, float y, float w, float h) {
         const SDL_FRect view = draw_image(camera, x, y, w, h);
+        draw_boxes(view, true);
         // Camera badge.
         char badge[96];
         std::snprintf(badge, sizeof(badge), "相机 %u fps · %s", status.fps, source.c_str());
@@ -350,7 +381,7 @@ struct SdlDisplay::Impl {
         const float tap_h = tap_w * 3 / 4;
         draw_text("两个核各自收到的画面（MIPI 分路）", x, y, small, kDim);
         y += 22;
-        draw_image(mcu, x, y, tap_w, tap_h);
+        draw_boxes(draw_image(mcu, x, y, tap_w, tap_h), false);
         draw_image(soc, x + tap_w + 12, y, tap_w, tap_h);
         if (status.soc != SocPower::active) {
             fill(x + tap_w + 12, y, tap_w, tap_h, Color{10, 12, 16, 215});
@@ -360,7 +391,8 @@ struct SdlDisplay::Impl {
         }
         y += tap_h + 4;
         char line[160];
-        std::snprintf(line, sizeof(line), "MCU %u fps · %u 帧", status.mcu_fps, status.mcu_frames);
+        std::snprintf(line, sizeof(line), "MCU %u fps · %s", status.mcu_fps,
+                      mcu.w > 64 ? (std::to_string(mcu.w) + "² RGB").c_str() : "64×48");
         draw_text(line, x, y, small, kDim);
         std::snprintf(line, sizeof(line), "SoC %u fps · %u 帧", status.soc_fps, status.soc_frames);
         draw_text(line, x + tap_w + 12, y, small, kDim);
@@ -522,6 +554,8 @@ void SdlDisplay::set_frame(CameraTap tap, const FramePtr& frame) {
     image.pending = frame;  // Only the newest is uploaded.
     image.thumbnail = tap == CameraTap::mcu;
 }
+
+void SdlDisplay::set_perception(const PerceptionResult& result) { impl_->perception = result; }
 
 void SdlDisplay::add_line(const ShownLine& line) {
     impl_->lines.push_back(line);

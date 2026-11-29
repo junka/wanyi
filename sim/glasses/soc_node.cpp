@@ -2,6 +2,7 @@
 
 #include "link_rpc.hpp"
 
+#include <cstdio>
 #include <cstring>
 
 namespace agent::glasses {
@@ -45,6 +46,27 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
     tiered_->set_phone(backends_.phone, backends_.phone_up);
     tiered_->set_cloud(backends_.cloud, backends_.cloud_up);
     tiered_->set_prefer_phone(config_.prefer_phone);
+    if (backends_.local_model != nullptr) {
+        tiered_->set_local_engine(backends_.local_model, backends_.local_timing);
+    }
+    tiered_->set_vlm_frames([this](std::uint32_t event_id, VlmTask task) {
+        event_tasks_[event_id] = task;
+        while (event_tasks_.size() > 16) event_tasks_.erase(event_tasks_.begin());
+        std::vector<std::uint32_t> seqs;
+        for (const FramePtr& f : vlm_frames(event_id)) seqs.push_back(f->seq);
+        return seqs;
+    });
+    tiered_->set_cost_note([this](std::uint32_t event_id, const VlmCost& c) {
+        if (!log_) return;
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "事件 %u 图文模型[%s]：提示 %u token，复用 KV %u，新算 %u；"
+                      "图 %u 张（ViT 计算 %u，缓存命中 %u）；首字 %.2f s",
+                      event_id, vlm_task_name(c.task), c.prompt_tokens, c.cached_tokens,
+                      c.prompt_tokens - c.cached_tokens, c.images, c.vit_runs, c.vit_hits,
+                      static_cast<double>(c.ttft_ms) / 1000.0);
+        log_(now_, "SoC", line);
+    });
     tiered_->set_hint_lookup([this](std::uint32_t event_id) {
         auto it = askers_.find(event_id);
         return it == askers_.end() ? Escalation::automatic : it->second.hint;
@@ -87,7 +109,63 @@ bool SocNode::start(std::string& error) {
     return true;
 }
 
+FramePtr SocNode::frame_for_event(std::uint32_t event_id) const {
+    auto it = event_frames_.find(event_id);
+    return it == event_frames_.end() ? nullptr : it->second.now;
+}
+
+std::vector<FramePtr> SocNode::vlm_frames(std::uint32_t event_id) const {
+    std::vector<FramePtr> frames;
+    auto it = event_frames_.find(event_id);
+    if (it == event_frames_.end() || !it->second.now) return frames;
+    auto task = event_tasks_.find(event_id);
+    if (task != event_tasks_.end() && vlm_template(task->second).images == 2 && it->second.before) {
+        frames.push_back(it->second.before);
+    }
+    frames.push_back(it->second.now);
+    return frames;
+}
+
+void SocNode::record_event_frames(std::uint32_t event_id) {
+    if (!last_frame_) return;
+    EventFrames f;
+    f.now = last_frame_;
+    // The frame about a second ago: the newest one already in the ViT cache
+    // (watch mode) if it is 0.5-1.5 periods old, else the closest in time.
+    const SimTime period = config_.vlm_watch_period_ms;
+    const SimTime want = last_frame_->t > period ? last_frame_->t - period : 0;
+    for (auto h = history_.rbegin(); h != history_.rend(); ++h) {
+        const SimTime age = last_frame_->t - (*h)->t;
+        if (age >= period / 2 && age <= period + period / 2 &&
+            tiered_->vlm_cache().vit_cached((*h)->seq)) {
+            f.before = *h;
+            break;
+        }
+    }
+    if (!f.before) {
+        SimTime best = 0;
+        for (const FramePtr& h : history_) {
+            const SimTime d = h->t > want ? h->t - want : want - h->t;
+            if (h != last_frame_ && (!f.before || d < best)) {
+                f.before = h;
+                best = d;
+            }
+        }
+    }
+    event_frames_[event_id] = f;
+    while (event_frames_.size() > 8) {
+        event_frames_.erase(event_frames_.begin());
+    }
+}
+
+void SocNode::poll_host() { core_->tick(static_cast<std::uint32_t>(now_)); }
+
 void SocNode::on_frame(const FramePtr& frame) {
+    last_frame_ = frame;
+    history_.push_back(frame);
+    while (!history_.empty() && frame->t - history_.front()->t > 2000) {
+        history_.pop_front();
+    }
     if (frames_.size() >= 4) {
         frames_.pop_front();
     }
@@ -134,6 +212,7 @@ void SocNode::remote_input(const AgentEvent& event) {
     copy.timestamp_ms = now_;
     if (events_.try_push(copy)) {
         askers_[copy.id] = {};
+        record_event_frames(copy.id);
         last_busy_ = now_;
     }
 }
@@ -159,6 +238,7 @@ std::uint32_t SocNode::ask(const std::string& text, Escalation where) {
     while (askers_.size() > 32) {
         askers_.erase(askers_.begin());
     }
+    record_event_frames(event.id);
     if (backends_.mirror) {
         backends_.mirror(link::soc_event_frame(event));
     }
@@ -326,6 +406,11 @@ void SocNode::tick(SimTime now) {
         return;
     }
     ++stats_.awake_ms;
+    if (config_.vlm_watch && backends_.local_model != nullptr && last_frame_ &&
+        now_ - last_watch_ >= config_.vlm_watch_period_ms) {
+        tiered_->watch_encode(last_frame_->seq);
+        last_watch_ = now_;
+    }
     run_scene();
     core_->tick(static_cast<std::uint32_t>(now_));
     if (busy()) {

@@ -146,8 +146,11 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/glasses_simulator.cpp
         sim/glasses/ipc.cpp
         sim/glasses/jpeg.cpp
+        sim/glasses/llama_server.cpp
         sim/glasses/mcu_node.cpp
         sim/glasses/models.cpp
+        sim/glasses/ocr.cpp
+        sim/glasses/person_detector.cpp
         sim/glasses/power.cpp
         sim/glasses/sample_apps.cpp
         sim/glasses/scenario.cpp
@@ -156,6 +159,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/tiered_inference.cpp
         sim/glasses/viewer.cpp
         sim/glasses/viewer_page.cpp
+        sim/glasses/vlm_prompts.cpp
     )
     target_include_directories(glasses_sim PUBLIC sim/glasses)
     # The viewer's JPEG encoder is hot; keep it usable in Debug/ASan builds.
@@ -163,6 +167,17 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         set_source_files_properties(sim/glasses/jpeg.cpp PROPERTIES COMPILE_OPTIONS "-O2")
     endif()
     target_link_libraries(glasses_sim PUBLIC agent_link agent_linux)
+    # Optional real MCU model on the host (ST model zoo ONNX via ONNX Runtime).
+    option(AGENT_WITH_ONNXRUNTIME "Run real tiny models in the glasses simulator" ON)
+    if(AGENT_WITH_ONNXRUNTIME)
+        find_package(onnxruntime CONFIG QUIET)
+        if(TARGET onnxruntime::onnxruntime)
+            target_link_libraries(glasses_sim PRIVATE onnxruntime::onnxruntime)
+            target_compile_definitions(glasses_sim PRIVATE AGENT_HAVE_ONNXRUNTIME=1)
+        else()
+            message(STATUS "ONNX Runtime not found; glasses simulator without --mcu-model")
+        endif()
+    endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(glasses_sim PRIVATE -Wall -Wextra -Wpedantic)
     endif()
@@ -202,6 +217,7 @@ if(AGENT_BUILD_TESTS)
 
     add_executable(glasses_sim_tests tests/glasses_sim_tests.cpp)
     target_link_libraries(glasses_sim_tests PRIVATE glasses_sim)
+    target_compile_definitions(glasses_sim_tests PRIVATE AGENT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     add_test(NAME glasses_sim_tests COMMAND glasses_sim_tests)
 
     if(APPLE OR UNIX)

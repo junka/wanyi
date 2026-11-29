@@ -378,11 +378,15 @@ void FrameEncoder::run() {
         }
         for (const auto& item : work) {
             const Frame& f = *item.second.frame;
-            viewer_.publish_frame(item.first,
-                                  item.second.thumbnail
-                                      ? encode_jpeg_gray(f.thumb.data(), Frame::kThumbW,
-                                                         Frame::kThumbH, 90)
-                                      : encode_jpeg(f.rgb.data(), f.width, f.height, 70));
+            std::string jpeg;
+            if (!item.second.thumbnail) {
+                jpeg = encode_jpeg(f.rgb.data(), f.width, f.height, 70);
+            } else if (f.nn_size > 0 && !f.nn.empty()) {
+                jpeg = encode_jpeg(f.nn.data(), f.nn_size, f.nn_size, 85);  // The NPU's input.
+            } else {
+                jpeg = encode_jpeg_gray(f.thumb.data(), Frame::kThumbW, Frame::kThumbH, 90);
+            }
+            viewer_.publish_frame(item.first, std::move(jpeg));
         }
     }
 }

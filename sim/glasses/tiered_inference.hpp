@@ -13,6 +13,7 @@
 
 #include "agent/platform.hpp"
 #include "models.hpp"
+#include "vlm_prompts.hpp"
 
 #include <array>
 #include <functional>
@@ -21,12 +22,29 @@
 
 namespace agent::glasses {
 
+// The SoC's own model as it runs on the target NPU: the answer comes from a
+// real model on the host (llama.cpp serving the same weights), the timing
+// from the target's figures and caches (vlm_prompts.hpp, docs/soc-prompts.md):
+// the first token after setup + ViT for frames not cached + prefill of the
+// prompt tokens not cached, then decode_tokens_per_s. CPU time covers what
+// stays on the CPU (tokenizer, sampling, scheduling): cpu_ms_per_token plus
+// cpu_ms_fixed per request.
+struct LocalModelTiming {
+    VlmTargetTiming target;
+    double cpu_ms_per_token = 0.5;
+    SimTime cpu_ms_fixed = 3;
+};
+
 class TieredInferenceEngine final : public IInferenceEngine {
 public:
     using Clock = std::function<SimTime()>;
     using Available = std::function<bool()>;
     using HintLookup = std::function<Escalation(std::uint32_t event_id)>;
     using RouteNote = std::function<void(std::uint32_t event_id, Escalation tier)>;
+    // The frames (sequence numbers, oldest first) a local request shows the
+    // model for its task; the same frames the host model is sent.
+    using VlmFrames = std::function<std::vector<std::uint32_t>(std::uint32_t event_id, VlmTask task)>;
+    using CostNote = std::function<void(std::uint32_t event_id, const VlmCost& cost)>;
 
     TieredInferenceEngine(ILocalLlm& local, Clock clock) : local_(local), clock_(std::move(clock)) {}
 
@@ -42,6 +60,25 @@ public:
     // for the model); false: cloud first (lower latency without the phone).
     void set_prefer_phone(bool prefer) { prefer_phone_ = prefer; }
     void set_hint_lookup(HintLookup lookup) { hints_ = std::move(lookup); }
+    // A real model for the local tier (async, e.g. an OpenAI-compatible
+    // llama.cpp server); the simulated ILocalLlm still decides what is local.
+    void set_local_engine(IInferenceEngine* engine, LocalModelTiming timing = {}) {
+        local_engine_ = engine;
+        timing_ = timing;
+        vlm_ = VlmCacheModel(timing.target);
+    }
+    void set_vlm_frames(VlmFrames frames) { vlm_frames_ = std::move(frames); }
+    void set_cost_note(CostNote note) { cost_note_ = std::move(note); }
+    // Watch mode: the SoC encodes a frame into the ViT cache; NPU time counts.
+    void watch_encode(std::uint32_t frame) { npu_ms_ += vlm_.encode(frame); }
+    const VlmCacheModel& vlm_cache() const { return vlm_; }
+    // A local request is waiting for the host model (the simulator holds its
+    // virtual clock meanwhile, so host speed never shows in virtual time).
+    bool waiting_on_host() const;
+    // Virtual time the local model kept the NPU busy, and CPU time around it.
+    SimTime npu_ms() const { return npu_ms_; }
+    SimTime cpu_ms() const { return cpu_ms_; }
+    const std::string& last_local_error() const { return local_error_; }
     void set_route_note(RouteNote note) { note_ = std::move(note); }
 
     bool submit(const InferenceRequest& request, RequestId& id) noexcept override;
@@ -54,7 +91,7 @@ public:
     bool local_busy() const;
 
 private:
-    enum class Kind : std::uint8_t { local, delegated, offline };
+    enum class Kind : std::uint8_t { local, local_engine, delegated, offline };
     struct Slot {
         bool active = false;
         RequestId id = 0;
@@ -62,7 +99,11 @@ private:
         IInferenceEngine* engine = nullptr;
         RequestId inner = 0;
         SimTime ready_at = 0;
+        SimTime started = 0;
+        bool have_result = false;
+        AgentDecision result;
         InferenceRequest request;
+        VlmCost cost;
     };
 
     Slot* free_slot() noexcept;
@@ -84,6 +125,18 @@ private:
     RequestId next_id_ = 0;
     std::map<std::uint32_t, Escalation> tiers_;  // event id -> tier (bounded below)
     std::array<std::uint32_t, 4> counts_{};
+    IInferenceEngine* local_engine_ = nullptr;
+    LocalModelTiming timing_;
+    VlmCacheModel vlm_;
+    VlmFrames vlm_frames_;
+    CostNote cost_note_;
+    SimTime npu_ms_ = 0;
+    SimTime cpu_ms_ = 0;
+    std::string local_error_;
 };
+
+// Rough token count of a reply for the timing model: one per CJK character,
+// one per four other bytes (Qwen-family tokenizers).
+std::uint32_t estimate_tokens(const char* text) noexcept;
 
 }  // namespace agent::glasses

@@ -36,6 +36,11 @@ struct SocConfig {
     SimTime idle_timeout_ms = 6000;
     SimTime asr_ms = 300;         // Speech recognition after the wake word.
     bool prefer_phone = true;     // Phone before cloud when both are there.
+    // Watch mode for the SoC's vision-language model: while awake, encode a
+    // frame every period into the ViT cache, so a "what moved" request finds
+    // the frame of a second ago already encoded (docs/soc-prompts.md).
+    bool vlm_watch = false;
+    SimTime vlm_watch_period_ms = 1000;
 };
 
 // What the SoC can reach beyond itself; all optional.
@@ -49,6 +54,10 @@ struct SocBackends {
     std::function<void()> pump;
     // Mirror a frame to the phone (soc_event / soc_response), if linked.
     std::function<void(const std::string& frame)> mirror;
+    // The SoC's own model on the host (e.g. llama.cpp serving InternVL3.5),
+    // with the target's timing; null keeps the simulated SimLocalLlm.
+    IInferenceEngine* local_model = nullptr;
+    LocalModelTiming local_timing;
 };
 
 struct SocStats {
@@ -77,6 +86,18 @@ public:
     void set_utterance(const std::string& text) { utterance_ = text; }
     // Input from the phone (Wi-Fi wake): ask the agent directly.
     void remote_input(const AgentEvent& event);
+
+    // The frame the SoC saw when the agent was asked about an event (the
+    // image a vision-language model gets); null when none.
+    FramePtr frame_for_event(std::uint32_t event_id) const;
+    // The frames the vision-language model gets for an event, oldest first:
+    // the frame when asked, preceded for the motion task by the frame about
+    // a second earlier (one already in the ViT cache when there is one).
+    std::vector<FramePtr> vlm_frames(std::uint32_t event_id) const;
+    // A local model request waits for the host; poll_host() advances it
+    // without moving the SoC's virtual time (simulator lockstep).
+    bool waiting_on_host() const { return tiered_->waiting_on_host(); }
+    void poll_host();
 
     SocPower power() const { return power_state_; }
     const SocStats& stats() const { return stats_; }
@@ -140,6 +161,16 @@ private:
         Escalation hint = Escalation::automatic;
     };
     std::map<std::uint32_t, Asker> askers_;
+    FramePtr last_frame_;
+    struct EventFrames {
+        FramePtr now;
+        FramePtr before;  // about vlm_watch_period_ms earlier
+    };
+    void record_event_frames(std::uint32_t event_id);
+    std::map<std::uint32_t, EventFrames> event_frames_;
+    std::map<std::uint32_t, VlmTask> event_tasks_;
+    std::deque<FramePtr> history_;  // the last ~2 s of SoC frames
+    SimTime last_watch_ = 0;
     SocStats stats_;
 
     std::unique_ptr<Output> output_;

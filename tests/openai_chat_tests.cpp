@@ -72,6 +72,48 @@ bool test_body() {
     return ok;
 }
 
+bool test_custom_prompt() {
+    openai::ChatConfig config = sample_config();
+    config.system_prompt = "Look at the image.";
+    config.event_only = true;
+    config.max_tokens = 64;
+    config.temperature = 0;
+    json::Value v;
+    std::string error;
+    bool ok = expect(json::parse(openai::build_chat_body(config, sample_request()), v, error),
+                     "custom-prompt body is valid JSON");
+    const auto& messages = v.get("messages")->array;
+    ok = expect(messages[0].get("content")->str() == "Look at the image." &&
+                    messages[1].get("content")->str() == "what should I avoid?",
+                "a custom system prompt and only the event text are sent") && ok;
+    ok = expect(v.get("max_tokens") != nullptr && v.get("temperature") != nullptr,
+                "the output cap and temperature are sent when set") && ok;
+    return ok;
+}
+
+bool test_user_parts_order() {
+    openai::ChatConfig config = sample_config();
+    config.vision = true;
+    config.user_parts = [](const agent::InferenceRequest& request, std::string& before,
+                           std::string& after) {
+        before = "[task]";
+        after = std::string("Q: ") + request.event.text.c_str();
+        return true;
+    };
+    const std::vector<agent::claude::ImageInput> images = {{"image/jpeg", "AAAA"}, {"image/jpeg", "BBBB"}};
+    json::Value v;
+    std::string error;
+    bool ok = expect(json::parse(openai::build_chat_body(config, sample_request(), images), v, error),
+                     "user-parts body is valid JSON");
+    const auto& parts = v.get("messages")->array[1].get("content")->array;
+    ok = expect(parts.size() == 4 && parts[0].get("text")->str() == "[task]" &&
+                    parts[1].get("type")->str() == "image_url" &&
+                    parts[2].get("image_url")->get("url")->str() == "data:image/jpeg;base64,BBBB" &&
+                    parts[3].get("text")->str() == "Q: what should I avoid?",
+                "the template, then the images oldest first, then the question") && ok;
+    return ok;
+}
+
 bool test_images() {
     std::vector<agent::claude::ImageInput> images{{"image/png", "iVBO"}};
     openai::ChatConfig config = sample_config();
@@ -197,6 +239,8 @@ bool test_route() {
 int main() {
     bool ok = test_url();
     ok = test_body() && ok;
+    ok = test_custom_prompt() && ok;
+    ok = test_user_parts_order() && ok;
     ok = test_images() && ok;
     ok = test_tool_steps() && ok;
     ok = test_parse() && ok;

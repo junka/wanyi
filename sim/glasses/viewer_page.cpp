@@ -50,6 +50,10 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; pa
 .tap { position: relative; background: #000; border-radius: 8px; overflow: hidden; line-height: 0; aspect-ratio: 4 / 3; }
 .tap img { width: 100%; height: 100%; object-fit: contain; }
 .tap img.pixel { image-rendering: pixelated; }
+.boxes { position: absolute; inset: 0; pointer-events: none; }
+.box { position: absolute; border: 2px solid #ffd84d; border-radius: 2px; box-shadow: 0 0 0 1px rgba(0,0,0,.5); }
+.box span { position: absolute; left: -2px; top: -18px; font: 11px/16px ui-monospace, Menlo, monospace;
+  background: #ffd84d; color: #000; padding: 0 4px; border-radius: 2px; white-space: nowrap; }
 .tap .shade { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   background: rgba(10, 12, 16, .82); color: var(--dim); line-height: 1.4; font-size: 13px; }
 .sub { font-size: 12px; color: var(--dim); margin-top: 6px; }
@@ -88,6 +92,7 @@ button:hover { border-color: var(--accent); }
   <div class="stack">
     <div class="view">
       <img id="camImg" alt="相机画面">
+      <div class="boxes" id="camBoxes"></div>
       <span class="badge" id="camBadge">相机 30 fps</span>
       <div class="lens" id="lens"><div class="icons" id="icons"></div><div id="hudLines"></div></div>
       <div class="caption" id="caption" style="opacity:0"></div>
@@ -102,7 +107,7 @@ button:hover { border-color: var(--accent); }
       <h2>两个核各自收到的画面（MIPI 分路）</h2>
       <div class="taps">
         <div>
-          <div class="tap"><img class="pixel" id="mcuImg" alt="MCU"></div>
+          <div class="tap" id="mcuTap"><img class="pixel" id="mcuImg" alt="MCU"><div class="boxes" id="mcuBoxes"></div></div>
           <div class="sub" id="mcuSub">MCU · 1 fps · 64×48 灰度</div>
         </div>
         <div>
@@ -148,6 +153,7 @@ button:hover { border-color: var(--accent); }
 </main>
 <script>
 const $ = id => document.getElementById(id);
+let det = null;       // Latest MCU perception {t, label, score, boxes}
 const hud = [];       // {text, src, t} (simulation ms)
 const oled = [];
 let simNow = 0;
@@ -169,6 +175,32 @@ function cmd(line) { fetch('/cmd', { method: 'POST', body: line }); }
 function sayIt() { const v = $('say').value.trim(); if (v) { cmd(v); $('say').value = ''; } }
 $('say').addEventListener('keydown', e => { if (e.key === 'Enter') sayIt(); });
 function scene() { cmd(('/scene ' + $('label').value + ' ' + $('detail').value).trim()); }
+
+// The MCU's detections, drawn on the camera view and on the MCU's input
+// (both are stretched views of the same frame, so boxes map directly).
+function renderBoxes() {
+  for (const id of ['camBoxes', 'mcuBoxes']) {
+    const box = $(id);
+    box.innerHTML = '';
+    if (!det || simNow - det.t > 1600) continue;
+    det.boxes.forEach(b => {
+      const d = document.createElement('div');
+      d.className = 'box';
+      d.style.left = (b[0] / 10) + '%'; d.style.top = (b[1] / 10) + '%';
+      d.style.width = ((b[2] - b[0]) / 10) + '%'; d.style.height = ((b[3] - b[1]) / 10) + '%';
+      if (b[5] && b[5].startsWith('危险')) d.style.borderColor = '#ff6b6b';
+      if (id === 'camBoxes') { const s = document.createElement('span'); s.textContent = (b[5] || det.label) + ' ' + b[4] + '%'; if (b[5] && b[5].startsWith('危险')) s.style.background = '#ff6b6b'; d.appendChild(s); }
+      box.appendChild(d);
+    });
+  }
+}
+setInterval(renderBoxes, 200);
+$('mcuImg').addEventListener('load', () => {
+  const img = $('mcuImg');
+  // Square NN input (N6 pipe) or 4:3 thumbnail: fit the box to the image.
+  $('mcuTap').style.aspectRatio = img.naturalWidth + ' / ' + img.naturalHeight;
+  img.classList.toggle('pixel', img.naturalWidth < 100);
+});
 
 // The glasses keep a line up for a few seconds of simulation time.
 function renderHud() {
@@ -230,7 +262,7 @@ function status(s) {
   $('socShade').style.display = s.soc === 'active' ? 'none' : 'flex';
   $('socShade').textContent = s.soc === 'booting' ? 'SoC 启动中…' : 'SoC ' + (socNames[s.soc] || s.soc) + ' · CSI 关闭';
   $('camBadge').textContent = '相机 ' + s.fps + ' fps · ' + s.source;
-  $('mcuSub').textContent = 'MCU · ' + s.mcu_fps + ' fps · 64×48 灰度 · 已收 ' + s.mcu_frames + ' 帧';
+  $('mcuSub').textContent = 'MCU · ' + s.mcu_fps + ' fps · ' + s.mcu_input + ' · 已收 ' + s.mcu_frames + ' 帧';
   $('socSub').textContent = 'SoC · ' + s.soc_fps + ' fps · 仅清醒时 · 已收 ' + s.soc_frames + ' 帧';
   const icons = [];
   if (s.listening) icons.push('🎙 聆听');
@@ -258,6 +290,7 @@ const es = new EventSource('/events');
 es.onmessage = m => {
   const e = JSON.parse(m.data);
   if (e.type === 'status') status(e);
+  else if (e.type === 'det') { det = e; renderBoxes(); }
   else if (e.type === 'hud') {
     hud.push({ text: e.text, src: e.src, t: e.t });
     oled.push({ text: e.text, src: e.src });

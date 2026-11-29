@@ -50,9 +50,36 @@ Escalation TieredInferenceEngine::tier_of(std::uint32_t event_id) const {
     return it == tiers_.end() ? Escalation::automatic : it->second;
 }
 
+std::uint32_t estimate_tokens(const char* text) noexcept {
+    std::uint32_t cjk = 0;
+    std::uint32_t other = 0;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p != 0;) {
+        if (*p >= 0xE0) {  // 3- or 4-byte sequence: CJK and symbols
+            ++cjk;
+            p += *p >= 0xF0 ? 4 : 3;
+        } else if (*p >= 0xC0) {
+            other += 2;
+            p += 2;
+        } else {
+            ++other;
+            ++p;
+        }
+    }
+    return cjk + (other + 3) / 4;
+}
+
+bool TieredInferenceEngine::waiting_on_host() const {
+    for (const Slot& slot : slots_) {
+        if (slot.active && slot.kind == Kind::local_engine && !slot.have_result) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TieredInferenceEngine::local_busy() const {
     for (const Slot& slot : slots_) {
-        if (slot.active && slot.kind == Kind::local) {
+        if (slot.active && (slot.kind == Kind::local || slot.kind == Kind::local_engine)) {
             return true;
         }
     }
@@ -74,7 +101,8 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
         // Tool steps continue on the tier that made the call.
         tier = tier_of(event_id);
     } else if (hint == Escalation::local ||
-               (hint == Escalation::automatic && local_.can_answer(request))) {
+               (hint == Escalation::automatic &&
+                (local_engine_ != nullptr ? !local_.declines(request) : local_.can_answer(request)))) {
         tier = Escalation::local;
     } else {
         Escalation order[2] = {Escalation::phone, Escalation::cloud};
@@ -108,6 +136,19 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
     if (tier == Escalation::local) {
         slot->kind = Kind::local;
         slot->ready_at = clock_() + local_.latency_ms();
+        slot->started = clock_();
+        // The task and frames first: the host model's image lookup asks for
+        // the same frames while it builds the request.
+        const VlmPlan plan = plan_vlm(request.event.text.c_str());
+        std::vector<std::uint32_t> frames;
+        if (local_engine_ != nullptr && vlm_frames_) frames = vlm_frames_(event_id, plan.task);
+        if (local_engine_ != nullptr && local_engine_->submit(request, slot->inner)) {
+            slot->kind = Kind::local_engine;
+            slot->engine = local_engine_;
+            // The target's caches change in submission order, as on the SoC.
+            slot->cost = vlm_.admit(plan.task, frames, plan.question_tokens);
+            if (cost_note_) cost_note_(event_id, slot->cost);
+        }
     } else if (tier == Escalation::automatic) {
         slot->kind = Kind::offline;
     }
@@ -133,6 +174,36 @@ PollStatus TieredInferenceEngine::poll(RequestId id, AgentDecision& decision) no
             }
             decision = local_.answer(slot->request);
             break;
+        case Kind::local_engine: {
+            if (!slot->have_result) {
+                AgentDecision decision_out;
+                const PollStatus status = slot->engine->poll(slot->inner, decision_out);
+                if (status == PollStatus::pending) {
+                    return status;
+                }
+                slot->have_result = true;
+                if (status == PollStatus::ready) {
+                    slot->result = decision_out;
+                } else {
+                    // The host model failed: the simulated answer stands in.
+                    local_error_ = "local model failed";
+                    slot->result = local_.answer(slot->request);
+                }
+                // Target timing: first token, then the reply's tokens.
+                const std::uint32_t tokens = estimate_tokens(slot->result.text.c_str());
+                const SimTime busy = slot->cost.ttft_ms +
+                    static_cast<SimTime>(1000.0 * tokens / timing_.target.decode_tokens_per_s);
+                slot->ready_at = slot->started + busy;
+                npu_ms_ += busy;
+                cpu_ms_ += timing_.cpu_ms_fixed +
+                           static_cast<SimTime>(timing_.cpu_ms_per_token * (tokens + 1));
+            }
+            if (clock_() < slot->ready_at) {
+                return PollStatus::pending;
+            }
+            decision = slot->result;
+            break;
+        }
         case Kind::offline:
             decision = AgentDecision{};
             decision.kind = DecisionKind::reply;
@@ -156,7 +227,7 @@ void TieredInferenceEngine::cancel(RequestId id) noexcept {
     if (slot == nullptr) {
         return;
     }
-    if (slot->kind == Kind::delegated) {
+    if (slot->kind == Kind::delegated || slot->kind == Kind::local_engine) {
         slot->engine->cancel(slot->inner);
     }
     *slot = Slot{};

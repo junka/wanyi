@@ -46,6 +46,8 @@ public:
     void set_speech(SimTime t, const std::string& text);
     void add_log(SimTime t, const std::string& tag, const std::string& text);
     void set_status(const SimSnapshot& snapshot, const std::string& link, const std::string& source);
+    // The MCU's latest perception (boxes are drawn on the camera and MCU views).
+    void set_perception(const PerceptionResult& result);
 
     // Saves the next drawn frame as a JPEG (also the S key, to
     // glasses-<time>.jpg in the working directory).

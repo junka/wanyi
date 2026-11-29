@@ -73,7 +73,11 @@ bool CurlChatInferenceEngine::submit(const InferenceRequest& request, RequestId&
     next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
     slot->id = next_id_;
     slot->easy = easy;
-    slot->body = build_chat_body(config_, request);
+    std::vector<claude::ImageInput> images;
+    if (images_ && config_.vision) {
+        images = images_(request.event.id);
+    }
+    slot->body = build_chat_body(config_, request, images);
     curl_slist* headers = curl_slist_append(nullptr, "content-type: application/json");
     if (!config_.api_key.empty()) {
         const std::string auth = "authorization: Bearer " + config_.api_key;
