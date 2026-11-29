@@ -5,6 +5,7 @@
 #import "AGTAgent.h"
 
 #include "apple_claude_inference.hpp"
+#include "apple_claude_router.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -343,6 +344,68 @@ static void TestAppleClaudeEngine() {
     CHECK(no_key.last_error().find("test-key") == std::string::npos);
 }
 
+static agent::PollStatus PollRouteUntilDone(agent::apple::AppleClaudeTaskRouter& router,
+                                            agent::RequestId id, agent::TaskRouteDecision& decision) {
+    for (int i = 0; i < 500; ++i) {
+        const agent::PollStatus status = router.poll(id, decision);
+        if (status != agent::PollStatus::pending) {
+            return status;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return agent::PollStatus::pending;
+}
+
+// The router asks the model and maps its JSON; failures fall back to
+// continuing the active task instead of failing the turn.
+static void TestAppleTaskRouter() {
+    using namespace agent;
+    LoopbackServer server(
+        R"({"stop_reason":"end_turn","content":[{"type":"text","text":)"
+        R"("{\"action\":\"resume\",\"task_id\":3,\"title\":\"\",\"clarification\":\"\"}"}]})");
+    claude::RouterConfig config;
+    config.api_key = "test-key";
+    config.base_url = "http://127.0.0.1:" + std::to_string(server.port());
+    apple::AppleClaudeTaskRouter router(config);
+
+    TaskRouteRequest request;
+    request.event.text.assign("back to the trip");
+    request.has_active_task = true;
+    request.active_task.id = 7;
+    request.suspended_tasks.count = 1;
+    request.suspended_tasks.items[0].id = 3;
+    request.suspended_tasks.items[0].title.assign("trip");
+
+    RequestId id = 0;
+    TaskRouteDecision decision;
+    CHECK(router.submit(request, id));
+    CHECK(PollRouteUntilDone(router, id, decision) == PollStatus::ready);
+    CHECK(decision.action == TaskRouteAction::resume_task && decision.task_id == 3);
+    CHECK(router.fallbacks() == 0);
+    const std::string sent = server.last_request();
+    CHECK(sent.find("claude-haiku-5-5") != std::string::npos);
+    CHECK(sent.find("json_schema") != std::string::npos);
+    CHECK(sent.find("x-api-key: test-key") != std::string::npos);
+
+    // Unreachable server: the turn continues the active task.
+    claude::RouterConfig offline = config;
+    offline.base_url = "http://127.0.0.1:1";
+    apple::AppleClaudeTaskRouter dead(offline);
+    CHECK(dead.submit(request, id));
+    CHECK(PollRouteUntilDone(dead, id, decision) == PollStatus::ready);
+    CHECK(decision.action == TaskRouteAction::continue_active);
+    CHECK(dead.fallbacks() == 1);
+    CHECK(dead.last_error().find("transport") != std::string::npos);
+
+    // The first message is routed locally, with no request.
+    TaskRouteRequest first;
+    first.event.text.assign("hello");
+    CHECK(dead.submit(first, id));
+    CHECK(dead.poll(id, decision) == PollStatus::ready);
+    CHECK(decision.action == TaskRouteAction::new_task);
+    CHECK(dead.fallbacks() == 1);
+}
+
 // Images sent with a message reach the Claude request as image blocks.
 static void TestAgentImages() {
     LoopbackServer server(
@@ -395,6 +458,7 @@ int main() {
         TestPersistenceAcrossRestart();
         TestAppleClaudeEngine();
         TestAgentImages();
+        TestAppleTaskRouter();
     }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

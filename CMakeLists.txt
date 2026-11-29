@@ -43,6 +43,7 @@ if(AGENT_WITH_CLAUDE)
         add_library(agent_claude
             platform/claude/claude_inference.cpp
             platform/claude/claude_messages.cpp
+            platform/claude/claude_router.cpp
             platform/claude/mini_json.cpp
         )
         target_include_directories(agent_claude PUBLIC platform/claude)
@@ -126,7 +127,10 @@ if(AGENT_BUILD_TESTS AND APPLE AND TARGET agent_sqlite)
         ios/Tests/bridge_tests.mm
         ios/AgentBridge/AGTAgent.mm
         platform/apple/apple_claude_inference.mm
+        platform/apple/apple_claude_router.mm
+        platform/apple/apple_messages_client.mm
         platform/claude/claude_messages.cpp
+        platform/claude/claude_router.cpp
         platform/claude/mini_json.cpp
     )
     target_include_directories(apple_bridge_tests PRIVATE

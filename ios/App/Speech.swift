@@ -102,16 +102,7 @@ final class SpeechStream {
             }
             speechTrace("input format \(audio.inputNode.outputFormat(forBus: 0)), route \(session.currentRoute.inputs.map(\.portName))")
             if let recordTo {
-                let format = audio.inputNode.outputFormat(forBus: 0)
-                let settings: [String: Any] = [
-                    AVFormatIDKey: kAudioFormatMPEG4AAC,
-                    AVSampleRateKey: format.sampleRate,
-                    AVNumberOfChannelsKey: format.channelCount,
-                    AVEncoderBitRateKey: 32000 * Int(format.channelCount),
-                ]
-                box.setFile(try AVAudioFile(forWriting: recordTo, settings: settings,
-                                            commonFormat: format.commonFormat,
-                                            interleaved: format.isInterleaved))
+                box.setFile(try Self.makeRecording(recordTo, format: audio.inputNode.outputFormat(forBus: 0)))
             }
             Self.installTap(on: audio.inputNode, box: box)
             audio.prepare()
@@ -122,6 +113,28 @@ final class SpeechStream {
         }
         isRunning = true
         restartSegment(reportEnd: false)
+    }
+
+    /// Closes the current recording and continues into `next` (nil stops
+    /// recording). Returns the closed file and its duration.
+    @discardableResult
+    func rotateRecording(to next: URL?) -> (url: URL, duration: TimeInterval)? {
+        guard isRunning else { return nil }
+        let file = next.flatMap { try? Self.makeRecording($0, format: audio.inputNode.outputFormat(forBus: 0)) }
+        guard let old = box.swapFile(file) else { return nil }
+        let duration = Double(old.length) / old.processingFormat.sampleRate
+        return (old.url, duration)
+    }
+
+    nonisolated static func makeRecording(_ url: URL, format: AVAudioFormat) throws -> AVAudioFile {
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: format.sampleRate,
+            AVNumberOfChannelsKey: format.channelCount,
+            AVEncoderBitRateKey: 32000 * Int(format.channelCount),
+        ]
+        return try AVAudioFile(forWriting: url, settings: settings,
+                               commonFormat: format.commonFormat, interleaved: format.isInterleaved)
     }
 
     func stop() {
@@ -309,9 +322,17 @@ private final class RequestBox: @unchecked Sendable {
 
     /// nil closes the current file (AVAudioFile finalizes on release).
     func setFile(_ file: AVAudioFile?) {
+        _ = swapFile(file)
+    }
+
+    /// Installs `file` and hands back the previous one, which the tap no
+    /// longer touches; it finalizes when the caller releases it.
+    func swapFile(_ file: AVAudioFile?) -> AVAudioFile? {
         lock.lock()
+        let old = self.file
         self.file = file
         lock.unlock()
+        return old
     }
 
     /// Ends the current request's audio but keeps it for its final result.

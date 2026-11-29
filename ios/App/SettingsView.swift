@@ -28,7 +28,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Claude")
                 } footer: {
-                    Text("API Key 仅保存在本机钥匙串。留空则使用离线 Stub 后端（输入 “tool:文字” 可测试工具调用）。")
+                    Text("API Key 仅保存在本机钥匙串。留空则使用离线 Stub 后端（输入 “tool:文字” 可测试工具调用）。任务归属：\(session.router)。")
                 }
 
                 Section {

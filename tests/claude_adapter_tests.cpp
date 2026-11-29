@@ -3,6 +3,7 @@
 // No API key or network access is needed.
 
 #include "claude_inference.hpp"
+#include "claude_router.hpp"
 #include "mini_json.hpp"
 
 #include <arpa/inet.h>
@@ -151,6 +152,118 @@ bool test_request_body_with_images() {
                     text.get("text")->str().find("User: what should I avoid?") !=
                         std::string::npos,
                 "the text block carries memory and the input") && ok;
+    return ok;
+}
+
+agent::TaskRouteRequest sample_route_request() {
+    agent::TaskRouteRequest request;
+    request.event.text.assign("book a table for friday");
+    request.has_active_task = true;
+    request.active_task.id = 7;
+    request.active_task.title.assign("groceries");
+    request.active_task.summary.assign("weekly shopping list");
+    request.suspended_tasks.count = 1;
+    request.suspended_tasks.items[0].id = 3;
+    request.suspended_tasks.items[0].title.assign("trip to kyoto");
+    return request;
+}
+
+std::string route_reply(const std::string& decision_json) {
+    std::string body = R"({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":""},)"
+                       R"({"type":"text","text":)";
+    json::append_string(body, decision_json);
+    body += "}]}";
+    return body;
+}
+
+bool test_route_request_body() {
+    claude::RouterConfig config;
+    const std::string body = claude::build_route_request_body(config, sample_route_request());
+    json::Value v;
+    std::string error;
+    bool ok = expect(json::parse(body, v, error), "route body is valid JSON");
+    const json::Value* format = v.get("output_config")->get("format");
+    ok = expect(v.get("model")->str() == "claude-haiku-5-5" &&
+                    v.get("output_config")->get("effort")->str() == "low" &&
+                    format->get("type")->str() == "json_schema" &&
+                    format->get("schema")->get("properties")->get("action")->get("enum")->array.size() == 4 &&
+                    v.get("tools") == nullptr && v.get("thinking") == nullptr,
+                "route body asks a small model for schema-bound JSON") && ok;
+    const std::string& content = v.get("messages")->array.at(0).get("content")->str();
+    ok = expect(content.find("#7 groceries | weekly shopping list") != std::string::npos &&
+                    content.find("Suspended tasks:\n#3 trip to kyoto") != std::string::npos &&
+                    content.find("Message:\nbook a table for friday") != std::string::npos,
+                "route body lists the active and suspended tasks and the message") && ok;
+    return ok;
+}
+
+bool test_route_decisions() {
+    const agent::TaskRouteRequest request = sample_route_request();
+    agent::TaskRouteDecision d;
+    std::string error;
+    bool ok = expect(claude::parse_route_response(
+                         200, route_reply(R"({"action":"continue","task_id":0,"title":"","clarification":""})"),
+                         request, d, error) &&
+                         d.action == agent::TaskRouteAction::continue_active,
+                     "continue maps to continue_active");
+    ok = expect(claude::parse_route_response(
+                    200, route_reply(R"({"action":"resume","task_id":3,"title":"","clarification":""})"),
+                    request, d, error) &&
+                    d.action == agent::TaskRouteAction::resume_task && d.task_id == 3,
+                "resume names a suspended task") && ok;
+    ok = expect(claude::parse_route_response(
+                    200, route_reply(R"({"action":"new_task","task_id":0,"title":"dinner","clarification":""})"),
+                    request, d, error) &&
+                    d.action == agent::TaskRouteAction::new_task &&
+                    std::string(d.new_task_title.c_str()) == "dinner",
+                "new_task carries the model's title") && ok;
+    ok = expect(claude::parse_route_response(
+                    200, route_reply(R"({"action":"new_task","task_id":0,"title":"","clarification":""})"),
+                    request, d, error) &&
+                    std::string(d.new_task_title.c_str()) == "book a table for friday",
+                "an untitled new task is named after the message") && ok;
+    ok = expect(claude::parse_route_response(
+                    200, route_reply(R"({"action":"clarify","task_id":0,"title":"","clarification":"Which trip?"})"),
+                    request, d, error) &&
+                    d.action == agent::TaskRouteAction::clarify &&
+                    std::string(d.clarification.c_str()) == "Which trip?",
+                "clarify carries the question") && ok;
+    ok = expect(claude::parse_route_response(
+                    200, route_reply(R"({"action":"resume","task_id":7,"title":"","clarification":""})"),
+                    request, d, error) &&
+                    d.action == agent::TaskRouteAction::continue_active,
+                "resuming the active task is a continue") && ok;
+    ok = expect(!claude::parse_route_response(
+                    200, route_reply(R"({"action":"resume","task_id":99,"title":"","clarification":""})"),
+                    request, d, error),
+                "resuming an unknown task is rejected") && ok;
+    ok = expect(!claude::parse_route_response(
+                    200, route_reply(R"({"action":"clarify","task_id":0,"title":"","clarification":""})"),
+                    request, d, error),
+                "clarify without a question is rejected") && ok;
+    ok = expect(!claude::parse_route_response(200, R"({"stop_reason":"refusal","content":[]})",
+                                              request, d, error) &&
+                    !claude::parse_route_response(529, R"({"error":{"type":"overloaded_error"}})",
+                                                  request, d, error) &&
+                    error.find("529") != std::string::npos,
+                "refusals and HTTP errors fail") && ok;
+
+    // Hints and the first message need no model; failures fall back.
+    agent::TaskRouteRequest hinted = request;
+    hinted.event.task_route_hint = agent::TaskRouteHint::resume_task;
+    hinted.event.requested_task_id = 3;
+    ok = expect(claude::route_without_model(hinted, d) &&
+                    d.action == agent::TaskRouteAction::resume_task && d.task_id == 3,
+                "a resume hint is honored without the model") && ok;
+    agent::TaskRouteRequest first;
+    first.event.text.assign("hello");
+    ok = expect(claude::route_without_model(first, d) &&
+                    d.action == agent::TaskRouteAction::new_task,
+                "the first message starts a task without the model") && ok;
+    ok = expect(!claude::route_without_model(request, d), "other messages ask the model") && ok;
+    claude::fallback_route(request, d);
+    ok = expect(d.action == agent::TaskRouteAction::continue_active,
+                "the fallback continues the active task") && ok;
     return ok;
 }
 
@@ -540,6 +653,8 @@ int main() {
     bool ok = test_json();
     ok = test_request_body() && ok;
     ok = test_request_body_with_images() && ok;
+    ok = test_route_request_body() && ok;
+    ok = test_route_decisions() && ok;
     ok = test_parse_response() && ok;
     ok = test_engine_over_local_http() && ok;
     ok = test_engine_failures() && ok;

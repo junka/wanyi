@@ -92,8 +92,10 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(spacing: 6) {
+            // Only after a correction on a task-switch line; routing is
+            // otherwise automatic.
             if let task = session.resumeTask {
-                routeBanner("继续任务 #\(task.taskId) \(task.title)") { session.resumeTask = nil }
+                routeBanner("下一条消息发到任务 #\(task.taskId) \(task.title)") { session.resumeTask = nil }
             } else if session.route == .newTask {
                 routeBanner("下一条消息开启新任务") { session.route = .automatic }
             }
@@ -108,11 +110,6 @@ struct ChatView: View {
                         .disabled(!canAttach)
                     Button("拍照", systemImage: "camera") { showCamera = true }
                         .disabled(!canAttach || !CameraPicker.isAvailable)
-                    Divider()
-                    Button("开启新任务", systemImage: "plus.square") {
-                        session.resumeTask = nil
-                        session.route = .newTask
-                    }
                 } label: {
                     Image(systemName: important || searchArchive ? "plus.circle.fill" : "plus.circle")
                         .font(.title2)
@@ -305,16 +302,24 @@ private struct MessageRow: View {
 
     var body: some View {
         switch message.role {
+        case .system where message.taskSwitch != nil:
+            TaskSwitchRow(change: message.taskSwitch!)
         case .system:
             Text(message.text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
         case .user:
-            HStack {
-                Spacer(minLength: 40)
-                bubble(Color.accentColor, foreground: .white)
+            if let clip = message.voice {
+                VoiceMessageRow(message: message, clip: clip, outgoing: true)
+            } else {
+                HStack {
+                    Spacer(minLength: 40)
+                    bubble(Color.accentColor, foreground: .white)
+                }
             }
+        case .agent where message.voice != nil:
+            VoiceMessageRow(message: message, clip: message.voice!, outgoing: false)
         case .agent, .error:
             HStack {
                 bubble(message.role == .error ? Color.red.opacity(0.15) : Color(.secondarySystemBackground),
@@ -326,18 +331,11 @@ private struct MessageRow: View {
 
     private func bubble(_ background: Color, foreground: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let clip = message.voice {
-                VoiceBubble(clip: clip, foreground: foreground)
-            }
             if !message.images.isEmpty {
                 ImageStrip(images: message.images, size: 120)
                     .frame(maxWidth: 260)
             }
-            Text(message.text)
-                // A voice message's transcript reads as a caption under the clip.
-                .font(message.voice == nil ? .body : .callout)
-                .foregroundStyle(message.voice == nil ? foreground : foreground.opacity(0.85))
-                .textSelection(.enabled)
+            Text(message.text).foregroundStyle(foreground).textSelection(.enabled)
             if message.taskId != 0 {
                 Text("任务 #\(message.taskId)")
                     .font(.caption2)
@@ -379,26 +377,123 @@ private struct ApprovalCard: View {
     }
 }
 
-/// A playable voice clip; its width grows with the duration, as in
-/// messaging apps.
-private struct VoiceBubble: View {
+/// A voice message, sent (right) or spoken by the agent in a call (left):
+/// the whole bubble plays (and replays) the clip; the transcript stays
+/// hidden until "转文字" is tapped, as in messaging apps.
+private struct VoiceMessageRow: View {
+    let message: ChatMessage
     let clip: VoiceClip
-    let foreground: Color
+    let outgoing: Bool
     @EnvironmentObject private var player: VoicePlayer
+    @EnvironmentObject private var session: AgentSession
 
     var body: some View {
-        let playing = player.playing == clip.url
-        Button { player.toggle(clip) } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "speaker.wave.3.fill")
-                    .symbolEffect(.variableColor.iterative, isActive: playing)
-                Text("\(max(1, Int(clip.duration.rounded())))″").monospacedDigit()
-                Spacer(minLength: 0)
+        VStack(alignment: outgoing ? .trailing : .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                if outgoing {
+                    Spacer(minLength: 40)
+                    transcriptButton
+                    bubble
+                } else {
+                    bubble
+                    transcriptButton
+                    Spacer(minLength: 40)
+                }
             }
-            .frame(width: 70 + min(130, clip.duration * 4), alignment: .leading)
+            if message.showTranscript {
+                Text(message.text)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .contextMenu {
+                        Button("隐藏文字", systemImage: "eye.slash") { session.toggleTranscript(message.id) }
+                        Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
+                    }
+                    .padding(outgoing ? .leading : .trailing, 40)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .animation(.default, value: message.showTranscript)
+    }
+
+    @ViewBuilder
+    private var transcriptButton: some View {
+        if !message.showTranscript {
+            Button("转文字") { session.toggleTranscript(message.id) }
+                .font(.caption2)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .accessibilityLabel("显示语音的文字")
+        }
+    }
+
+    private var bubble: some View {
+        let playing = player.playing == clip.url
+        let seconds = max(1, Int(clip.duration.rounded()))
+        let foreground: Color = outgoing ? .white : .primary
+        let icon = Image(systemName: "speaker.wave.3.fill")
+            .symbolEffect(.variableColor.iterative, isActive: playing)
+        return Button { player.toggle(clip) } label: {
+            VStack(alignment: outgoing ? .trailing : .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    if outgoing {
+                        Spacer(minLength: 0)
+                        Text("\(seconds)″").monospacedDigit()
+                        icon.scaleEffect(x: -1)
+                    } else {
+                        icon
+                        Text("\(seconds)″").monospacedDigit()
+                        Spacer(minLength: 0)
+                    }
+                }
+                // Width grows with the duration.
+                .frame(width: 60 + min(140, clip.duration * 4))
+                if message.taskId != 0 {
+                    Text("任务 #\(message.taskId)")
+                        .font(.caption2)
+                        .opacity(0.7)
+                }
+            }
             .foregroundStyle(foreground)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(outgoing ? Color.accentColor : Color(.secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 16))
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+            .opacity(message.pending ? 0.7 : 1)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(playing ? "停止播放语音" : "播放语音，\(Int(clip.duration.rounded())) 秒")
+        .accessibilityLabel(playing ? "停止播放语音" : "播放语音，\(seconds) 秒")
+    }
+}
+
+/// "已切换到…" line the router leaves when a message lands in another task.
+/// Long press to correct the next message's routing.
+private struct TaskSwitchRow: View {
+    let change: TaskSwitch
+    @EnvironmentObject private var session: AgentSession
+
+    var body: some View {
+        let target = session.title(of: change.to)
+        Label(change.kind == .new ? "新任务 \(target)" : "回到任务 \(target)",
+              systemImage: "arrow.triangle.branch")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color(.secondarySystemBackground), in: Capsule())
+            .frame(maxWidth: .infinity)
+            .contextMenu {
+                Button("下一条消息仍发到 \(session.title(of: change.from))",
+                       systemImage: "arrow.uturn.backward") {
+                    session.overrideNextRoute(to: change.from)
+                }
+                Button("下一条消息开启新任务", systemImage: "plus.square") {
+                    session.overrideNextRoute(to: 0)
+                }
+            }
+            .accessibilityHint("长按可纠正下一条消息归属的任务")
     }
 }

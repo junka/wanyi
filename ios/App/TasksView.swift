@@ -11,32 +11,22 @@ struct TasksView: View {
                     ContentUnavailableView("还没有任务", systemImage: "tray",
                                            description: Text("发送一条消息后，Agent 会创建任务。"))
                 }
-                ForEach(session.tasks, id: \.taskId) { task in
-                    Button {
-                        if !task.active {
-                            session.route = .automatic
-                            session.resumeTask = task
-                        }
-                        dismiss()
-                    } label: {
+                Section {
+                    ForEach(session.tasks, id: \.taskId) { task in
                         TaskRow(task: task)
+                            .swipeActions {
+                                Button("删除", role: .destructive) { session.erase(task) }
+                            }
                     }
-                    .foregroundStyle(.primary)
-                    .swipeActions {
-                        Button("删除", role: .destructive) { session.erase(task) }
+                } footer: {
+                    if !session.tasks.isEmpty {
+                        Text("Agent 会根据消息内容自动继续、恢复或新建任务（\(session.router)）。左滑可删除任务及其记忆。")
                     }
                 }
             }
             .navigationTitle("任务")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("新任务") {
-                        session.resumeTask = nil
-                        session.route = .newTask
-                        dismiss()
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }

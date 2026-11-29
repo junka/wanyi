@@ -2,6 +2,7 @@
 
 #include "agent/agent_core.hpp"
 #include "apple_claude_inference.hpp"
+#include "apple_claude_router.hpp"
 #include "linux_adapters.hpp"
 #include "sqlite_store.hpp"
 
@@ -104,6 +105,7 @@ static std::uint64_t AGTWallClockMs() {
         _sensorRules = [AGTSensorRules new];
         _apiKey = @"";
         _model = @"claude-opus-5-5";
+        _routerModel = @"claude-haiku-5-5";
         _baseURL = @"https://api.anthropic.com";
         _confirmClipboard = YES;
         _memoryTools = YES;
@@ -464,9 +466,11 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     ITaskSnapshotStore* snapshots = &memory_store;
     ITaskMemory* memory = &memory_store;
     // The linux_port adapters are portable C++ verification backends: a
-    // hint-driven router, a bytes/4 token estimate and an extractive
-    // compressor. Replace them with model-backed ones for production.
+    // hint-driven router (the offline fallback for claude_router), a bytes/4
+    // token estimate and an extractive compressor.
     linux_port::StubTaskRouter router;
+    // With an API key a small model routes each message (see start:).
+    std::unique_ptr<apple::AppleClaudeTaskRouter> claude_router;
     linux_port::ApproxTokenCounter token_counter;
     linux_port::BoundedExtractiveCompressor compressor;
     IOSSensorRules rules;
@@ -650,6 +654,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     if ((self = [super init])) {
         _configuration = configuration;
         _backendDescription = @"";
+        _routerDescription = @"";
     }
     return self;
 }
@@ -698,6 +703,14 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         }
         engine->claude_inference = std::make_unique<agent::apple::AppleClaudeInferenceEngine>(
             config, [raw] { raw->signal(); });
+        agent::claude::RouterConfig router_config;
+        router_config.api_key = config.api_key;
+        router_config.base_url = config.base_url;
+        if (_configuration.routerModel.length > 0) {
+            router_config.model = _configuration.routerModel.UTF8String;
+        }
+        engine->claude_router = std::make_unique<agent::apple::AppleClaudeTaskRouter>(
+            router_config, [raw] { raw->signal(); });
         engine->claude_inference->set_image_lookup(
             [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
         inference = engine->claude_inference.get();
@@ -706,11 +719,13 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             wait_timeout_ms = 90000;
         }
         _backendDescription = [NSString stringWithFormat:@"Claude (%s)", config.model.c_str()];
+        _routerDescription = [NSString stringWithFormat:@"模型路由（%s）", router_config.model.c_str()];
     } else {
         if (wait_timeout_ms == 0) {
             wait_timeout_ms = 2000;
         }
         _backendDescription = @"离线 Stub（未配置 API Key）";
+        _routerDescription = @"规则路由（离线）";
     }
 
     engine->rules.configure(MakeSensorRuleConfig(_configuration.sensorRules));
@@ -728,7 +743,10 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     agent::ContextBudget budget;
     budget.max_tokens = 2048;
     engine->core = std::make_unique<agent::AgentCore>(
-        engine->events, *engine->snapshots, engine->router, *engine->memory,
+        engine->events, *engine->snapshots,
+        engine->claude_router ? static_cast<agent::ITaskRouter&>(*engine->claude_router)
+                              : static_cast<agent::ITaskRouter&>(engine->router),
+        *engine->memory,
         engine->token_counter, &engine->compressor, engine->rules, *engine, inference,
         &engine->network, &engine->tools, budget,
         agent::AgentTimeouts{wait_timeout_ms, _configuration.approvalTimeoutMs},

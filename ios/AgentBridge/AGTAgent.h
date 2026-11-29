@@ -55,6 +55,9 @@ NS_SWIFT_NAME(AgentConfiguration)
 @property (nonatomic, copy) NSString *apiKey;
 @property (nonatomic, copy) NSString *model;
 @property (nonatomic, copy) NSString *baseURL;
+// Model that routes each message to a task (continue / resume / new /
+// clarify) when an API key is set; default claude-haiku-5-5.
+@property (nonatomic, copy) NSString *routerModel;
 // SQLite database file; nil keeps tasks in memory for this run only.
 @property (nonatomic, copy, nullable) NSString *databasePath;
 // Ask the user before the model copies to the clipboard (default YES).
@@ -135,6 +138,8 @@ NS_SWIFT_NAME(Agent)
 @property (nonatomic, weak, nullable) id<AGTAgentDelegate> delegate;
 // Describes the backend in use, e.g. "Claude (claude-opus-5-5)".
 @property (nonatomic, readonly, copy) NSString *backendDescription;
+// How messages are routed to tasks, e.g. "模型路由（claude-haiku-5-5）".
+@property (nonatomic, readonly, copy) NSString *routerDescription;
 // Whether the backend sees images (Claude does, the offline stub does not).
 @property (nonatomic, readonly) BOOL supportsImages;
 // Set when the database could not be opened and tasks are kept in memory.

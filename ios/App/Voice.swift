@@ -18,6 +18,10 @@ struct VoiceClip: Equatable {
     static func removeAll() {
         try? FileManager.default.removeItem(at: directory)
     }
+
+    static func newURL() -> URL {
+        directory.appendingPathComponent(UUID().uuidString + ".m4a")
+    }
 }
 
 /// Hold-to-talk voice messages: records the microphone to a file and
@@ -66,7 +70,7 @@ final class VoiceRecorder: ObservableObject {
             }
             // Released while the permission prompt was up.
             guard self.state == .preparing else { return }
-            let url = VoiceClip.directory.appendingPathComponent(UUID().uuidString + ".m4a")
+            let url = VoiceClip.newURL()
             do {
                 try self.stream.start(recordTo: url)
             } catch {
@@ -188,6 +192,9 @@ final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 /// A hands-free conversation: on-device recognition with a silence endpoint
 /// sends each utterance to the agent, replies are spoken, and speaking over a
 /// reply interrupts it. The agent itself is the usual text backend.
+///
+/// Both sides land in the chat as voice messages: each utterance's own audio,
+/// and each reply rendered to a file by a second synthesizer.
 @MainActor
 final class VoiceCall: NSObject, ObservableObject {
     enum Phase: Equatable {
@@ -219,6 +226,10 @@ final class VoiceCall: NSObject, ObservableObject {
 
     private let stream = SpeechStream()
     private let synthesizer = AVSpeechSynthesizer()
+    /// Renders replies to files for the chat; never plays.
+    private let renderer = AVSpeechSynthesizer()
+    /// The file the microphone is being recorded into.
+    private var recording: URL?
     private weak var session: AgentSession?
     private var silence: Task<Void, Never>?
     private var pendingEvent: UInt32 = 0
@@ -246,9 +257,13 @@ final class VoiceCall: NSObject, ObservableObject {
             }
             guard self.active else { return }
             do {
-                try self.stream.start(voiceProcessing: true)
+                let url = VoiceClip.newURL()
+                speechTrace("call starting")
+                try self.stream.start(voiceProcessing: true, recordTo: url)
+                self.recording = url
                 self.phase = .listening
             } catch {
+                speechTrace("call start failed: \(error)")
                 self.hangUp(reason: "无法启动麦克风：\(error.localizedDescription)")
             }
         }
@@ -259,6 +274,7 @@ final class VoiceCall: NSObject, ObservableObject {
         active = false
         cancelSilence()
         stream.stop()
+        discardRecording()
         synthesizer.stopSpeaking(at: .immediate)
         if phase == .thinking { session?.cancelTurn() }
         session?.onResponse = nil
@@ -304,11 +320,41 @@ final class VoiceCall: NSObject, ObservableObject {
         silence = nil
     }
 
+    // MARK: Recording
+
+    /// Starts a new recording file, dropping what was recorded so far.
+    private func restartRecording() {
+        let next = VoiceClip.newURL()
+        if let old = stream.rotateRecording(to: next) {
+            try? FileManager.default.removeItem(at: old.url)
+        }
+        recording = next
+    }
+
+    /// Closes the current recording as a clip and keeps recording.
+    private func takeRecording() -> (url: URL, duration: TimeInterval)? {
+        let next = VoiceClip.newURL()
+        let taken = stream.rotateRecording(to: next)
+        recording = next
+        return taken
+    }
+
+    private func discardRecording() {
+        if let recording { try? FileManager.default.removeItem(at: recording) }
+        recording = nil
+    }
+
     private func utteranceEnded() {
         let text = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         heard = ""
         stream.restartSegment(reportEnd: false)
-        guard active, !text.isEmpty, let session else { return }
+        // The audio since listening (or the reply) began holds this utterance.
+        let taken = takeRecording()
+        speechTrace("call utterance chars=\(text.count) clip=\(taken.map { String(format: "%.1fs", $0.duration) } ?? "nil") phase=\(phase) approval=\(session?.pendingApproval != nil)")
+        guard active, !text.isEmpty, let session, let taken else {
+            if let taken { try? FileManager.default.removeItem(at: taken.url) }
+            return
+        }
 
         if session.pendingApproval != nil {
             let words = SpeechStream.normalize(text)
@@ -319,12 +365,17 @@ final class VoiceCall: NSObject, ObservableObject {
             } else {
                 speak("请说“允许”或“拒绝”。")
             }
+            try? FileManager.default.removeItem(at: taken.url)
             return
         }
-        guard phase == .listening else { return }
-        // The core holds a fixed number of UTF-8 bytes per message.
-        let message = text.prefix(utf8Bytes: Int(Agent.maxMessageBytes))
-        let eventId = session.send(message)
+        guard phase == .listening else {
+            try? FileManager.default.removeItem(at: taken.url)
+            return
+        }
+        // Recorded in the chat as a voice message; the agent gets the text.
+        let clip = VoiceClip(url: taken.url, duration: taken.duration, transcript: text)
+        let eventId = session.send(voice: clip)
+        speechTrace("call sent event=\(eventId) messages=\(session.messages.count)")
         if eventId != 0 {
             pendingEvent = eventId
             reply = ""
@@ -337,9 +388,68 @@ final class VoiceCall: NSObject, ObservableObject {
     // MARK: Agent output
 
     private func response(_ message: ChatMessage) {
+        speechTrace("call response event=\(message.eventId) pending=\(pendingEvent) role=\(message.role)")
         guard active, message.eventId == pendingEvent else { return }
         reply = message.text
         speak(message.role == .error ? "出错了：\(message.text)" : message.text)
+        if message.role == .agent {
+            record(message)
+        }
+    }
+
+    /// Renders the reply to a file and attaches it to the chat message.
+    private func record(_ message: ChatMessage) {
+        let url = VoiceClip.newURL()
+        let id = message.id
+        let text = message.text
+        Self.render(Self.utterance(text), with: renderer, to: url) { [weak self] duration in
+            speechTrace("call reply rendered duration=\(duration ?? -1)")
+            guard let duration, duration > 0 else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            self?.session?.attachVoice(VoiceClip(url: url, duration: duration, transcript: text), to: id)
+        }
+    }
+
+    private static func utterance(_ text: String) -> AVSpeechUtterance {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        return utterance
+    }
+
+    /// Buffers arrive off the main thread; a zero-length buffer ends the
+    /// utterance. `done` gets the duration on the main actor (nil on failure).
+    private nonisolated static func render(_ utterance: AVSpeechUtterance, with synthesizer: AVSpeechSynthesizer,
+                                           to url: URL, done: @escaping @MainActor (TimeInterval?) -> Void) {
+        var file: AVAudioFile?
+        var frames: AVAudioFramePosition = 0
+        var sampleRate = 0.0
+        var failed = false
+        synthesizer.write(utterance) { buffer in
+            guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+            if pcm.frameLength == 0 {
+                file = nil  // finalizes the file
+                let duration: TimeInterval? = failed || sampleRate == 0 ? nil : Double(frames) / sampleRate
+                DispatchQueue.main.async { MainActor.assumeIsolated { done(duration) } }
+                return
+            }
+            if file == nil && !failed {
+                do {
+                    file = try SpeechStream.makeRecording(url, format: pcm.format)
+                    sampleRate = pcm.format.sampleRate
+                } catch {
+                    failed = true
+                }
+            }
+            do {
+                try file?.write(from: pcm)
+                frames += AVAudioFramePosition(pcm.frameLength)
+            } catch {
+                failed = true
+            }
+        }
     }
 
     private func approvalRequested(_ call: AgentToolCall) {
@@ -348,12 +458,11 @@ final class VoiceCall: NSObject, ObservableObject {
     }
 
     private func speak(_ text: String) {
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         cancelSilence()
+        // A barge-in recording starts with the reply, not the wait before it.
+        if phase != .speaking { restartRecording() }
         phase = .speaking
-        synthesizer.speak(utterance)
+        synthesizer.speak(Self.utterance(text))
     }
 
     fileprivate func finishedSpeaking() {
@@ -363,6 +472,7 @@ final class VoiceCall: NSObject, ObservableObject {
         // Drop anything heard during the reply (echo or partial barge-in).
         heard = ""
         stream.restartSegment(reportEnd: false)
+        restartRecording()
     }
 }
 

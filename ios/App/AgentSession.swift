@@ -1,6 +1,14 @@
 import Foundation
 import SwiftUI
 
+/// The router put a message in another task than the previous one.
+struct TaskSwitch: Equatable {
+    enum Kind { case new, resumed }
+    let kind: Kind
+    let from: UInt32
+    let to: UInt32
+}
+
 struct ChatMessage: Identifiable, Equatable {
     enum Role { case user, agent, error, system }
 
@@ -12,6 +20,10 @@ struct ChatMessage: Identifiable, Equatable {
     var pending = false
     var images: [UIImage] = []
     var voice: VoiceClip?
+    /// A system line marking that the router moved the conversation.
+    var taskSwitch: TaskSwitch?
+    /// Voice messages hide their transcript until asked.
+    var showTranscript = false
 }
 
 /// Owns the core (through the Objective-C++ bridge) and turns its callbacks
@@ -24,6 +36,9 @@ final class AgentSession: NSObject, ObservableObject {
     @Published private(set) var tasks: [AgentTask] = []
     @Published private(set) var traceLines: [String] = []
     @Published private(set) var backend = ""
+    @Published private(set) var router = ""
+    /// The task the last reply belonged to, to notice the router switching.
+    private var currentTaskId: UInt32 = 0
     /// Where the next message goes: the router decides, a new task, or a
     /// suspended task the user picked.
     @Published var route: AgentRoute = .automatic
@@ -69,6 +84,7 @@ final class AgentSession: NSObject, ObservableObject {
             try agent.start()
             self.agent = agent
             backend = agent.backendDescription
+            router = agent.routerDescription
             append(.init(role: .system, text: "已连接：\(agent.backendDescription)"))
             if let warning = agent.storageWarning {
                 append(.init(role: .error, text: warning))
@@ -192,7 +208,13 @@ final class AgentSession: NSObject, ObservableObject {
 
     func refreshTasks() {
         agent?.fetchTasks { [weak self] tasks in
-            MainActor.assumeIsolated { self?.tasks = tasks }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.tasks = tasks
+                if self.currentTaskId == 0, let active = tasks.first(where: { $0.active }) {
+                    self.currentTaskId = active.taskId
+                }
+            }
         }
     }
 
@@ -206,6 +228,53 @@ final class AgentSession: NSObject, ObservableObject {
                 self.refreshTasks()
             }
         }
+    }
+
+    /// Adds a voice recording to an existing message (a spoken reply).
+    func attachVoice(_ clip: VoiceClip, to id: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else {
+            try? FileManager.default.removeItem(at: clip.url)
+            return
+        }
+        messages[index].voice = clip
+    }
+
+    /// The core routes each message implicitly; when a reply lands in a
+    /// different task, a system line before the user's message says so.
+    private func noteTaskSwitch(to taskId: UInt32, before eventId: UInt32) {
+        defer { if taskId != 0 { currentTaskId = taskId } }
+        guard taskId != 0, currentTaskId != 0, taskId != currentTaskId else { return }
+        let known = tasks.contains { $0.taskId == taskId }
+        let note = ChatMessage(role: .system, text: "",
+                               taskSwitch: TaskSwitch(kind: known ? .resumed : .new,
+                                                      from: currentTaskId, to: taskId))
+        if let index = messages.lastIndex(where: { $0.eventId == eventId && $0.role == .user }) {
+            messages.insert(note, at: index)
+        } else {
+            append(note)
+        }
+    }
+
+    func title(of taskId: UInt32) -> String {
+        let title = tasks.first { $0.taskId == taskId }?.title ?? ""
+        return title.isEmpty ? "#\(taskId)" : "#\(taskId) \(title)"
+    }
+
+    /// Correction: the next message goes to `taskId` (or a new task when 0),
+    /// overriding the router once.
+    func overrideNextRoute(to taskId: UInt32) {
+        if taskId == 0 {
+            resumeTask = nil
+            route = .newTask
+        } else if let task = tasks.first(where: { $0.taskId == taskId }) {
+            route = .automatic
+            resumeTask = task
+        }
+    }
+
+    func toggleTranscript(_ id: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        messages[index].showTranscript.toggle()
     }
 
     func clearConversation() {
@@ -280,6 +349,7 @@ extension AgentSession: AgentDelegate {
                 messages[index].pending = false
                 messages[index].taskId = response.taskId
             }
+            noteTaskSwitch(to: response.taskId, before: response.eventId)
             let message = ChatMessage(role: response.isError ? .error : .agent, text: response.text,
                                       taskId: response.taskId, eventId: response.eventId)
             append(message)

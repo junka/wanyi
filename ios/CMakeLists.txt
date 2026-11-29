@@ -36,8 +36,11 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/linux/linux_adapters.cpp
     ${AGENT_ROOT}/platform/sqlite/sqlite_store.cpp
     ${AGENT_ROOT}/platform/claude/claude_messages.cpp
+    ${AGENT_ROOT}/platform/claude/claude_router.cpp
     ${AGENT_ROOT}/platform/claude/mini_json.cpp
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
+    ${AGENT_ROOT}/platform/apple/apple_claude_router.mm
+    ${AGENT_ROOT}/platform/apple/apple_messages_client.mm
     AgentBridge/AGTAgent.mm
 )
 target_include_directories(agent_ios PUBLIC
