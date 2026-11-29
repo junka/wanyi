@@ -391,6 +391,11 @@ NavRoute demo_route(const std::string& dest) {
                {Turn::left, 90, "福州路"},
                {Turn::slight_right, 150, "江西中路"},
                {Turn::arrive, 60, dest}};
+    // The same walk on the ground: north 120 m, east 90 m, north 150 m, then
+    // 60 m to the north-east (a slight right), with a bend in each street.
+    r.line = {{0, 0},     {2, 60},     {0, 120},    {45, 122},   {90, 120},
+              {92, 195},  {90, 270},   {111, 291},  {132.4, 312.4}};
+    r.pois = {{dest, {132.4, 312.4}}, {"地铁 2 号线", {-30, 100}}, {"便利店", {70, 200}}, {"银行", {110, 150}}};
     return r;
 }
 

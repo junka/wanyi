@@ -7,6 +7,7 @@
 #include "frame_source.hpp"
 #include "glasses_simulator.hpp"
 #include "hud_layout.hpp"
+#include "hud_map.hpp"
 #include "imu.hpp"
 #include "jpeg.hpp"
 #include "linux_adapters.hpp"
@@ -1123,6 +1124,57 @@ bool test_hud_components() {
     return ok;
 }
 
+bool test_route_map() {
+    const NavRoute r = demo_route("星巴克");
+    bool ok = expect(std::abs(route_length(r) - r.total_meters()) < 2, "the route line matches its steps");
+    float heading = 0;
+    MapPoint p = route_position(r, 160, &heading);
+    ok = expect(std::abs(p.x - 40) < 2 && std::abs(p.y - 121) < 2 && std::abs(heading - 90) < 5,
+                "160 m in: on the eastward street, heading east") && ok;
+    double off = 0;
+    ok = expect(std::abs(route_progress(r, {41, 125}, &off) - 161) < 2 && off < 5, "a fix snaps onto the route") && ok;
+
+    // Heading-up: facing east, a point straight east of the wearer is straight up.
+    MapView v;
+    v.route = &r;
+    v.walked_m = 160;
+    v.pos = p;
+    v.heading_deg = 90;
+    v.meters_per_px = 0.5;
+    std::vector<Widget> w;
+    map_widgets(v, 0, 0, 300, 300, w);
+    const Widget* me = nullptr;
+    int lines = 0;
+    bool inside = true;
+    for (const Widget& x : w) {
+        if (x.type == WidgetType::icon && x.value == static_cast<std::uint8_t>(Icon::navigation)) me = &x;
+        if (x.type == WidgetType::line && x.stroke == 7) {
+            ++lines;
+            for (std::size_t k = 0; k + 1 < x.points.size(); k += 2) {
+                inside = inside && x.points[k] >= 0 && x.points[k] <= 300 && x.points[k + 1] >= 0 && x.points[k + 1] <= 300;
+            }
+        }
+    }
+    ok = expect(me != nullptr && me->x + me->w / 2 == 150, "the wearer's arrow at the center, heading-up") && ok;
+    ok = expect(lines > 0 && inside, "the remaining route is drawn, clipped to the viewport") && ok;
+    // The next remaining segment heads up the screen (east = up when facing east).
+    for (const Widget& x : w) {
+        if (x.type == WidgetType::line && x.stroke == 7) {
+            ok = expect(std::abs(x.points[0] - x.points[2]) < 3 && x.points[3] < x.points[1], "east is up when facing east") && ok;
+            break;
+        }
+    }
+    // Dead reckoning on the MCU, corrected by the phone's fixes.
+    SensorRig rig;
+    rig.play("1s say 导航到星巴克\n+30s end\n");
+    rig.sim->run_until(25000);
+    const HudCard* nav = rig.sim->display().screen().card(HudLayer::app);
+    bool has_map = false;
+    for (const Widget& x : nav != nullptr ? nav->widgets : std::vector<Widget>{}) has_map = has_map || x.type == WidgetType::line;
+    ok = expect(has_map && rig.logged("手机定位校正"), "navigation shows the route map; phone fixes correct the MCU") && ok;
+    return ok;
+}
+
 bool test_sound_events() {
     SensorRig rig;
     rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
@@ -1561,6 +1613,7 @@ int main() {
     ok = test_hud_apps() && ok;
     ok = test_microled_panel() && ok;
     ok = test_hud_components() && ok;
+    ok = test_route_map() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

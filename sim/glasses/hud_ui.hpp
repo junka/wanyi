@@ -164,9 +164,14 @@ struct NavStep {
     int meters = 0;      // to walk before this turn
     std::string street;  // the street after it
 };
+struct MapPoint {
+    double x = 0, y = 0;  // meters east / north of the route's origin
+};
 struct NavRoute {
     std::string dest;
     std::vector<NavStep> steps;  // the last one is Turn::arrive
+    std::vector<MapPoint> line;  // the route on the ground (hud_map.hpp); may be empty
+    std::vector<std::pair<std::string, MapPoint>> pois;
     int total_meters() const;
 };
 NavRoute demo_route(const std::string& dest);

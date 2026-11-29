@@ -65,6 +65,7 @@ add_library(agent_link
     platform/link/ancs.cpp
     platform/link/ancs_session.cpp
     platform/link/notify_filter.cpp
+    platform/link/nav_link.cpp
 )
 target_include_directories(agent_link PUBLIC platform/link)
 target_link_libraries(agent_link PUBLIC agent_llm Threads::Threads)
@@ -178,6 +179,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/ipc.cpp
         sim/glasses/hud_ui.cpp
         sim/glasses/hud_layout.cpp
+        sim/glasses/hud_map.cpp
         sim/glasses/hud_raster.cpp
         sim/glasses/microled_panel.cpp
         sim/glasses/jpeg.cpp

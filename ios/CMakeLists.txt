@@ -50,6 +50,7 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/ancs.cpp
     ${AGENT_ROOT}/platform/link/ancs_session.cpp
     ${AGENT_ROOT}/platform/link/notify_filter.cpp
+    ${AGENT_ROOT}/platform/link/nav_link.cpp
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
     ${AGENT_ROOT}/platform/apple/apple_model_router.mm
     ${AGENT_ROOT}/platform/apple/apple_messages_client.mm

@@ -10,6 +10,7 @@
 #include "linux_adapters.hpp"
 #include "pairing_store.hpp"
 #include "ancs_session.hpp"
+#include "nav_link.hpp"
 #include "notify_filter.hpp"
 #include "phone_context.hpp"
 
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <string>
@@ -860,6 +862,44 @@ bool test_ancs_session() {
     return ok;
 }
 
+bool test_nav_link() {
+    // Local coordinates: 0.001 degree north is ~110 m, east ~95 m at Shanghai's latitude.
+    const link::NavPoint n = link::to_local(31.2377, 121.4805, 31.2367, 121.4805);
+    const link::NavPoint e = link::to_local(31.2367, 121.4815, 31.2367, 121.4805);
+    bool ok = expect_s(std::abs(n.y - 110.5) < 1 && std::abs(n.x) < 0.01 && std::abs(e.x - 95.2) < 1,
+                       "latitude / longitude to local meters");
+    // A straight street sampled every meter collapses to its ends; a corner stays.
+    std::vector<link::NavPoint> line;
+    for (int i = 0; i <= 100; ++i) line.push_back({0, static_cast<double>(i)});
+    for (int i = 1; i <= 50; ++i) line.push_back({static_cast<double>(i), 100});
+    const std::vector<link::NavPoint> simple = link::simplify_line(line, 2.0);
+    ok = expect_s(simple.size() == 3 && simple[1].x == 0 && simple[1].y == 100, "Douglas-Peucker keeps the corner") && ok;
+    std::vector<link::NavPoint> zigzag;
+    for (int i = 0; i < 1000; ++i) zigzag.push_back({static_cast<double>(i), static_cast<double>((i % 2) * 10)});
+    ok = expect_s(link::simplify_line(zigzag, 1.0).size() == link::kMaxRoutePoints, "capped at 128 points") && ok;
+
+    link::NavRouteMsg r;
+    r.dest = "星巴克";
+    r.origin_lat = 31.2367, r.origin_lon = 121.4805;
+    r.steps = {{"right", 120, "河南中路"}, {"arrive", 60, "星巴克"}};
+    r.line = {{0, 0}, {0, 120}, {90.25, 120.04}};
+    r.pois = {{"星巴克", {90.2, 120}}};
+    claude::json::Value v;
+    std::string error;
+    link::NavRouteMsg back;
+    const std::string wire = link::nav_route_frame(r);
+    ok = expect_s(claude::json::parse(wire, v, error) && link::read_nav_route(v, back) && back.dest == "星巴克" &&
+                      back.steps.size() == 2 && back.steps[0].street == "河南中路" && back.line.size() == 3 &&
+                      std::abs(back.line[2].x - 90.3) < 0.051 && back.pois[0].name == "星巴克",
+                  "nav_route frame round trip (decimeters)") && ok;
+    ok = expect_s(wire.size() < 300, "a route is a few hundred bytes") && ok;
+    link::NavFixMsg f{{90.5, 121}, 90, 4.6f}, fb;
+    ok = expect_s(claude::json::parse(link::nav_fix_frame(f), v, error) && link::read_nav_fix(v, fb) &&
+                      std::abs(fb.at.x - 90.5) < 0.01 && fb.heading_deg == 90,
+                  "nav_fix frame round trip") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_crypto();
     ok = test_codec() && ok;
@@ -871,6 +911,7 @@ int main() {
     ok = test_ancs() && ok;
     ok = test_notify_filter() && ok;
     ok = test_ancs_session() && ok;
+    ok = test_nav_link() && ok;
     if (!ok) {
         return 1;
     }

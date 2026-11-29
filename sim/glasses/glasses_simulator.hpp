@@ -227,6 +227,12 @@ private:
     // The watch face shows for a while after the last interaction or card,
     // then the screen goes black (the emissive panel turns off).
     SimTime last_ui_ = 0;
+    // The phone during navigation: where the wearer really is (its GPS) and
+    // a fix to the glasses every few seconds.
+    void phone_nav();
+    bool phone_nav_on_ = false;
+    double phone_walked_m_ = 0;
+    SimTime next_fix_ = 0, phone_nav_at_ = 0;
     // The panel and the frame the MCU renders for it.
     void refresh_panel();
     HudRasterizer raster_;

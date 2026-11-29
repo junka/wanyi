@@ -1,4 +1,5 @@
 #include "glasses_simulator.hpp"
+#include "hud_map.hpp"
 
 #include "mini_json.hpp"
 
@@ -64,7 +65,6 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     nav.stop = [mcu] { mcu->stop_nav(); };
     nav.active = [mcu] { return mcu->navigating(); };
     soc_->set_nav_hooks(std::move(nav));
-    mcu_->set_speed_probe([this] { return imu_ ? imu_->gps_speed(now_) : -1.0f; });
     // The micro-display: fonts for the MCU's renderer, and the panel's power-on.
     std::string font_error;
     if (!raster_.load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
@@ -126,6 +126,29 @@ void GlassesSimulator::swipe(bool forward) {
     e.t = now_;
     e.code = forward ? 1 : 2;
     mcu_->on_sensor_event(e);
+}
+
+// The phone follows the walk with GPS (the IMU script's speed, or a steady
+// 4 km/h walker) and sends a position fix every 5 s; between fixes the MCU
+// dead-reckons from its own activity estimate.
+void GlassesSimulator::phone_nav() {
+    constexpr SimTime kFixMs = 5000;
+    const bool on = mcu_->navigating();
+    if (on && !phone_nav_on_) {
+        phone_walked_m_ = 0;
+        phone_nav_at_ = now_;
+        next_fix_ = now_ + kFixMs;
+    }
+    phone_nav_on_ = on;
+    if (!on) return;
+    float kmh = imu_ ? imu_->gps_speed(now_) : -1.0f;
+    if (kmh < 0) kmh = 4.0f;
+    phone_walked_m_ += kmh / 3.6 * static_cast<double>(now_ - phone_nav_at_) / 1000.0;
+    phone_nav_at_ = now_;
+    if (now_ < next_fix_) return;
+    next_fix_ = now_ + kFixMs;
+    // Over the link this is a nav_fix frame (nav_link.hpp) the SoC passes on.
+    mcu_->nav_fix(route_position(mcu_->nav_route(), phone_walked_m_));
 }
 
 // The MCU renders the screen into a frame and sends what changed to the
@@ -408,6 +431,7 @@ void GlassesSimulator::step(SimTime t) {
         next_home_ = now_ + 1000;
         refresh_home();
     }
+    phone_nav();
     refresh_panel();
     camera_.tick(now_);
     if (imu_) {

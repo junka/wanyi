@@ -83,6 +83,11 @@ public:
     void stop_nav();
     bool navigating() const { return nav_active_; }
     void set_speed_probe(std::function<float()> kmh) { speed_probe_ = std::move(kmh); }
+    // A position fix from the phone (its GPS, sent every few seconds): snap
+    // the dead-reckoned progress to it. Returns the correction in meters.
+    double nav_fix(const MapPoint& at);
+    double nav_walked_m() const { return nav_walked_m_; }
+    const NavRoute& nav_route() const { return nav_route_; }
 
 private:
     class Rules;

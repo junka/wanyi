@@ -1,5 +1,7 @@
 #include "mcu_node.hpp"
 
+#include "hud_map.hpp"
+
 #include <cstdio>
 #include <cstring>
 
@@ -349,9 +351,18 @@ void McuNode::stop_nav() {
 
 void McuNode::run_nav() {
     if (!nav_active_ || now_ < next_nav_) return;
-    // Walking pace unless the phone's GPS says otherwise.
+    // Dead reckoning between the phone's fixes: a pace for what the IMU says
+    // the wearer is doing (a probe can override it).
     float kmh = speed_probe_ ? speed_probe_() : -1.0f;
-    if (kmh <= 0.5f) kmh = 4.5f;
+    if (kmh <= 0.5f) {
+        switch (motion_.state().activity) {
+            case Activity::still: kmh = 0.0f; break;
+            case Activity::running: kmh = 9.0f; break;
+            case Activity::riding: kmh = 15.0f; break;
+            case Activity::in_vehicle: kmh = 30.0f; break;
+            default: kmh = 4.5f; break;  // walking, or not known yet
+        }
+    }
     nav_walked_m_ += kmh / 3.6 * static_cast<double>(now_ - last_nav_) / 1000.0;
     last_nav_ = now_;
     next_nav_ = now_ + 1000;
@@ -374,7 +385,33 @@ void McuNode::run_nav() {
     }
     const HudCard* alert = display_.screen().card(HudLayer::alert);
     const bool call_up = alert != nullptr && alert->name == "call";  // over the top half
-    display_.set_card(now_, HudLayer::app, nav_card(view, call_up));
+    if (call_up || nav_route_.line.size() < 2) {
+        display_.set_card(now_, HudLayer::app, nav_card(view, call_up));
+        return;
+    }
+    // The route map, heading-up at the dead-reckoned position.
+    MapView map;
+    map.route = &nav_route_;
+    map.walked_m = nav_walked_m_;
+    map.pos = route_position(nav_route_, nav_walked_m_, &map.heading_deg);
+    map.meters_per_px = map_scale_for(kmh);
+    display_.set_card(now_, HudLayer::app, nav_map_card(view, map));
+}
+
+double McuNode::nav_fix(const MapPoint& at) {
+    if (!nav_active_ || nav_route_.line.size() < 2) return 0;
+    double off = 0;
+    const double along = route_progress(nav_route_, at, &off);
+    const double correction = along - nav_walked_m_;
+    nav_walked_m_ = along;
+    next_nav_ = now_;  // redraw at the corrected place
+    if (log_) {
+        char line[160];
+        std::snprintf(line, sizeof(line), "导航：手机定位校正 %+.1f m（推算 %.1f → %.1f m，偏离路线 %.1f m）", correction,
+                      along - correction, along, off);
+        log_(now_, "MCU", line);
+    }
+    return correction;
 }
 
 void McuNode::on_imu(const ImuSample& sample) { motion_.push(sample); }
