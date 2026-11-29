@@ -1,0 +1,204 @@
+# AI 眼镜模拟器（MCU + SoC 双核）
+
+`sim/glasses/` 在主机上模拟整副眼镜（相机可以接视频文件，浏览器里实时显示透过眼镜看到的画面和眼镜显示内容），目的是在拿到硬件之前就能开发和调试眼镜应用：一份应用代码按硬件拆成 MCU 部分和 SoC 部分，在模拟器里用场景脚本反复回放，验证“什么时候唤醒 SoC、交给哪一级模型、耗多少电”。命令行入口是 `wanyi_glasses_sim`（`app/glasses_sim.cpp`），测试在 `tests/glasses_sim_tests.cpp`。
+
+## 1. 硬件模型
+
+```text
+           MIPI CSI-2 相机，传感器 30 fps（视频文件或合成画面；硬件分路，同一帧缓冲给两个接收端）
+                     ┌───────────────┴────────────────┐
+                     ▼ 1 fps，64×48 灰度缩略图          ▼ 5 / 10 fps 全帧（仅 SoC 清醒时）
+┌────────────────────────────────────┐   UART/SPI   ┌─────────────────────────────────────────┐
+│ MCU（FreeRTOS，常开）               │  核间帧+CRC   │ SoC（裁剪 Linux，平时休眠）               │
+│  感知任务：小模型分类 64×48 缩略图   │ ───trigger──▶│  中模型：检测/认脸/OCR/描述（全分辨率帧）│
+│  McuSkill：去抖、判断是否唤醒 SoC    │              │  SocApp：应用逻辑                         │
+│  传感任务：唤醒词、触控、IMU         │ ◀──hud────── │  AgentCore + 分级推理                     │
+│  规则核心：即时反馈（聆听中、跌倒）   │ ◀─sleep/awake│   ├ SoC 本地中模型（简单问题）             │
+│  显示屏、振动马达                    │              │   ├ 手机 Agent（局域网链路，见 soc-link.md）│
+└────────────────────────────────────┘              │   └ 云端大模型（SoC 直连 Claude / OpenAI 兼容）│
+                                                     │  扬声器（TTS）、Wi-Fi                      │
+                                                     └─────────────────────────────────────────┘
+```
+
+处理逐级升级，每一级只在必要时唤醒下一级：
+
+1. **MCU 常开感知**：相机以 1 fps 把缩略图送给 MCU（`--mcu-fps`），小模型（`ITinyModel`，目标是 TFLite Micro / NPU 分类器）每帧给出标签和分数。`McuSkill` 去抖后判断是否值得唤醒 SoC；危险、跌倒这类事 MCU 自己先振动、显示，不等 SoC。
+2. **SoC 中模型**：收到触发后 SoC 冷启动（900 ms）或从休眠恢复（150 ms），打开 CSI 以 10 fps（`--soc-fps 5` 可改）接收全帧，用中模型（`ISceneModel`）分析**唤醒后的新帧**。启动期间画面可能已经变了，应用要能处理这种情况，测试里有覆盖。然后交给订阅了该触发的 `SocApp`。
+3. **Agent 分级推理**：应用通过 `ask()` 把问题交给 SoC 上的 `AgentCore`，由 `TieredInferenceEngine` 决定谁来答：
+   - SoC 本地中模型（`ILocalLlm`）能答且允许，就本地答；
+   - 否则按策略交给手机 Agent 或云端大模型，谁可达用谁（默认手机优先：手机上有用户的记忆，也是手机付模型费用）；
+   - 都不可达时给出明确的离线回复，不编造答案。
+   应用可以用 `Escalation` 指定某一级，例如认人提醒指定手机，“看一看”指定本地。同一轮的工具调用会留在发起它的那一级。
+4. **回到休眠**：SoC 空闲 6 秒后关闭 CSI、通知 MCU 并挂起到内存；显示屏由 MCU 驱动，SoC 休眠时照常可用。
+
+## 2. 视频输入与眼镜画面
+
+### 视频作为相机
+
+`--video 文件` 用 ffmpeg 命令行把任意视频解码成相机帧：缩放到工作分辨率（`--width`，默认 640，保持宽高比），按传感器帧率 30 fps 输出，默认循环播放（`--once` 播完即停）。同一帧缓冲同时给两个核：MCU 每秒取 1 帧并缩成 64×48 灰度图（小模型的真实输入），SoC 清醒时每秒取 5 或 10 帧全帧。没有视频时，用按场景标签绘制的合成画面。
+
+模拟模型不看像素，靠标注知道画面里是什么。给视频配一份场景脚本（时间与视频时间对齐），或在查看器里随手标注当前画面（“标注”按钮，等同于 `/scene person 张三`）。接入真实模型后，标注就不需要了。
+
+### 查看器
+
+```bash
+./build-strict/wanyi_glasses_sim --video walk.mp4 --scenario walk.txt --view --open
+```
+
+`--view [端口]`（默认 8090，只监听 127.0.0.1）启动本地网页，`--open` 自动打开浏览器。页面内容：
+
+- **透过眼镜看到的画面**：相机视频上叠加眼镜显示区（右上方的绿色光波导区域）。MCU 和 SoC 发出的显示行几秒后淡出，聆听状态、SoC 清醒状态和手机连接以图标标出，扬声器播报显示为底部字幕。
+- **两个核各自收到的画面**：MCU 的 1 fps 64×48 灰度缩略图，SoC 清醒时的 5/10 fps 全帧；SoC 休眠时显示“CSI 关闭”。
+- **眼镜显示屏**：单色微显示屏上的最近几行，标注是 MCU 还是 SoC 写的。
+- **控制**：对眼镜说话、唤醒词、轻触、跌倒、标注画面。
+- **统计和日志**：MCU 推理与 CPU 占用、触发次数、SoC 清醒比例、各级回答次数、各电源轨能耗，以及按虚拟时间排序的日志。
+
+页面通过 `/events`（SSE）接收事件，按虚拟时间淡出显示行；画面通过 `/frame/<camera|mcu|soc>.jpg` 轮询最新帧。`/stream/<名字>` 提供同样内容的 MJPEG 流，可以用 `ffplay http://127.0.0.1:8090/stream/camera` 播放。JPEG 由内置的基线编码器在单独线程里生成，只编码最新帧，模拟线程从不等待编码。ASan 调试构建下画面帧率会低一些，看画面建议用 Release 构建（`build-strict/`）。
+
+### 原生窗口（SDL3）
+
+```bash
+brew install sdl3 sdl3_ttf          # Linux：libsdl3-dev libsdl3-ttf-dev
+cmake --preset strict && cmake --build --preset strict
+./build-strict/wanyi_glasses_sim --video walk.mp4 --scenario walk.txt --window
+```
+
+`--window` 打开一个桌面窗口，内容和网页查看器一样：带眼镜显示叠加的相机画面和底部字幕、两个核各自收到的画面、微显示屏、状态和日志。窗口在主线程里随模拟循环一起刷新（约 30 fps），直接上传像素，不经过 JPEG 编码，可以和 `--view` 同时使用。
+
+| 按键 | 作用 |
+| --- | --- |
+| W / T / F | 唤醒词 / 轻触 / 跌倒 |
+| 0–5 | 标注画面：无、人、文字、危险、手势、物体 |
+| 回车 | 输入一句话交给眼镜（支持中文输入法），以 `/` 开头的是命令，比如 `/scene person 张三` |
+| S | 截图存为 `glasses-<时间>.jpg` |
+| Esc | 取消输入 / 退出 |
+
+中文字体按顺序尝试冬青黑体、华文黑体、苹方，Linux 上尝试 Noto CJK 和文泉驿；也可以用 `--font` 指定。字体里缺的符号（⚠、● 等）从 Apple Symbols、Arial Unicode 或 DejaVu 补齐。`--shot 秒:文件`（可重复）在指定的模拟时间自动截图，适合脚本化检查画面。没装 SDL3 时 CMake 会跳过窗口（`-DAGENT_WITH_SDL3=OFF` 也可以主动关闭），其余功能不受影响。
+
+网页查看器的自动截图（检查页面效果，比如在 CI 里）：
+
+```bash
+node sim/tools/screenshot.mjs http://127.0.0.1:8090/ view.png 3000
+```
+
+## 3. 时间、确定性与功耗
+
+- 全部组件跑在同一个虚拟毫秒时钟上，每毫秒推进一次。随机性（小模型漏检、误检）来自固定种子，所以同一个场景加同一个种子，每次回放结果都一样。`--fast` 尽可能快地跑完，交互模式和手机互联时按墙钟推进（`--speed` 可以加速）。
+- 模型延迟在虚拟时间里体现：小模型 25 ms、中模型 280 ms、本地 LLM 450 ms、语音识别 300 ms。核间链路按 3 Mbit/s 波特率计算传输时间，外加 1 ms 延迟。这些都在 `GlassesConfig` 里配置。
+- 功耗按电源轨（MCU、相机、SoC、无线）随时间积分：每档稳态功耗加上每次推理的突发功耗（`PowerProfile`）。报告给出每条轨的能耗、平均功耗和按此估算的续航。默认数值是眼镜级设计的典型量级，接入真实硬件后应换成实测值。
+
+运行结束时的报告示例：
+
+```text
+运行 61.0 s
+  MCU：收到 61 帧，丢弃 0，小模型推理 61 次（CPU 占用 2.5%），触发 SoC 7 次，振动 4 次
+  SoC：冷启动 1 次，恢复 3 次，清醒 47.6 s（78%），处理触发 7 个，中模型分析 4 次
+  Agent：SoC 中模型 2，手机 0，云端 0，离线 4
+  核间：22 帧 / 609 字节，CRC 错误 0，丢弃 0
+  功耗：MCU 0.078 mWh  相机 0.993 mWh  SoC 5.406 mWh  无线 0.000 mWh  | 平均 382.3 mW，按此续航约 1.5 小时
+```
+
+什么都不发生时，SoC 一直不启动，平均功耗只有几十毫瓦（测试 `test_idle_power`）。触发阈值、去抖参数和空闲超时，就是在这两者之间权衡续航。
+
+## 4. 开发应用
+
+一个应用由两部分组成，接口在 `sim/glasses/app_api.hpp`：
+
+| 部分 | 运行在 | 约束 | 能做什么 |
+| --- | --- | --- | --- |
+| `McuSkill` | MCU 感知/传感任务 | 有界、无堆分配、不阻塞（将来按 FreeRTOS 编译） | 看每个小模型结果和传感器事件；`show()`、`haptic()`；填写 `Trigger` 唤醒 SoC |
+| `SocApp` | SoC（Linux） | 普通 C++ | 声明要哪些触发（`wants`），是否需要中模型分析（`needs_scene`）；`show`、`speak`、`ask`（可指定 `Escalation`）、`keep_awake`、`take_utterance`；在 `on_reply` 里处理 Agent 的回答 |
+
+最小例子：看到“二维码”时唤醒 SoC，并把识别结果交给手机处理：
+
+```cpp
+class QrSkill final : public McuSkill {            // MCU：只决定要不要叫醒 SoC
+public:
+    const char* name() const override { return "二维码"; }
+    bool on_perception(const PerceptionResult& r, McuContext& ctx, Trigger& wake) override {
+        if (r.label != Label::object || r.score < 75 || !debounce_.hit(ctx.now())) return false;
+        wake.label = r.label;
+        wake.score = r.score;
+        return true;
+    }
+private:
+    Debouncer debounce_{3, 1500, 10000};            // 1.5 秒内 3 帧命中，之后静默 10 秒
+};
+
+class QrApp final : public SocApp {                 // SoC：中模型看清楚，再决定交给谁
+public:
+    const char* name() const override { return "二维码"; }
+    bool wants(const Trigger& t) const override { return t.label == Label::object; }
+    void on_trigger(const Trigger&, const SceneResult* scene, SocContext& ctx) override {
+        if (scene == nullptr || scene->label != Label::object) return;   // 启动期间移开了
+        ctx.ask("[场景] " + scene->caption + "，帮我打开它", Escalation::phone);
+    }
+};
+
+// 注册并回放
+GlassesSimulator sim(config, backends, log);
+QrSkill skill; QrApp app;
+sim.add_skill(&skill);
+sim.add_app(&app);
+```
+
+`sample_apps.cpp` 里的六个示例可以当模板用：语音助手、熟人提醒（指定交给手机，只显示不播报）、文字翻译（外文交给手机或云端，中文直接显示）、危险提醒（MCU 先振动，SoC 再播报）、跌倒求助（MCU 告警，SoC 让手机通知紧急联系人）、看一看（轻触后由本地中模型描述画面）。
+
+新增感知类别时，在 `sim_types.hpp` 的 `Label` 和 `label_name()` 里加一项，场景脚本就能直接使用它。
+
+## 5. 场景脚本
+
+```text
+# 时间   命令    参数
+0        scene   none
+2s       scene   person 张三        # 画面里出现张三
++5s      scene   text Exit          # 相对上一行 5 秒
++3s      say     你好               # 唤醒词 + 说的话
+12s      tap                        # 轻触
+15s      fall                       # IMU 跌倒
++10s     end
+```
+
+时间可以写成 `2s`、`1500ms`、`2.5s`，或 `+3s`（相对上一行）。`scene` 的标签有 `none`、`person`、`text`、`hazard`、`hand_gesture`、`object`，后面跟的细节由中模型“读出来”（人名、文字内容等）。示例脚本见 `sim/scenarios/day_walk.txt`。
+
+## 6. 命令行
+
+```bash
+# 快速回放场景并输出报告
+./build/wanyi_glasses_sim --scenario sim/scenarios/day_walk.txt --fast
+
+# 交互：输入文字＝唤醒词+说话；/scene person 张三、/wake、/tap、/fall、/status、/report、/play 文件、/quit
+./build/wanyi_glasses_sim
+
+# 视频 + 浏览器查看器（SoC 5 fps）
+./build-strict/wanyi_glasses_sim --video walk.mp4 --scenario walk.txt --soc-fps 5 --view --open
+
+# 与手机互联（手机：设置 → AI 眼镜，输入配对码）；复杂问题交给手机 Agent
+./build/wanyi_glasses_sim --phone --pair-code 246802 --scenario sim/scenarios/day_walk.txt
+
+# SoC 直连云端大模型（不经过手机）；--prefer cloud 时云端优先
+ANTHROPIC_API_KEY=… ./build/wanyi_glasses_sim --cloud claude
+OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://api.deepseek.com/v1 --cloud-model deepseek-chat
+```
+
+视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
+
+## 7. 走向真机
+
+| 模拟器里的部分 | 真机上替换成 |
+| --- | --- |
+| `SimTinyModel` | MCU 上的 TFLite Micro / 厂商 NPU 分类器，输入换成 CSI 收到的真实缩略图 |
+| `SimSceneModel`、`SimLocalLlm` | SoC 上的中等视觉模型和小语言模型（NPU / GPU 推理运行时） |
+| `MipiCamera` + `VideoFileSource` | 真实传感器：SoC 侧 V4L2，MCU 侧 DCMI/CSI 驱动；分路由硬件完成，MCU 侧缩略图由 ISP 或硬件缩放产生 |
+| `IpcLink` | UART/SPI 驱动；帧格式（`encode_ipc` / `decode_ipc`）不变，MCU 侧没有 JSON、没有堆分配 |
+| `McuNode` 的各个“任务” | FreeRTOS 任务和队列（帧队列深度 2、传感器队列深度 8），`McuSkill` 原样编译 |
+| SoC 电源状态 | 真实的挂起/恢复（suspend-to-RAM）与 GPIO 唤醒线 |
+| 手机、云端 | 已有的 `platform/link`（局域网链路）与 curl 版 Claude / OpenAI 兼容引擎 |
+
+## 8. 当前限制
+
+- 模型是模拟的：小模型和中模型读取场景脚本或页面标注给出的“真值”（带漏检、误检），不看像素；像素已经按真实路径送到两个核（MCU 缩略图、SoC 全帧），接入真模型后直接可用。
+- 视频解码依赖 ffmpeg 命令行工具；查看器只监听本机。
+- 语音只模拟了唤醒词和识别结果，没有音频流；SoC 休眠时与手机的连接视为保持（相当于 Wi-Fi 唤醒）。
+- MCU 部分目前编译为主机 C++，还没有用 FreeRTOS 工具链交叉编译；`McuNode` 内部使用了 `std::deque` 和 `AgentCore` 的验证存储，移植时要换成静态队列和裁剪过的存储。
+- 功耗数值是典型量级，不是任何具体芯片的实测值。

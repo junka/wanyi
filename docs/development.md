@@ -10,6 +10,8 @@
 
 ## 2. 构建与运行
 
+可选依赖：libcurl（Claude / OpenAI 兼容云端引擎）、SQLite（持久化）、ffmpeg 命令行（眼镜模拟器的视频输入）、SDL3 + SDL3_ttf（眼镜模拟器的原生窗口，`brew install sdl3 sdl3_ttf`）。缺少时对应功能自动关闭。
+
 完整构建、测试并运行 demo：
 
 ```sh

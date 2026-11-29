@@ -79,7 +79,7 @@ iOS 已有可运行的参考客户端：[`ios/`](../ios/README.md)（SwiftUI + O
 
 - 先验证 C++ 标准库、异常/RTTI 选项、原子操作、文件系统和动态库支持。
 - 将推理 backend 与设备算子库隔离，按模型量化、RAM、NPU 驱动和热设计选择实现。
-- 对音频/传感器常开路径采用规则引擎和轻量特征事件；把摘要、语义路由和大模型请求委托给手机或云端。委托给手机的局域网链路已实现：`platform/link/`（TCP + mDNS 发现 + 配对码/HMAC 双向认证 + 心跳重连），`LinkTaskRouter` / `LinkInferenceEngine` 作为眼镜核心的路由与推理后端，手机端由 `LinkService` 用自己配置的模型应答，见 [soc-link.md](soc-link.md)。`app/soc_sim.cpp`（`wanyi_soc_sim`）在主机上模拟眼镜一侧，可与 iOS 客户端真机互联自检。
+- 对音频/传感器常开路径采用规则引擎和轻量特征事件；把摘要、语义路由和大模型请求委托给手机或云端。委托给手机的局域网链路已实现：`platform/link/`（TCP + mDNS 发现 + 配对码/HMAC 双向认证 + 心跳重连），`LinkTaskRouter` / `LinkInferenceEngine` 作为眼镜核心的路由与推理后端，手机端由 `LinkService` 用自己配置的模型应答，见 [soc-link.md](soc-link.md)。`app/soc_sim.cpp`（`wanyi_soc_sim`）在主机上模拟眼镜一侧，可与 iOS 客户端真机互联自检。MCU + SoC 双核眼镜（同一 MIPI 相机分路给两个核、MCU 小模型感知后唤醒 SoC、SoC 中模型再按需升级到手机或云端）的完整模拟器与应用开发接口见 [glasses-sim.md](glasses-sim.md)。
 - 做长时间待机、弱网、设备热降频、内存压力与升级迁移测试。
 
 本项目没有 SoC 专属算子或 llama.cpp/TFLite 集成。选型需以具体芯片 SDK、模型和功耗实测为准。

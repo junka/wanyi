@@ -33,6 +33,7 @@ ctest --test-dir build -R apple_bridge --output-on-failure # iOS 桥接层（仅
 | `claude_adapter_tests` | Claude 请求/响应映射、curl 引擎对本地 HTTP |
 | `openai_chat_tests` | OpenAI 兼容请求体、图片、工具步骤、响应解析、JSON 模式路由 |
 | `link_tests` | SHA-256/HMAC 向量、编解码、配对/重连/取消配对、眼镜核心经回环 TCP 完成路由+推理+工具往返、离线回复 |
+| `glasses_sim_tests` | 眼镜模拟器：相机分路帧率（MCU 1 fps 常开、SoC 10 fps 仅清醒时、同一帧缓冲）、JPEG 编码（ffmpeg 解码校验）、视频文件输入、查看器 HTTP/SSE/MJPEG、核间帧与 CRC、场景解析、静默功耗、人→SoC→手机、唤醒词本地回答与休眠恢复、升级顺序（手机/云端/离线）、危险与跌倒的 MCU 即时反馈、启动期间画面变化、同种子回放一致 |
 | `apple_bridge_tests` | `AGTAgent` 全链路、NSURLSession 引擎、DeepSeek 兼容接口、眼镜链路配对与代推理 |
 | `claude_e2e` | 真实 Claude API，默认跳过；`AGENT_E2E=1 ANTHROPIC_API_KEY=… ctest --test-dir build -L e2e` |
 
@@ -154,3 +155,39 @@ sleep 4; tail /tmp/soc2.log
 # 清理
 pkill -f wanyi_soc_sim; pkill -f "sleep 100000"
 ```
+
+## 4. 眼镜模拟器（MCU + SoC）
+
+```bash
+ctest --test-dir build -R glasses_sim --output-on-failure
+
+# 快速回放示例场景，看逐级处理过程和最后的报告
+./build/wanyi_glasses_sim --scenario sim/scenarios/day_walk.txt --fast
+
+# 换种子看漏检/误检的影响
+./build/wanyi_glasses_sim --scenario sim/scenarios/day_walk.txt --fast --seed 3
+
+# 交互模式
+./build/wanyi_glasses_sim
+
+# 视频输入 + 浏览器查看器（Release 构建画面更流畅）
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=1280x720:rate=30" -t 60 -pix_fmt yuv420p /tmp/demo.mp4
+./build-strict/wanyi_glasses_sim --video /tmp/demo.mp4 --scenario sim/scenarios/day_walk.txt --view --open
+
+# 给页面截图（Chrome DevTools 协议；headless --screenshot 等不到实时页面）
+node sim/tools/screenshot.mjs http://127.0.0.1:8090/ /tmp/view.png 3000
+
+# 原生窗口（需要 SDL3：brew install sdl3 sdl3_ttf），在第 6.4 秒和第 27.3 秒自动截图
+./build-strict/wanyi_glasses_sim --video /tmp/demo.mp4 --scenario sim/scenarios/day_walk.txt \
+  --window --until 28 --shot 6.4:/tmp/person.jpg --shot 27.3:/tmp/hazard.jpg
+
+# 用播放器看某一路画面
+ffplay http://127.0.0.1:8090/stream/mcu
+
+# 与真机互联：复杂问题交给手机 Agent（手机需解锁）
+./build/wanyi_glasses_sim --phone --pair-code 246802 --scenario sim/scenarios/day_walk.txt
+xcrun devicectl device process launch --terminate-existing --device $DEVICE_ID $BUNDLE_ID \
+  -- -linkEnabled YES -linkHost "" -linkPairCode 246802
+```
+
+日志里的“事件 N 交给 SoC 中模型 / 手机 Agent / 云端大模型 / 无可用后端”标出了每个问题由哪一级回答。说明见 [glasses-sim.md](glasses-sim.md)。

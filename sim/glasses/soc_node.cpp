@@ -1,0 +1,346 @@
+#include "soc_node.hpp"
+
+#include "link_rpc.hpp"
+
+#include <cstring>
+
+namespace agent::glasses {
+
+const char* soc_power_name(SocPower power) noexcept {
+    switch (power) {
+        case SocPower::off: return "off";
+        case SocPower::booting: return "booting";
+        case SocPower::active: return "active";
+        case SocPower::sleeping: return "sleeping";
+    }
+    return "?";
+}
+
+class SocNode::Output final : public IAgentOutput {
+public:
+    explicit Output(SocNode& soc) : soc_(soc) {}
+    bool publish(const AgentResponse& response) noexcept override {
+        soc_.deliver_reply(response);
+        return true;
+    }
+
+private:
+    SocNode& soc_;
+};
+
+SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel& scene_model,
+                 SimLocalLlm& local_llm, Speaker& speaker, PowerMeter& power, SocBackends backends,
+                 LogSink log)
+    : config_(config),
+      camera_(camera),
+      ipc_(ipc),
+      scene_model_(scene_model),
+      local_llm_(local_llm),
+      speaker_(speaker),
+      power_(power),
+      backends_(std::move(backends)),
+      log_(std::move(log)) {
+    output_ = std::make_unique<Output>(*this);
+    tiered_ = std::make_unique<TieredInferenceEngine>(local_llm_, [this] { return now_; });
+    tiered_->set_phone(backends_.phone, backends_.phone_up);
+    tiered_->set_cloud(backends_.cloud, backends_.cloud_up);
+    tiered_->set_prefer_phone(config_.prefer_phone);
+    tiered_->set_hint_lookup([this](std::uint32_t event_id) {
+        auto it = askers_.find(event_id);
+        return it == askers_.end() ? Escalation::automatic : it->second.hint;
+    });
+    tiered_->set_route_note([this](std::uint32_t event_id, Escalation tier) {
+        if (log_) {
+            const char* where = tier == Escalation::local   ? "SoC 中模型"
+                                : tier == Escalation::phone ? "手机 Agent"
+                                : tier == Escalation::cloud ? "云端大模型"
+                                                            : "无可用后端（离线回复）";
+            log_(now_, "SoC", "事件 " + std::to_string(event_id) + " 交给 " + where);
+        }
+    });
+    policy_.set("echo", ToolVerdict::allow);
+    policy_.set(kRememberFactTool, ToolVerdict::allow);
+    policy_.set(kInvalidateFactTool, ToolVerdict::allow);
+    ContextBudget budget;
+    budget.max_tokens = 2048;
+    ITaskRouter& router = backends_.router != nullptr ? *backends_.router : local_router_;
+    core_ = std::make_unique<AgentCore>(events_, store_, router, store_, tokens_, &compressor_,
+                                        rules_, *output_, tiered_.get(), &network_, &tools_, budget,
+                                        AgentTimeouts{90000, 0}, AgentLimits{}, &policy_);
+    core_->set_memory_tools(true);
+    power_.set(Rail::soc, power_.profile().soc_off_mw, 0);
+}
+
+SocNode::~SocNode() = default;
+
+void SocNode::add_app(SocApp* app) {
+    if (app != nullptr) {
+        apps_.push_back(app);
+    }
+}
+
+bool SocNode::start(std::string& error) {
+    if (!core_->restore_active_task()) {
+        error = "SoC agent cannot restore its task";
+        return false;
+    }
+    return true;
+}
+
+void SocNode::on_frame(const FramePtr& frame) {
+    if (frames_.size() >= 4) {
+        frames_.pop_front();
+    }
+    frames_.push_back(frame);
+}
+
+void SocNode::set_power(SocPower state) {
+    power_state_ = state;
+    const PowerProfile& p = power_.profile();
+    double mw = p.soc_off_mw;
+    switch (state) {
+        case SocPower::off: mw = p.soc_off_mw; break;
+        case SocPower::booting: mw = p.soc_boot_mw; break;
+        case SocPower::active: mw = p.soc_active_mw; break;
+        case SocPower::sleeping: mw = p.soc_sleep_mw; break;
+    }
+    power_.set(Rail::soc, mw, now_);
+    const bool radio = state == SocPower::active && backends_.phone_up && backends_.phone_up();
+    power_.set(Rail::radio, radio ? p.radio_mw : 0.0, now_);
+}
+
+void SocNode::wake(SimTime now, const char* why) {
+    if (power_state_ == SocPower::active || power_state_ == SocPower::booting) {
+        return;
+    }
+    const bool cold = power_state_ == SocPower::off;
+    ready_at_ = now + (cold ? config_.cold_boot_ms : config_.resume_ms);
+    if (cold) {
+        ++stats_.boots;
+    } else {
+        ++stats_.resumes;
+    }
+    set_power(SocPower::booting);
+    if (log_) {
+        log_(now, "SoC", std::string(cold ? "冷启动" : "从休眠恢复") + "（" + why + "），预计 " +
+                             std::to_string(ready_at_ - now) + " ms 后就绪");
+    }
+}
+
+void SocNode::remote_input(const AgentEvent& event) {
+    wake(now_, "手机输入");
+    AgentEvent copy = event;
+    copy.id = next_event_++;
+    copy.timestamp_ms = now_;
+    if (events_.try_push(copy)) {
+        askers_[copy.id] = {};
+        last_busy_ = now_;
+    }
+}
+
+void SocNode::show(const std::string& text) {
+    IpcMessage message;
+    message.type = IpcType::hud;
+    message.set_text(text.c_str());
+    ipc_.send(Core::soc, message, now_);
+}
+
+void SocNode::speak(const std::string& text) { speaker_.say(now_, text); }
+
+std::uint32_t SocNode::ask(const std::string& text, Escalation where) {
+    AgentEvent event;
+    event.kind = EventKind::user_text;
+    event.id = next_event_++;
+    event.timestamp_ms = now_;
+    if (!event.text.assign(text.c_str(), text.size()) || !events_.try_push(event)) {
+        return 0;
+    }
+    askers_[event.id] = {current_app_, where};
+    while (askers_.size() > 32) {
+        askers_.erase(askers_.begin());
+    }
+    if (backends_.mirror) {
+        backends_.mirror(link::soc_event_frame(event));
+    }
+    if (log_) {
+        log_(now_, "SoC", "问 Agent（" + std::string(escalation_name(where)) + "）：" + text);
+    }
+    last_busy_ = now_;
+    return event.id;
+}
+
+void SocNode::keep_awake(SimTime ms) {
+    if (now_ + ms > keep_awake_until_) {
+        keep_awake_until_ = now_ + ms;
+    }
+}
+
+std::string SocNode::take_utterance() {
+    std::string text;
+    text.swap(utterance_);
+    return text;
+}
+
+bool SocNode::phone_connected() const { return backends_.phone_up && backends_.phone_up(); }
+
+void SocNode::log(const std::string& text) {
+    if (log_) {
+        log_(now_, current_app_ != nullptr ? current_app_->name() : "SoC", text);
+    }
+}
+
+void SocNode::deliver_reply(const AgentResponse& response) {
+    if (backends_.mirror) {
+        backends_.mirror(link::soc_response_frame(response));
+    }
+    SocApp* app = nullptr;
+    auto it = askers_.find(response.event_id);
+    if (it != askers_.end()) {
+        app = it->second.app;
+    }
+    const Escalation tier = tiered_->tier_of(response.event_id);
+    SocApp* previous = current_app_;
+    current_app_ = app;
+    const bool handled = app != nullptr && app->on_reply(response, tier, *this);
+    current_app_ = previous;
+    if (!handled) {
+        show(response.text.c_str());
+        speak(response.text.c_str());
+    }
+    last_busy_ = now_;
+}
+
+void SocNode::dispatch(const Trigger& trigger, const SceneResult* scene) {
+    if (scene != nullptr) {
+        local_llm_.set_scene(*scene);
+    }
+    bool handled = false;
+    for (SocApp* app : apps_) {
+        if (!app->wants(trigger)) {
+            continue;
+        }
+        current_app_ = app;
+        app->on_trigger(trigger, scene, *this);
+        current_app_ = nullptr;
+        handled = true;
+    }
+    if (!handled && log_) {
+        log_(now_, "SoC", std::string("没有应用处理触发 ") + reason_name(trigger.reason) + "/" +
+                             label_name(trigger.label));
+    }
+    last_busy_ = now_;
+}
+
+void SocNode::run_scene() {
+    if (scene_job_.active) {
+        if (now_ < scene_job_.done_at) {
+            return;
+        }
+        const SceneResult scene = scene_model_.analyze(*scene_job_.frame);
+        ++stats_.scenes;
+        scene_job_.active = false;
+        if (log_) {
+            log_(now_, "SoC", "中模型：" + scene.caption + "（帧 " +
+                                 std::to_string(scene.frame_seq) + "）");
+        }
+        dispatch(scene_job_.trigger, &scene);
+        return;
+    }
+    if (triggers_.empty() || now_ < triggers_.front().ready_at) {
+        return;
+    }
+    const Trigger trigger = triggers_.front().trigger;
+    bool scene_needed = false;
+    for (SocApp* app : apps_) {
+        scene_needed = scene_needed || (app->wants(trigger) && app->needs_scene(trigger));
+    }
+    if (!scene_needed) {
+        triggers_.pop_front();
+        dispatch(trigger, nullptr);
+        return;
+    }
+    // A fresh frame from after wake-up: the trigger frame itself lived only
+    // in the MCU's view; the scene may have moved during boot.
+    while (!frames_.empty() && frames_.front()->t < active_since_) {
+        frames_.pop_front();
+    }
+    if (frames_.empty()) {
+        return;
+    }
+    triggers_.pop_front();
+    scene_job_.active = true;
+    scene_job_.trigger = trigger;
+    scene_job_.frame = frames_.back();
+    frames_.clear();
+    const SimTime latency = scene_model_.latency_ms();
+    scene_job_.done_at = now_ + latency;
+    power_.add_burst(Rail::soc, power_.profile().soc_infer_mw, latency);
+}
+
+bool SocNode::busy() const {
+    return scene_job_.active || !triggers_.empty() || core_->state() != AgentState::idle ||
+           events_.size() > 0 || now_ < keep_awake_until_ || tiered_->local_busy();
+}
+
+void SocNode::tick(SimTime now) {
+    now_ = now;
+    IpcMessage message;
+    while (ipc_.receive(Core::soc, now_, message)) {
+        if (message.type != IpcType::trigger) {
+            continue;
+        }
+        ++stats_.triggers;
+        Pending pending;
+        pending.trigger = message.trigger;
+        pending.ready_at = message.trigger.reason == TriggerReason::wake_word ? now_ + config_.asr_ms
+                                                                              : now_;
+        if (triggers_.size() < 8) {
+            triggers_.push_back(pending);
+        }
+        wake(now_, reason_name(message.trigger.reason));
+        last_busy_ = now_;
+    }
+
+    if (power_state_ == SocPower::booting && now_ >= ready_at_) {
+        set_power(SocPower::active);
+        active_since_ = now_;
+        last_busy_ = now_;
+        camera_.set_soc_stream(true);
+        IpcMessage awake;
+        awake.type = IpcType::awake_notice;
+        ipc_.send(Core::soc, awake, now_);
+        if (log_) {
+            log_(now_, "SoC", "就绪，打开 CSI 接收全分辨率帧");
+        }
+        // ASR runs once the SoC is up.
+        for (Pending& pending : triggers_) {
+            if (pending.trigger.reason == TriggerReason::wake_word) {
+                pending.ready_at = now_ + config_.asr_ms;
+            }
+        }
+    }
+    if (backends_.pump) {
+        backends_.pump();  // The link stays associated (Wi-Fi wake) even asleep.
+    }
+    if (power_state_ != SocPower::active) {
+        return;
+    }
+    ++stats_.awake_ms;
+    run_scene();
+    core_->tick(static_cast<std::uint32_t>(now_));
+    if (busy()) {
+        last_busy_ = now_;
+    } else if (now_ - last_busy_ >= config_.idle_timeout_ms) {
+        camera_.set_soc_stream(false);
+        frames_.clear();
+        set_power(SocPower::sleeping);
+        IpcMessage sleep;
+        sleep.type = IpcType::sleep_notice;
+        ipc_.send(Core::soc, sleep, now_);
+        if (log_) {
+            log_(now_, "SoC", "空闲 " + std::to_string(config_.idle_timeout_ms) + " ms，进入休眠");
+        }
+    }
+}
+
+}  // namespace agent::glasses

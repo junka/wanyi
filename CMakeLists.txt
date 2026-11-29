@@ -84,7 +84,11 @@ endforeach()
 if(AGENT_WITH_CLAUDE)
     find_package(CURL)
     if(CURL_FOUND)
-        add_library(agent_claude platform/claude/claude_inference.cpp)
+        # libcurl model adapters: Claude Messages and OpenAI-compatible.
+        add_library(agent_claude
+            platform/claude/claude_inference.cpp
+            platform/openai/openai_inference.cpp
+        )
         target_link_libraries(agent_claude PUBLIC agent_llm PRIVATE CURL::libcurl)
         target_compile_features(agent_claude PUBLIC cxx_std_17)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -133,6 +137,59 @@ if(AGENT_BUILD_LINUX_DEMO)
     target_link_libraries(wanyi_soc_sim PRIVATE agent_link agent_linux)
 endif()
 
+# AI glasses simulator (docs/glasses-sim.md): MCU + SoC + MIPI camera, the
+# app API and sample apps; the phone link and cloud models as backends.
+if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
+    add_library(glasses_sim
+        sim/glasses/camera.cpp
+        sim/glasses/frame_source.cpp
+        sim/glasses/glasses_simulator.cpp
+        sim/glasses/ipc.cpp
+        sim/glasses/jpeg.cpp
+        sim/glasses/mcu_node.cpp
+        sim/glasses/models.cpp
+        sim/glasses/power.cpp
+        sim/glasses/sample_apps.cpp
+        sim/glasses/scenario.cpp
+        sim/glasses/sim_types.cpp
+        sim/glasses/soc_node.cpp
+        sim/glasses/tiered_inference.cpp
+        sim/glasses/viewer.cpp
+        sim/glasses/viewer_page.cpp
+    )
+    target_include_directories(glasses_sim PUBLIC sim/glasses)
+    # The viewer's JPEG encoder is hot; keep it usable in Debug/ASan builds.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        set_source_files_properties(sim/glasses/jpeg.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    endif()
+    target_link_libraries(glasses_sim PUBLIC agent_link agent_linux)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(glasses_sim PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
+if(AGENT_BUILD_LINUX_DEMO)
+    add_executable(wanyi_glasses_sim app/glasses_sim.cpp)
+    target_link_libraries(wanyi_glasses_sim PRIVATE glasses_sim)
+    if(TARGET agent_claude)
+        target_link_libraries(wanyi_glasses_sim PRIVATE agent_claude)
+        target_compile_definitions(wanyi_glasses_sim PRIVATE AGENT_HAVE_CURL=1)
+    endif()
+    # Optional native window (--window): SDL3 + SDL3_ttf.
+    option(AGENT_WITH_SDL3 "Build the glasses simulator's SDL3 window" ON)
+    if(AGENT_WITH_SDL3)
+        find_package(SDL3 CONFIG QUIET)
+        find_package(SDL3_ttf CONFIG QUIET)
+        if(TARGET SDL3::SDL3 AND TARGET SDL3_ttf::SDL3_ttf)
+            target_sources(wanyi_glasses_sim PRIVATE sim/glasses/sdl_display.cpp)
+            target_link_libraries(wanyi_glasses_sim PRIVATE SDL3_ttf::SDL3_ttf SDL3::SDL3)
+            target_compile_definitions(wanyi_glasses_sim PRIVATE AGENT_HAVE_SDL3=1)
+        else()
+            message(STATUS "SDL3/SDL3_ttf not found; glasses simulator without --window")
+        endif()
+    endif()
+endif()
+
 if(AGENT_BUILD_TESTS)
     enable_testing()
     add_executable(agent_core_tests tests/core_tests.cpp)
@@ -142,6 +199,10 @@ if(AGENT_BUILD_TESTS)
     add_executable(openai_chat_tests tests/openai_chat_tests.cpp)
     target_link_libraries(openai_chat_tests PRIVATE agent_llm)
     add_test(NAME openai_chat_tests COMMAND openai_chat_tests)
+
+    add_executable(glasses_sim_tests tests/glasses_sim_tests.cpp)
+    target_link_libraries(glasses_sim_tests PRIVATE glasses_sim)
+    add_test(NAME glasses_sim_tests COMMAND glasses_sim_tests)
 
     if(APPLE OR UNIX)
         add_executable(link_tests tests/link_tests.cpp)

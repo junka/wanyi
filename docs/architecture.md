@@ -44,7 +44,9 @@ platform/claude/                  Claude Messages 请求/响应映射、模型�
 platform/openai/                  OpenAI 兼容 Chat Completions 映射（DeepSeek、通义、Kimi、GLM、Ollama…）
 platform/apple/                   NSURLSession 传输与两种协议的推理引擎、任务路由
 platform/link/                    眼镜（SoC）与手机的局域网链路与 RPC 适配器（见 soc-link.md）
-app/soc_sim.cpp                   眼镜模拟器，与手机互联自检
+app/soc_sim.cpp                   SoC 侧链路模拟器，与手机互联自检
+sim/glasses/                      MCU+SoC 双核眼镜模拟器、应用 API（McuSkill/SocApp）与示例应用
+app/glasses_sim.cpp               眼镜模拟器命令行（场景回放、交互、手机/云端后端）
 tests/core_tests.cpp              Linux 验证适配器上的行为测试
 ```
 

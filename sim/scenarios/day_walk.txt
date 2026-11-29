@@ -1,0 +1,16 @@
+# 戴着眼镜出门的一段路：演示 MCU 感知 → 唤醒 SoC → 中模型 / 手机 / 云端的逐级处理。
+# 运行：./build/wanyi_glasses_sim --scenario sim/scenarios/day_walk.txt --fast
+#
+# 时间    命令    参数
+0         scene   none
+2s        scene   person 张三            # 熟人：MCU 连续两帧检测到人 → 唤醒 SoC 认脸 → 问手机
++5s       scene   none
++3s       say     你好                   # 唤醒词：MCU 立即“聆听中…”，SoC 本地中模型回答
++5s       scene   text Exit              # 外文：OCR 后翻译，中模型不接，交给手机或云端
++6s       scene   none
++4s       scene   hazard 台阶            # 危险：MCU 立即振动提示，SoC 随后播报
++3s       scene   none
++4s       tap                            # 轻触：看一看，SoC 中模型描述画面
++3s       say     帮我总结一下今天见了谁   # 复杂问题 → 手机 Agent（或云端）
++8s       fall                           # 跌倒：MCU 告警，SoC 让手机通知紧急联系人
++10s      end

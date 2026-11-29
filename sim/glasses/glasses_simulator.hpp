@@ -1,0 +1,120 @@
+#pragma once
+
+// The whole glasses on one virtual clock: MIPI camera (split to both
+// cores), MCU, SoC, the IPC link between them, display, speaker and power
+// rails. Inputs come from a scenario script or the API below; the phone and
+// the cloud are optional backends of the SoC (SocBackends).
+//
+//   GlassesSimulator sim(config, backends, log);
+//   SampleApps apps = SampleApps::create();
+//   apps.install(sim);
+//   sim.start(error);
+//   sim.play(scenario);
+//   sim.run_until(scenario.end + 10000);
+
+#include "app_api.hpp"
+#include "camera.hpp"
+#include "devices.hpp"
+#include "ipc.hpp"
+#include "mcu_node.hpp"
+#include "models.hpp"
+#include "power.hpp"
+#include "scenario.hpp"
+#include "soc_node.hpp"
+
+#include <memory>
+#include <string>
+
+namespace agent::glasses {
+
+struct GlassesConfig {
+    std::uint32_t seed = 1;
+    CameraConfig camera;
+    TinyModelConfig tiny_model;
+    SimTime scene_model_ms = 280;
+    SimTime local_llm_ms = 450;
+    IpcConfig ipc;
+    SocConfig soc;
+    PowerProfile power;
+};
+
+// Everything a front end (web viewer, SDL window) shows about the state.
+struct SimSnapshot {
+    SimTime t = 0;
+    SocPower soc = SocPower::off;
+    AgentState agent = AgentState::idle;
+    SceneTruth scene;
+    std::uint32_t fps = 0, mcu_fps = 0, soc_fps = 0;
+    std::uint32_t frames = 0, mcu_frames = 0, soc_frames = 0;
+    std::uint32_t inferences = 0, triggers = 0, haptics = 0;
+    std::uint32_t boots = 0, resumes = 0, scenes = 0;
+    double mcu_cpu_pct = 0, awake_pct = 0, avg_mw = 0, battery_h = 0;
+    std::array<std::uint32_t, 4> tiers{};  // By Escalation (automatic = offline).
+    std::array<double, kRailCount> rails_mwh{};
+};
+
+class GlassesSimulator {
+public:
+    GlassesSimulator(GlassesConfig config, SocBackends backends, LogSink log);
+
+    void add_skill(McuSkill* skill) { mcu_->add_skill(skill); }
+    void add_app(SocApp* app) { soc_->add_app(app); }
+    bool start(std::string& error) { return soc_->start(error); }
+
+    // Inputs (applied at the current virtual time).
+    void set_scene(Label label, const std::string& detail = {});
+    void wake_word();
+    void say(const std::string& text);  // Wake word followed by these words.
+    void tap();
+    void fall();
+    void remote_input(const AgentEvent& event) { soc_->remote_input(event); }
+    bool apply(const ScenarioStep& step, std::string& error);
+
+    // Scenario steps are applied as the clock passes them.
+    void play(const Scenario& scenario);
+    bool scenario_done() const { return next_step_ >= scenario_.steps.size(); }
+
+    // Advances the clock one millisecond at a time up to t.
+    void run_until(SimTime t);
+    void run_for(SimTime ms) { run_until(now_ + ms); }
+    SimTime now() const { return now_; }
+
+    std::string status() const;
+    SimSnapshot snapshot() const;
+    std::string report() const;
+
+    const Display& display() const { return display_; }
+    const Speaker& speaker() const { return speaker_; }
+    const McuNode& mcu() const { return *mcu_; }
+    const SocNode& soc() const { return *soc_; }
+    const IpcLink& ipc() const { return ipc_; }
+    const MipiCamera& camera() const { return camera_; }
+    const PowerMeter& power() const { return power_; }
+    IpcLink& ipc_mut() { return ipc_; }
+    // For viewers: camera source and taps, display and speaker observers.
+    MipiCamera& camera_mut() { return camera_; }
+    Display& display_mut() { return display_; }
+    Speaker& speaker_mut() { return speaker_; }
+
+private:
+    void step(SimTime t);
+
+    GlassesConfig config_;
+    LogSink log_;
+    SimTime now_ = 0;
+    Display display_;
+    Speaker speaker_;
+    PowerMeter power_;
+    MipiCamera camera_;
+    IpcLink ipc_;
+    SimTinyModel tiny_model_;
+    SimSceneModel scene_model_;
+    SimLocalLlm local_llm_;
+    std::unique_ptr<McuNode> mcu_;
+    std::unique_ptr<SocNode> soc_;
+    Scenario scenario_;
+    std::size_t next_step_ = 0;
+    bool camera_full_ = false;
+};
+
+}  // namespace agent::glasses

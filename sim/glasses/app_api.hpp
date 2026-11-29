@@ -1,0 +1,135 @@
+#pragma once
+
+// Application API of the glasses (docs/glasses-sim.md, "开发应用").
+//
+// An application is split along the hardware:
+//
+//   McuSkill  runs on the MCU, inside the perception task, for every tiny-
+//             model result and sensor event. It must be bounded and
+//             allocation-free (it will be compiled for FreeRTOS). It decides
+//             whether an event is worth waking the SoC, by filling a Trigger.
+//             It can also act alone: show a line, buzz the haptic motor.
+//
+//   SocApp    runs on the SoC (Linux) once it is awake. It receives the
+//             triggers it wants together with the medium model's scene
+//             analysis, and can show, speak, or ask the agent; the agent's
+//             answer comes from the SoC's medium model, the phone, or a cloud
+//             model (Escalation).
+//
+// Write an app as a pair, register both with GlassesSimulator, and replay
+// scenarios against it. Sample apps: sim/glasses/sample_apps.*.
+
+#include "agent/types.hpp"
+#include "sim_types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace agent::glasses {
+
+// What an MCU skill may do. All calls are non-blocking and bounded.
+class McuContext {
+public:
+    virtual ~McuContext() = default;
+    virtual SimTime now() const = 0;
+    // A short line on the display (the MCU drives it directly).
+    virtual void show(const char* text) = 0;
+    virtual void haptic() = 0;
+    virtual bool soc_awake() const = 0;
+};
+
+class McuSkill {
+public:
+    virtual ~McuSkill() = default;
+    virtual const char* name() const = 0;
+    // One tiny-model result (label none included). Return true with wake
+    // filled to wake / notify the SoC.
+    virtual bool on_perception(const PerceptionResult& result, McuContext& ctx, Trigger& wake) {
+        (void)result;
+        (void)ctx;
+        (void)wake;
+        return false;
+    }
+    virtual bool on_sensor(const SensorEvent& event, McuContext& ctx, Trigger& wake) {
+        (void)event;
+        (void)ctx;
+        (void)wake;
+        return false;
+    }
+};
+
+// Fixed-size helper for skills: fire after `hits` detections within
+// `window_ms`, then stay quiet for `cooldown_ms`.
+class Debouncer {
+public:
+    Debouncer(std::uint8_t hits, SimTime window_ms, SimTime cooldown_ms)
+        : hits_(hits), window_ms_(window_ms), cooldown_ms_(cooldown_ms) {}
+
+    bool hit(SimTime now) {
+        if (now < quiet_until_) {
+            return false;
+        }
+        if (count_ == 0 || now - first_ > window_ms_) {
+            first_ = now;
+            count_ = 0;
+        }
+        if (++count_ < hits_) {
+            return false;
+        }
+        count_ = 0;
+        quiet_until_ = now + cooldown_ms_;
+        return true;
+    }
+
+private:
+    std::uint8_t hits_;
+    SimTime window_ms_;
+    SimTime cooldown_ms_;
+    std::uint8_t count_ = 0;
+    SimTime first_ = 0;
+    SimTime quiet_until_ = 0;
+};
+
+// What a SoC app may do.
+class SocContext {
+public:
+    virtual ~SocContext() = default;
+    virtual SimTime now() const = 0;
+    // Display (sent to the MCU, which drives the panel) and speaker (TTS).
+    virtual void show(const std::string& text) = 0;
+    virtual void speak(const std::string& text) = 0;
+    // Ask the agent; the reply arrives in on_reply of the app that asked
+    // (and is shown and spoken by default). Returns the event id, 0 when the
+    // agent's queue is full or the text is too long.
+    virtual std::uint32_t ask(const std::string& text, Escalation where = Escalation::automatic) = 0;
+    // Stay awake at least this long (e.g. waiting for a follow-up).
+    virtual void keep_awake(SimTime ms) = 0;
+    // What the user said after the wake word (ASR on the SoC), once.
+    virtual std::string take_utterance() = 0;
+    virtual bool phone_connected() const = 0;
+    virtual void log(const std::string& text) = 0;
+};
+
+class SocApp {
+public:
+    virtual ~SocApp() = default;
+    virtual const char* name() const = 0;
+    virtual bool wants(const Trigger& trigger) const = 0;
+    // Run the medium vision model on a fresh frame before on_trigger.
+    virtual bool needs_scene(const Trigger& trigger) const {
+        return trigger.reason == TriggerReason::perception;
+    }
+    // scene is null when needs_scene was false.
+    virtual void on_trigger(const Trigger& trigger, const SceneResult* scene, SocContext& ctx) = 0;
+    // The agent answered a question this app asked. Return false to let the
+    // default output (show + speak) happen, true when the app handled it.
+    virtual bool on_reply(const AgentResponse& response, Escalation answered_by, SocContext& ctx) {
+        (void)response;
+        (void)answered_by;
+        (void)ctx;
+        return false;
+    }
+};
+
+}  // namespace agent::glasses
