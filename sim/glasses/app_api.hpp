@@ -20,6 +20,7 @@
 // scenarios against it. Sample apps: sim/glasses/sample_apps.*.
 
 #include "agent/types.hpp"
+#include "hud_ui.hpp"
 #include "sim_types.hpp"
 
 #include <cstddef>
@@ -120,6 +121,18 @@ public:
         (void)payload;
         return false;
     }
+    // The color display (hud_ui.hpp): a card on a layer (sent to the MCU as a
+    // template, which renders it), and clearing it.
+    virtual void show_card(HudLayer layer, HudCard card) {
+        (void)layer;
+        (void)card;
+    }
+    virtual void clear_card(HudLayer layer) { (void)layer; }
+    // Turn-by-turn guidance on the MCU: the SoC hands over the route once,
+    // the MCU follows progress and updates the screen while the SoC sleeps.
+    virtual void start_navigation(const NavRoute& route) { (void)route; }
+    virtual void stop_navigation() {}
+    virtual bool navigating() const { return false; }
 };
 
 class SocApp {

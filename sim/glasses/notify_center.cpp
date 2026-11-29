@@ -22,14 +22,27 @@ void NotifyCenter::on_notice(const link::PhoneNotice& notice, link::AncsEvent ev
     if (d.level < link::NoticeLevel::show) return;
     ++shown_;
     last_line_ = d.line.c_str();
-    if (out_.show) out_.show(d.line.c_str());
+    const std::string app = notice.app_name.empty() ? notice.app_id.c_str() : notice.app_name.c_str();
+    if (d.level == link::NoticeLevel::ring) {
+        if (out_.show && !out_.toast) out_.show(d.line.c_str());  // the call card shows it
+    } else if (out_.toast) {
+        const std::string title = d.kind == link::NoticeKind::missed_call ? "未接来电" : notice.title.c_str();
+        const std::string body = d.kind == link::NoticeKind::missed_call ? notice.title.c_str() : notice.message.c_str();
+        out_.toast(app, title, body, d.line.c_str());
+    } else if (out_.show) {
+        out_.show(d.line.c_str());
+    }
     if (d.level >= link::NoticeLevel::alert && out_.haptic) out_.haptic();
     if (d.level == link::NoticeLevel::ring) {
         ++rings_;
         ring_uid_ = notice.uid;
         const SimTime max_ms = notice.category == link::AncsCategory::incoming_call ? kRingMaxMs : kImRingMaxMs;
         ring_until_ = now_ + max_ms;
-        if (out_.ring_start) out_.ring_start(d.line.c_str(), max_ms);
+        const std::string via =
+            notice.category == link::AncsCategory::incoming_call ? "电话 · 来电"
+                                                                  : app + (notice.message.contains("视频", 6) ? " · 视频通话" : " · 语音通话");
+        if (out_.ring_start) out_.ring_start(notice.title.c_str(), via, max_ms);
+        if (out_.toast) out_.toast(app, notice.title.c_str(), via, d.line.c_str());  // logged; the call card covers it
     }
     if (!d.speech.empty() && out_.speak) out_.speak(d.speech.c_str());
 }

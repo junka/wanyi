@@ -56,6 +56,14 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     camera_.set_gyro_probe([this] { return imu_ ? imu_->gyro_rate() : 0.0f; });
     camera_.set_soc_sink([soc](const FramePtr& frame) { soc->on_frame(frame); });
     power_.set(Rail::camera, config_.power.camera_low_mw, 0);
+    // The color display: SoC cards land on the MCU's panel; navigation runs on the MCU.
+    soc_->set_display(&display_);
+    SocNode::NavHooks nav;
+    nav.start = [mcu](const NavRoute& route) { mcu->start_nav(route); };
+    nav.stop = [mcu] { mcu->stop_nav(); };
+    nav.active = [mcu] { return mcu->navigating(); };
+    soc_->set_nav_hooks(std::move(nav));
+    mcu_->set_speed_probe([this] { return imu_ ? imu_->gps_speed(now_) : -1.0f; });
     // The SoC's BlueZ side of ANCS, and an iPhone in range that connects.
     ancs_ = std::make_unique<link::AncsSession>(phone_gatt_, soc_->notify().listener());
     soc_->set_notify_worn([mcu] { return mcu->worn(); });
@@ -97,7 +105,36 @@ void GlassesSimulator::tap() {
     if (log_) {
         log_(now_, "触控", "轻触");
     }
+    seen_notices_ = soc_->notify().shown();  // a look clears the unread badge
     mcu_->on_sensor(SensorKind::touch, now_);
+}
+
+void GlassesSimulator::swipe(bool forward) {
+    if (log_) log_(now_, "触控", forward ? "前滑" : "后滑");
+    SensorEvent e;
+    e.kind = SensorKind::touch;
+    e.t = now_;
+    e.code = forward ? 1 : 2;
+    mcu_->on_sensor_event(e);
+}
+
+void GlassesSimulator::refresh_home() {
+    HomeInfo info;
+    info.minute_of_day = soc_->notify().minute_of_day(now_);
+    const double used = power_.total_mwh();
+    info.battery_percent =
+        std::max(0, static_cast<int>(100.0 - used / config_.power.battery_mwh * 100.0 + 0.5));
+    info.phone = soc_->phone_up();
+    info.ble = ancs_->state() == link::AncsSession::State::ready;
+    const std::uint32_t shown = soc_->notify().shown();
+    info.unread = shown > seen_notices_ ? shown - seen_notices_ : 0;
+    if (imu_) info.activity = activity_zh(mcu_->motion().activity);
+    const std::string key = std::to_string(info.minute_of_day) + "|" + std::to_string(info.battery_percent) + "|" +
+                            (info.phone ? "p" : "") + (info.ble ? "b" : "") + "|" + std::to_string(info.unread) +
+                            "|" + info.activity;
+    if (key == home_key_) return;
+    home_key_ = key;
+    display_.set_card(now_, HudLayer::home, home_card(info));
 }
 
 void GlassesSimulator::fall() {
@@ -233,6 +270,12 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         end.at = now_ + static_cast<SimTime>(seconds * 1000);
         end.answered = answered == "answered";
         call_ends_.push_back(end);
+    } else if (step.command == "swipe") {
+        if (step.args != "f" && step.args != "b") {
+            error = "swipe takes f|b";
+            return false;
+        }
+        swipe(step.args == "f");
     } else if (step.command == "phone_ble") {
         if (step.args == "off") {
             phone_gatt_.drop();
@@ -303,6 +346,11 @@ void GlassesSimulator::step(SimTime t) {
     if (ancs_->state() != ancs_state_) {
         ancs_state_ = ancs_->state();
         if (log_) log_(now_, "蓝牙", std::string("ANCS ") + link::AncsSession::state_name(ancs_state_));
+    }
+    display_.tick(now_);
+    if (now_ >= next_home_) {
+        next_home_ = now_ + 1000;
+        refresh_home();
     }
     camera_.tick(now_);
     if (imu_) {
@@ -416,6 +464,10 @@ SimSnapshot GlassesSimulator::snapshot() const {
     s.bt_wakes = soc_->stats().bt_wakes;
     s.ringing = mcu_->ringing();
     if (!n.recent().empty()) s.last_notice = n.recent().back().line;
+    for (const HudCard* card : display_.screen().visible()) {
+        s.hud_layers.push_back(card->name);
+        s.hud.insert(s.hud.end(), card->widgets.begin(), card->widgets.end());
+    }
     return s;
 }
 

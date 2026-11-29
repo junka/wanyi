@@ -147,6 +147,8 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 
 手机通知（ANCS）：场景命令 `notify <App ID> <类别> <标题> | <正文>`、`call <名字> [秒数] [answered]`、`clock HH:MM`，过滤规则用 `--notify-rules FILE.json`，或者由连接的手机 App 下发。查看器有“手机通知”面板，可以推送通知，并查看 ANCS 状态、处理结果和各 App 统计；运行报告里有通知和蓝牙唤醒的汇总。见 [phone-notify.md](phone-notify.md)。
 
+全彩显示屏（640×400）上有待机表盘、通知横幅、来电卡、导航、扫码点菜和付款确认等界面，场景见 `sim/scenarios/hud_apps.txt`，说明见 [hud-ui.md](hud-ui.md)。
+
 ### 第一视角素材
 
 `sim/tools/fetch_pov_clips.sh` 下载骑电动车、骑自行车、骑摩托和步行的第一视角宽屏片段（Wikimedia Commons，CC BY，附署名文件），`sim/tools/eval_pov.sh` 用真实模型批量回放并输出结果表。素材清单、评估结果和据此做的修正（只对离得近的人触发、过滤佩戴者自己的手、屏蔽视频水印）见 [pov-datasets.md](pov-datasets.md)。

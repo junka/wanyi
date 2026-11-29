@@ -118,6 +118,94 @@ struct SdlDisplay::Impl {
         SDL_RenderRect(renderer, &rect);
     }
 
+    // A thick segment as two triangles (SDL has no line width).
+    void thick_line(float x0, float y0, float x1, float y1, float width, Color c) {
+        const float dx = x1 - x0, dy = y1 - y0;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 0.01f) return;
+        const float nx = -dy / len * width / 2, ny = dx / len * width / 2;
+        const SDL_FColor fc{c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
+        const SDL_Vertex v[4] = {{{x0 + nx, y0 + ny}, fc, {0, 0}}, {{x0 - nx, y0 - ny}, fc, {0, 0}},
+                                 {{x1 - nx, y1 - ny}, fc, {0, 0}}, {{x1 + nx, y1 + ny}, fc, {0, 0}}};
+        const int idx[6] = {0, 1, 2, 0, 2, 3};
+        SDL_RenderGeometry(renderer, nullptr, v, 4, idx, 6);
+    }
+
+    void triangle(SDL_FPoint a, SDL_FPoint b, SDL_FPoint c, Color col) {
+        const SDL_FColor fc{col.r / 255.0f, col.g / 255.0f, col.b / 255.0f, col.a / 255.0f};
+        const SDL_Vertex v[3] = {{a, fc, {0, 0}}, {b, fc, {0, 0}}, {c, fc, {0, 0}}};
+        SDL_RenderGeometry(renderer, nullptr, v, 3, nullptr, 0);
+    }
+
+    void hud_arrow(const Widget& w, float ox, float oy, float k) {
+        const Color c{w.color.r, w.color.g, w.color.b, 255};
+        const float x = ox + w.x * k, y = oy + w.y * k, size = w.w * k;
+        const float lw = std::max(3.0f, size * 0.11f);
+        std::vector<std::array<float, 2>> pts;
+        switch (static_cast<Turn>(w.value)) {
+            case Turn::left: pts = {{0.62f, 0.95f}, {0.62f, 0.45f}, {0.18f, 0.45f}}; break;
+            case Turn::right: pts = {{0.38f, 0.95f}, {0.38f, 0.45f}, {0.82f, 0.45f}}; break;
+            case Turn::slight_left: pts = {{0.6f, 0.95f}, {0.6f, 0.55f}, {0.25f, 0.2f}}; break;
+            case Turn::slight_right: pts = {{0.4f, 0.95f}, {0.4f, 0.55f}, {0.75f, 0.2f}}; break;
+            case Turn::u_turn: pts = {{0.68f, 0.95f}, {0.68f, 0.35f}, {0.5f, 0.2f}, {0.32f, 0.35f}, {0.32f, 0.72f}}; break;
+            case Turn::arrive:  // a check mark
+                thick_line(x + size * 0.25f, y + size * 0.52f, x + size * 0.43f, y + size * 0.7f, lw, c);
+                thick_line(x + size * 0.43f, y + size * 0.7f, x + size * 0.78f, y + size * 0.3f, lw, c);
+                return;
+            default: pts = {{0.5f, 0.95f}, {0.5f, 0.12f}}; break;
+        }
+        for (auto& p : pts) p = {x + p[0] * size, y + p[1] * size};
+        const std::size_t n = pts.size();
+        const float ang = std::atan2(pts[n - 1][1] - pts[n - 2][1], pts[n - 1][0] - pts[n - 2][0]);
+        const float head = lw * 2.2f;
+        const float ex = pts[n - 1][0] - std::cos(ang) * head * 0.8f, ey = pts[n - 1][1] - std::sin(ang) * head * 0.8f;
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            const bool last = i + 2 == n;
+            thick_line(pts[i][0], pts[i][1], last ? ex : pts[i + 1][0], last ? ey : pts[i + 1][1], lw, c);
+        }
+        const float px = std::cos(ang + 1.5708f) * head, py = std::sin(ang + 1.5708f) * head;
+        triangle({pts[n - 1][0], pts[n - 1][1]}, {ex + px, ey + py}, {ex - px, ey - py}, c);
+    }
+
+    // The color display (hud_ui.hpp), scaled from 640x400 into w.
+    float draw_hud(float x, float y, float w) {
+        const float k = w / static_cast<float>(kHudWidth);
+        const float h = static_cast<float>(kHudHeight) * k;
+        fill(x, y, w, h, Color{0, 0, 0, 255});
+        for (const Widget& wd : status.hud) {
+            const Color c{wd.color.r, wd.color.g, wd.color.b, 255};
+            const float wx = x + wd.x * k, wy = y + wd.y * k, ww = wd.w * k, wh = wd.h * k;
+            switch (wd.type) {
+                case WidgetType::rect: fill(wx, wy, ww, wh, c); break;
+                case WidgetType::frame: outline(wx, wy, ww, wh, c); break;
+                case WidgetType::bar:
+                    fill(wx, wy, ww, std::max(2.0f, wh), Color{38, 42, 51, 255});
+                    fill(wx, wy, ww * wd.value / 100.0f, std::max(2.0f, wh), c);
+                    break;
+                case WidgetType::arrow: hud_arrow(wd, x, y, k); break;
+                case WidgetType::text: {
+                    const float px = wd.size * k;
+                    const Size size = px < 15 ? small : px < 19 ? normal : large;
+                    const TextTexture* t = text_texture(wd.text, size, c, 0);
+                    if (t == nullptr) break;
+                    float tx = wx;
+                    if (wd.align == 1) tx = wx + (ww - t->w) / 2;
+                    if (wd.align == 2) tx = wx + ww - t->w;
+                    const float top = wy - t->h * 0.8f;  // y is the baseline
+                    // Logical coordinates: the render scale applies to the clip too.
+                    SDL_Rect clip{static_cast<int>(x), static_cast<int>(y), static_cast<int>(w), static_cast<int>(h)};
+                    if (ww > 0 && wd.align == 0) clip.w = static_cast<int>(wx + ww - x);
+                    SDL_SetRenderClipRect(renderer, &clip);
+                    const SDL_FRect dst{tx, top, t->w, t->h};
+                    SDL_RenderTexture(renderer, t->texture, nullptr, &dst);
+                    SDL_SetRenderClipRect(renderer, nullptr);
+                    break;
+                }
+            }
+        }
+        return h;
+    }
+
     // Phone notifications: the ANCS link, counts, the last one.
     float draw_notify(float x, float y) {
         const bool ready = std::strcmp(status.ancs, "ready") == 0;
@@ -488,16 +576,7 @@ struct SdlDisplay::Impl {
         // The micro-display.
         draw_text("眼镜显示屏", x, y, small, kDim);
         y += 20;
-        const float oled_h = 128;
-        fill(x, y, w, oled_h, Color{0, 0, 0, 255});
-        float cy = y + 8;
-        const std::size_t first = lines.size() > 6 ? lines.size() - 6 : 0;
-        for (std::size_t i = first; i < lines.size(); ++i) {
-            draw_text(lines[i].source == Core::mcu ? "MCU" : "SoC", x + 10, cy, small, kHudDim);
-            draw_text(lines[i].text, x + 46, cy, small, kHud);
-            cy += 19;
-        }
-        y += oled_h + 14;
+        y += draw_hud(x, y, w) + 14;
 
         // State.
         const std::string scene =

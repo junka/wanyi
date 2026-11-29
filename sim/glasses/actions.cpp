@@ -57,6 +57,12 @@ QrKind classify_qr(const std::string& text) {
     for (const char* p : kPayment) {
         if (starts_with(text, p)) return QrKind::payment;
     }
+    // Table ordering codes: the glasses' own scheme, or an ordering page for a table.
+    if (starts_with(text, "wanyi-menu://")) return QrKind::menu;
+    if ((starts_with(text, "http://") || starts_with(text, "https://")) && text.find("table=") != std::string::npos &&
+        (text.find("/menu") != std::string::npos || text.find("/order") != std::string::npos)) {
+        return QrKind::menu;
+    }
     if (starts_with(text, "http://") || starts_with(text, "https://")) return QrKind::link;
     return QrKind::other;
 }
@@ -70,6 +76,7 @@ std::string describe_qr(const QrCode& code) {
         if (code.text.find("95516") != std::string::npos) return "银联收款码";
         return "收款码";
     }
+    if (code.kind == QrKind::menu) return "点菜码";
     if (code.kind == QrKind::link) {
         const std::size_t start = code.text.find("://") + 3;
         const std::size_t end = code.text.find('/', start);
@@ -153,6 +160,7 @@ const char* action_name(GlassesAction action) {
         case GlassesAction::translate: return "translate";
         case GlassesAction::read_text: return "read_text";
         case GlassesAction::describe: return "describe";
+        case GlassesAction::order_menu: return "order_menu";
     }
     return "none";
 }
@@ -179,7 +187,9 @@ ActionDecision decide_action(const SceneResult& scene, const std::string& uttera
     const GlassesAction intent = intent_of(utterance);
     if (intent == GlassesAction::scan_pay) {
         if (has_qr) {
-            d.action = qr.kind == QrKind::payment ? GlassesAction::scan_pay : GlassesAction::open_link;
+            d.action = qr.kind == QrKind::payment ? GlassesAction::scan_pay
+                       : qr.kind == QrKind::menu  ? GlassesAction::order_menu
+                                                  : GlassesAction::open_link;
             d.payload = scene.qr;
             d.why = "用户要扫码，画面里有" + describe_qr(qr);
         } else {
@@ -205,6 +215,13 @@ ActionDecision decide_action(const SceneResult& scene, const std::string& uttera
 
     // A tap: classify the scene (domain -> kind) and act on its kind.
     const ScenePath p = classify_scene(scene);
+    if (has_qr && qr.kind == QrKind::menu) {  // a table code: open the menu on the glasses
+        d.action = GlassesAction::order_menu;
+        d.payload = scene.qr;
+        d.why = "二维码：" + describe_qr(qr);
+        d.path = p.path();
+        return d;
+    }
     d = action_for(p, scene);
     d.path = p.path();
     d.refine = p.next != ScenePath::Next::done;

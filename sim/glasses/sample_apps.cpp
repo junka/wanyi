@@ -23,6 +23,12 @@ struct PendingAction {
     // twice in a row by different entry points (gaze, MCU text, tap).
     std::string last_text;
     SimTime last_text_at = 0;
+    // Ordering from a table code: the menu on the glasses until ordered or closed.
+    struct Menu {
+        bool active = false;
+        bool confirming = false;  // the order summary is up
+        MenuView view;
+    } menu;
 };
 
 namespace {
@@ -86,7 +92,12 @@ public:
             return false;
         }
         wake.reason = reason_;
-        wake.set_detail(detail_);
+        // The touchpad: tap, or a swipe forward / back (SensorEvent::code).
+        if (event.kind == SensorKind::touch && event.code != 0) {
+            wake.set_detail(event.code == 1 ? "swipe_fwd" : "swipe_back");
+        } else {
+            wake.set_detail(detail_);
+        }
         return true;
     }
 
@@ -138,6 +149,177 @@ public:
 // --- SoC apps ----------------------------------------------------------------
 
 // Carries out a decided action; shared by the tap and voice entry points.
+// --- ordering from a table code ----------------------------------------------
+
+// The menu behind a table code. On a product the phone fetches it from the
+// ordering service; the simulator uses a fixed menu named after the shop.
+MenuView demo_menu(const std::string& code) {
+    MenuView v;
+    std::size_t start = code.find("://");
+    start = start == std::string::npos ? 0 : start + 3;
+    const std::size_t end = code.find_first_of("?/", start);
+    v.shop = code.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    if (v.shop.empty() || v.shop.find('.') != std::string::npos) v.shop = "本店";
+    const std::size_t t = code.find("table=");
+    if (t != std::string::npos) v.table = code.substr(t + 6, code.find('&', t) - (t + 6)) + " 号桌";
+    v.items = {{"茶香鸡", 48}, {"西湖醋鱼", 68}, {"东坡肉", 58}, {"麻婆豆腐", 22},
+               {"蒜蓉西兰花", 26}, {"酸梅汤", 12}, {"米饭", 3}};
+    return v;
+}
+
+void show_menu(PendingAction& p, SocContext& ctx) {
+    ctx.show_card(HudLayer::app, p.menu.confirming ? order_card(p.menu.view) : menu_card(p.menu.view));
+    ctx.keep_awake(15000);
+}
+
+int menu_total(const MenuView& v, int* count = nullptr) {
+    int total = 0, n = 0;
+    for (const MenuItem& i : v.items) {
+        total += i.price * i.count;
+        n += i.count;
+    }
+    if (count != nullptr) *count = n;
+    return total;
+}
+
+void close_menu(PendingAction& p, SocContext& ctx) {
+    p.menu = PendingAction::Menu{};
+    ctx.clear_card(HudLayer::app);
+}
+
+// The order to the phone, which submits it to the ordering service.
+void place_order(PendingAction& p, SocContext& ctx) {
+    int count = 0;
+    const int total = menu_total(p.menu.view, &count);
+    if (count == 0) {
+        p.menu.confirming = false;
+        show_menu(p, ctx);
+        ctx.speak("还没有点菜");
+        return;
+    }
+    std::string order = "{\"shop\":\"" + p.menu.view.shop + "\",\"table\":\"" + p.menu.view.table + "\",\"items\":[";
+    bool first = true;
+    for (const MenuItem& i : p.menu.view.items) {
+        if (i.count == 0) continue;
+        order += std::string(first ? "" : ",") + "[\"" + i.name + "\"," + std::to_string(i.count) + "," +
+                 std::to_string(i.price) + "]";
+        first = false;
+    }
+    order += "],\"total\":" + std::to_string(total) + "}";
+    const bool sent = ctx.hand_off("order", order);
+    close_menu(p, ctx);
+    if (sent) {
+        ctx.show_card(HudLayer::alert, done_card("已下单 " + std::to_string(count) + " 份 · ¥" + std::to_string(total),
+                                                 "已交给手机提交，结账时在手机上付款"));
+        ctx.speak("已下单，共" + std::to_string(total) + "元");
+    } else {
+        ctx.show("手机未连接，无法下单");
+        ctx.speak("手机没有连接，无法下单");
+    }
+}
+
+// Voice while the menu is up; false when the words were not for the menu.
+bool menu_voice(PendingAction& p, const std::string& said, SocContext& ctx) {
+    if (!p.menu.active) return false;
+    const auto has = [&said](const char* w) { return said.find(w) != std::string::npos; };
+    if (has("退出") || has("关闭菜单") || has("不点了")) {
+        close_menu(p, ctx);
+        ctx.speak("已关闭菜单");
+        return true;
+    }
+    if (p.menu.confirming && (has("确认") || has("好的") || has("下单吧"))) {
+        place_order(p, ctx);
+        return true;
+    }
+    if (has("返回") || has("继续点")) {
+        p.menu.confirming = false;
+        show_menu(p, ctx);
+        return true;
+    }
+    if (has("下单") || has("结账") || has("好了") || has("就这些")) {
+        p.menu.confirming = true;
+        show_menu(p, ctx);
+        ctx.speak("共" + std::to_string(menu_total(p.menu.view)) + "元，说确认下单");
+        return true;
+    }
+    if (has("清空")) {
+        for (MenuItem& i : p.menu.view.items) i.count = 0;
+        show_menu(p, ctx);
+        return true;
+    }
+    // "来两份西湖醋鱼" / "加一个米饭" / "西湖醋鱼不要了"
+    for (std::size_t k = 0; k < p.menu.view.items.size(); ++k) {
+        MenuItem& item = p.menu.view.items[k];
+        if (!has(item.name.c_str())) continue;
+        if (has("不要") || has("减")) {
+            item.count = std::max(0, item.count - 1);
+        } else {
+            int n = 1;
+            static const char* const kNums[] = {"一", "两", "三", "四", "五"};
+            for (int d = 0; d < 5; ++d) {
+                if (has((std::string(kNums[d]) + "份").c_str()) || has((std::string(kNums[d]) + "个").c_str()) ||
+                    has((std::string(kNums[d]) + "碗").c_str()) || has((std::string(kNums[d]) + "杯").c_str())) {
+                    n = d + 1;
+                }
+            }
+            item.count += n;
+        }
+        p.menu.view.cursor = static_cast<int>(k);
+        p.menu.confirming = false;
+        show_menu(p, ctx);
+        return true;
+    }
+    return false;
+}
+
+// Touchpad while the menu is up: swipe to move, tap to add one (or, on the
+// summary, to order).
+void menu_touch(PendingAction& p, const std::string& gesture, SocContext& ctx) {
+    MenuView& v = p.menu.view;
+    const int n = static_cast<int>(v.items.size());
+    if (p.menu.confirming) {
+        if (gesture == "tap") {
+            place_order(p, ctx);
+        } else {
+            p.menu.confirming = false;  // a swipe goes back to the list
+            show_menu(p, ctx);
+        }
+        return;
+    }
+    if (gesture == "swipe_fwd") {
+        v.cursor = (v.cursor + 1) % n;
+    } else if (gesture == "swipe_back") {
+        v.cursor = (v.cursor + n - 1) % n;
+    } else {
+        ++v.items[static_cast<std::size_t>(v.cursor)].count;
+        ctx.log("点菜：" + v.items[static_cast<std::size_t>(v.cursor)].name + " +1");
+    }
+    show_menu(p, ctx);
+}
+
+// --- navigation ---------------------------------------------------------------
+
+// "导航到星巴克" / "带我去外滩" / "去南京东路怎么走"; empty when not a request.
+std::string nav_destination(const std::string& said) {
+    for (const char* lead : {"导航到", "导航去", "带我去", "带我到"}) {
+        const std::size_t at = said.find(lead);
+        if (at != std::string::npos) {
+            std::string dest = said.substr(at + std::strlen(lead));
+            for (const char* tail : {"。", "吧", "怎么走"}) {
+                const std::size_t t = dest.find(tail);
+                if (t != std::string::npos) dest = dest.substr(0, t);
+            }
+            return dest;
+        }
+    }
+    const std::size_t how = said.find("怎么走");
+    if (how != std::string::npos && said.rfind("去", how) != std::string::npos) {
+        const std::size_t go = said.rfind("去", how);
+        return said.substr(go + 3, how - go - 3);
+    }
+    return {};
+}
+
 void run_action(const ActionDecision& d, PendingAction& pending, SocContext& ctx) {
     if (!d.missing.empty()) {
         ctx.show(d.missing);
@@ -168,7 +350,12 @@ void run_action(const ActionDecision& d, PendingAction& pending, SocContext& ctx
             code.kind = classify_qr(d.payload);
             const std::string what = describe_qr(code);
             const bool pay = d.action == GlassesAction::scan_pay;
-            ctx.show(what + (pay ? "，再轻触确认付款" : "，再轻触在手机打开"));
+            PayView view;
+            view.what = what;
+            view.link = !pay;
+            view.seconds_left = view.seconds_total = static_cast<int>(PendingAction::kWindowMs / 1000);
+            ctx.show(what + (pay ? "，再轻触确认付款" : "，再轻触在手机打开"));  // the log line
+            ctx.show_card(HudLayer::alert, pay_card(view));
             ctx.speak(pay ? "看到" + what + "，再轻触或说确认来付款"
                           : "二维码是 " + what + "，再轻触或说确认在手机上打开");
             pending.action = d.action;
@@ -177,6 +364,13 @@ void run_action(const ActionDecision& d, PendingAction& pending, SocContext& ctx
             ctx.keep_awake(PendingAction::kWindowMs);
             return;
         }
+        case GlassesAction::order_menu:
+            pending.menu = PendingAction::Menu{};
+            pending.menu.active = true;
+            pending.menu.view = demo_menu(d.payload);
+            show_menu(pending, ctx);
+            ctx.speak("已打开" + pending.menu.view.shop + "的菜单，前后滑动选菜，轻触加一份，说下单");
+            return;
         case GlassesAction::translate:
             // Short text: the SoC's VLM translates with the frame and the OCR
             // text as a hint; long text or no real model: phone or cloud.
@@ -201,8 +395,11 @@ void confirm(PendingAction& pending, SocContext& ctx) {
     const bool pay = pending.action == GlassesAction::scan_pay;
     if (ctx.hand_off(pay ? "pay" : "open_link", pending.payload)) {
         ctx.show(pay ? "已发到手机，请在支付 App 里完成付款" : "已在手机上打开");
+        ctx.show_card(HudLayer::alert, pay ? done_card("已发到手机", "请在支付 App 里输入金额并完成付款")
+                                           : done_card("已在手机上打开", ""));
         ctx.speak(pay ? "已发到手机，请在手机上完成付款" : "已在手机上打开");
     } else {
+        ctx.clear_card(HudLayer::alert);
         ctx.show("手机未连接");
         ctx.speak("手机没有连接，无法继续");
     }
@@ -216,7 +413,7 @@ public:
     bool wants(const Trigger& t) const override { return t.reason == TriggerReason::wake_word; }
     // A command about what is in view ("扫一下", "翻译一下") needs the scene.
     bool needs_scene_for(const Trigger&, const std::string& utterance) const override {
-        return intent_of(utterance) != GlassesAction::none;
+        return intent_of(utterance) != GlassesAction::none && !pending_.menu.active;
     }
     void on_trigger(const Trigger&, const SceneResult* scene, SocContext& ctx) override {
         const std::string said = ctx.take_utterance();
@@ -226,8 +423,24 @@ public:
             return;
         }
         ctx.log("听到：" + said);
+        if (menu_voice(pending_, said, ctx)) return;
         if (pending_.active(ctx.now()) && said.find("确认") != std::string::npos) {
             confirm(pending_, ctx);
+            return;
+        }
+        if (said.find("结束导航") != std::string::npos || said.find("停止导航") != std::string::npos ||
+            said.find("取消导航") != std::string::npos) {
+            ctx.stop_navigation();
+            ctx.speak("已结束导航");
+            return;
+        }
+        const std::string dest = nav_destination(said);
+        if (!dest.empty()) {
+            // On a product the phone's maps app computes the walking route.
+            const NavRoute route = demo_route(dest);
+            ctx.start_navigation(route);
+            ctx.speak("开始导航到" + dest + "，全程" + std::to_string(route.total_meters()) + "米，先沿" +
+                      route.steps.front().street + "直行");
             return;
         }
         if (scene != nullptr) {
@@ -374,9 +587,19 @@ public:
     explicit LookAround(PendingAction& pending) : pending_(pending) {}
     const char* name() const override { return "看一看"; }
     bool wants(const Trigger& t) const override { return t.reason == TriggerReason::touch; }
-    // A confirming tap needs no new scene.
-    bool needs_scene(const Trigger&) const override { return pending_.action == GlassesAction::none; }
-    void on_trigger(const Trigger&, const SceneResult* scene, SocContext& ctx) override {
+    // A confirming tap, a swipe, or a tap on the open menu needs no new scene.
+    bool needs_scene(const Trigger& t) const override {
+        return pending_.action == GlassesAction::none && !pending_.menu.active && std::strcmp(t.detail, "tap") == 0;
+    }
+    void on_trigger(const Trigger& t, const SceneResult* scene, SocContext& ctx) override {
+        if (pending_.menu.active) {
+            menu_touch(pending_, t.detail, ctx);
+            return;
+        }
+        if (std::strcmp(t.detail, "tap") != 0) {
+            ctx.log(std::string("触控 ") + t.detail + "：当前界面没有可翻动的内容");
+            return;
+        }
         if (pending_.active(ctx.now())) {
             confirm(pending_, ctx);
             return;

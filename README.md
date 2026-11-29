@@ -24,6 +24,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [Phone sensors in prompts: per-scene prefetch and the phone_sensors tool](docs/phone-context.md)
 - [Read-only phone tool: calendar, reminders, contacts, device (phone_lookup)](docs/phone-tools.md)
 - [Phone notifications to the glasses over ANCS, with filter rules set on the phone](docs/phone-notify.md)
+- [Full-color glasses display: home, notifications, navigation, menu ordering, payment](docs/hud-ui.md)
 - [iOS client](ios/README.md)
 - [Storage design (SQLite)](docs/storage.md)
 - [Cloud sync design (per-user drive backups; schema reservations done)](docs/cloud-sync.md)

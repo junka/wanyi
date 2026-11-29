@@ -34,7 +34,10 @@ struct NotifyOutputs {
     std::function<void()> haptic;             // one pulse
     std::function<void(const char*)> speak;   // TTS
     std::function<bool()> worn;               // the proximity sensor (from the MCU)
-    std::function<void(const char*, SimTime)> ring_start;  // line, how long at most
+    // A styled notification card (app, title, text) and the line for the log;
+    // without it show(line) is used.
+    std::function<void(const std::string&, const std::string&, const std::string&, const std::string&)> toast;
+    std::function<void(const std::string&, const std::string&, SimTime)> ring_start;  // caller, via, how long
     std::function<void()> ring_stop;
     std::function<void(const std::string&)> log;
 };

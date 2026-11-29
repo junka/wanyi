@@ -91,6 +91,7 @@ Guess rules(const SceneResult& s) {
     const TextScript script = text_script(s.text);
     if (s.label == Label::hazard) return {D::traffic, K::vehicle_near, 100, "检测器：近处车辆在正前方"};
     if (!s.qr.empty()) {
+        if (qr.kind == QrKind::menu) return Guess{D::commerce, K::menu_price, 95, "二维码：点菜码"};
         return qr.kind == QrKind::payment ? Guess{D::commerce, K::pay_code, 95, "二维码：" + describe_qr(qr)}
                                           : Guess{D::reading, K::link_code, 90, "二维码：" + describe_qr(qr)};
     }

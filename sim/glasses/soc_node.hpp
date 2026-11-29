@@ -92,6 +92,17 @@ public:
     void radio_wake(SimTime busy_ms = 300);
     // Whether the glasses are worn (the MCU's proximity sensor).
     void set_notify_worn(std::function<bool()> worn) { notify_worn_ = std::move(worn); }
+    // The display the MCU drives: cards the SoC sends land there (on hardware
+    // as template frames over the core link).
+    void set_display(Display* display) { display_ = display; }
+    // The MCU's navigation guide (start with a route, stop, is it running).
+    struct NavHooks {
+        std::function<void(const NavRoute&)> start;
+        std::function<void()> stop;
+        std::function<bool()> active;
+    };
+    void set_nav_hooks(NavHooks hooks) { nav_ = std::move(hooks); }
+    bool phone_up() const { return phone_connected(); }
     // Must be called once after apps are added (reads the tool catalog).
     bool start(std::string& error);
     void tick(SimTime now);
@@ -144,6 +155,11 @@ private:
     void log(const std::string& text) override;
     bool local_vision_model() const override { return backends_.local_model != nullptr; }
     bool hand_off(const std::string& kind, const std::string& payload) override;
+    void show_card(HudLayer layer, HudCard card) override;
+    void clear_card(HudLayer layer) override;
+    void start_navigation(const NavRoute& route) override;
+    void stop_navigation() override;
+    bool navigating() const override;
 
     void wake(SimTime now, const char* why);
     void set_power(SocPower state);
@@ -219,6 +235,8 @@ private:
     std::unique_ptr<NotifyCenter> notify_;
     SimTime bt_until_ = 0;
     std::function<bool()> notify_worn_;
+    Display* display_ = nullptr;
+    NavHooks nav_;
     std::uint32_t next_event_ = 1;
 };
 

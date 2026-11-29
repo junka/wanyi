@@ -3,6 +3,7 @@
 // Output devices and the simulator log. The display panel hangs off the MCU
 // (it stays on while the SoC sleeps); the speaker belongs to the SoC.
 
+#include "hud_ui.hpp"
 #include "ipc.hpp"
 #include "sim_types.hpp"
 
@@ -21,12 +22,20 @@ struct ShownLine {
     std::string text;
 };
 
+// The color display (hud_ui.hpp): a stack of cards, plus the log of every
+// line shown (tests and the text log read it). show() is the old text API:
+// it records the line and puts it in the bottom band for a few seconds.
 class Display {
 public:
     explicit Display(LogSink log) : log_(std::move(log)) {}
     using Observer = std::function<void(const ShownLine&)>;
     void set_observer(Observer observer) { observer_ = std::move(observer); }
     void show(SimTime t, Core source, const std::string& text) {
+        record(t, source, text);
+        set_card(t, HudLayer::toast, line_card(text));
+    }
+    // Log a line without changing the screen (a card shows it instead).
+    void record(SimTime t, Core source, const std::string& text) {
         lines_.push_back({t, source, text});
         if (observer_) {
             observer_(lines_.back());
@@ -35,12 +44,20 @@ public:
             log_(t, source == Core::mcu ? "显示·MCU" : "显示·SoC", text);
         }
     }
+    void set_card(SimTime t, HudLayer layer, HudCard card) {
+        screen_.set(layer, std::move(card), t);
+    }
+    void clear_card(HudLayer layer) { screen_.clear(layer); }
+    void tick(SimTime t) { screen_.tick(t); }
+    const HudScreen& screen() const { return screen_; }
+    std::string screen_json() const { return hud_json(screen_.visible()); }
     const std::vector<ShownLine>& lines() const { return lines_; }
 
 private:
     LogSink log_;
     Observer observer_;
     std::vector<ShownLine> lines_;
+    HudScreen screen_;
 };
 
 class Speaker {

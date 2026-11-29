@@ -111,6 +111,15 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
     power_.set(Rail::soc, power_.profile().soc_off_mw, 0);
     NotifyOutputs out;
     out.show = [this](const char* line) { show(line); };
+    out.toast = [this](const std::string& app, const std::string& title, const std::string& body,
+                       const std::string& line) {
+        if (display_ == nullptr) {
+            show(line);
+            return;
+        }
+        display_->record(now_, Core::soc, line);
+        display_->set_card(now_, HudLayer::toast, toast_card(app, title, body, app_color(app)));
+    };
     out.haptic = [this] {
         IpcMessage buzz;
         buzz.type = IpcType::haptic;
@@ -118,10 +127,10 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
     };
     out.speak = [this](const char* text) { speak(text); };
     out.worn = [this] { return notify_worn_ ? notify_worn_() : true; };
-    out.ring_start = [this](const char* line, SimTime max_ms) {
+    out.ring_start = [this](const std::string& caller, const std::string& via, SimTime max_ms) {
         IpcMessage ring;
         ring.type = IpcType::ring_start;
-        ring.set_text(line);
+        ring.set_text((caller + "\t" + via).c_str());  // the MCU's call card
         ring.trigger.score = static_cast<std::uint8_t>(std::min<SimTime>(max_ms / 1000, 255));
         ipc_.send(Core::soc, ring, now_);
     };
@@ -328,6 +337,26 @@ bool SocNode::hand_off(const std::string& kind, const std::string& payload) {
     }
     return sent;
 }
+
+void SocNode::show_card(HudLayer layer, HudCard card) {
+    if (display_ == nullptr) return;
+    if (log_) log_(now_, "SoC", "界面：" + card.name);
+    display_->set_card(now_, layer, std::move(card));
+}
+
+void SocNode::clear_card(HudLayer layer) {
+    if (display_ != nullptr) display_->clear_card(layer);
+}
+
+void SocNode::start_navigation(const NavRoute& route) {
+    if (nav_.start) nav_.start(route);
+}
+
+void SocNode::stop_navigation() {
+    if (nav_.stop) nav_.stop();
+}
+
+bool SocNode::navigating() const { return nav_.active && nav_.active(); }
 
 void SocNode::log(const std::string& text) {
     if (log_) {

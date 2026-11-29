@@ -18,7 +18,7 @@
 //                     [--prefer phone|cloud] [--seed N] [--no-apps]
 //
 // Interactive (default when no --fast): type to talk to the glasses
-// (wake word + words), or /scene <label> [detail], /wake, /tap, /fall,
+// (wake word + words), or /scene <label> [detail], /wake, /tap, /swipe f|b, /fall,
 // /status, /report, /play FILE, /quit. The viewer page sends the same.
 
 #include "glasses_simulator.hpp"
@@ -926,7 +926,7 @@ int main(int argc, char** argv) {
             }
             // The notification panel (ANCS on the SoC, docs/phone-notify.md).
             status.pop_back();
-            status += ",\"notify\":" + sim.notify_json() + "}";
+            status += ",\"notify\":" + sim.notify_json() + ",\"ui\":" + sim.display().screen_json() + "}";
             view->publish_state(status);
             std::string line;
             while (view->next_command(line)) {

@@ -943,6 +943,63 @@ bool test_phone_notices() {
     return ok;
 }
 
+bool test_hud_apps() {
+    SensorRig rig;
+    const auto top = [&rig]() -> std::string {
+        const std::vector<const HudCard*> v = rig.sim->display().screen().visible();
+        return v.empty() ? std::string() : v.front()->name;
+    };
+    const auto has_text = [&rig](const std::string& needle) {
+        for (const HudCard* c : rig.sim->display().screen().visible()) {
+            for (const Widget& w : c->widgets) {
+                if (w.type == WidgetType::text && w.text.find(needle) != std::string::npos) return true;
+            }
+        }
+        return false;
+    };
+    rig.play("2s notify com.tencent.xin social 张三 | 晚上一起吃饭吗\n"
+             "+3s scene object qr:wanyi-menu://外婆家?table=12\n+1s tap\n"
+             "+3s swipe f\n+1s tap\n+2s say 再来两份米饭\n+2s say 下单\n+2s say 确认\n"
+             "+3s scene object qr:wxp://f2f0abc\n+1s tap\n"
+             "+6s scene none\n+1s say 导航到星巴克\n+8s call 妈妈 4\n+8s say 结束导航\n+3s end\n");
+    rig.sim->run_until(1500);
+    bool ok = expect(top() == "home" && has_text("12:00"), "the watch face when nothing else is up");
+    rig.sim->run_until(2500);
+    ok = expect(has_text("晚上一起吃饭吗") && has_text("1 条新通知"), "a notification toast over the home screen") && ok;
+    rig.sim->run_until(10500);
+    ok = expect(top() == "menu" && has_text("外婆家 · 12 号桌") && has_text("已点 1 · ¥68"),
+                "a table code opens the menu; swipe and tap add a dish") && ok;
+    rig.sim->run_until(14500);
+    ok = expect(top() == "order" && has_text("米饭 ×2") && has_text("合计 ¥74"), "voice adds dishes, 下单 shows the summary") && ok;
+    rig.sim->run_until(16800);
+    ok = expect(rig.logged("order {\"shop\":\"外婆家\"") && top() != "menu", "确认 hands the order to the phone, the menu closes") && ok;
+    rig.sim->run_until(21000);
+    ok = expect(top() == "pay" && has_text("微信收款码"), "a payment code shows the payment card") && ok;
+    rig.sim->run_until(30000);
+    const HudCard* nav = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(top() == "nav" && nav != nullptr && has_text("河南中路") && rig.sim->mcu().navigating(),
+                "voice starts navigation; the MCU draws the guidance") && ok;
+    rig.sim->run_until(36500);
+    ok = expect(top() == "call" && has_text("妈妈") && rig.sim->display().screen().card(HudLayer::app) != nullptr &&
+                    rig.sim->display().screen().card(HudLayer::app)->name == "nav",
+                "a call covers navigation, which keeps running underneath") && ok;
+    rig.sim->run_until(42000);
+    ok = expect(top() == "nav", "navigation is back after the call") && ok;
+    rig.sim->run_until(46000);
+    ok = expect(!rig.sim->mcu().navigating() && top() != "nav", "结束导航 stops it") && ok;
+
+    bool arrived = false;
+    const NavRoute r = demo_route("外滩");
+    NavView v = nav_view(r, 0, 4.5, arrived);
+    ok = expect(!arrived && v.turn == Turn::right && v.step_meters == 120 && v.left_meters == r.total_meters(),
+                "route start: the first turn and the whole distance") && ok;
+    v = nav_view(r, 130, 4.5, arrived);
+    ok = expect(!arrived && v.turn == Turn::left && v.step_meters == 80, "after the first turn: the next one") && ok;
+    nav_view(r, r.total_meters() + 1, 4.5, arrived);
+    ok = expect(arrived, "past the end: arrived") && ok;
+    return ok;
+}
+
 bool test_sound_events() {
     SensorRig rig;
     rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
@@ -1378,6 +1435,7 @@ int main() {
     ok = test_wear_detection() && ok;
     ok = test_sound_events() && ok;
     ok = test_phone_notices() && ok;
+    ok = test_hud_apps() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

@@ -59,6 +59,8 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; pa
 .sub { font-size: 12px; color: var(--dim); margin-top: 6px; }
 
 /* The micro-display itself (monochrome green panel). */
+#hudCanvas { width: 100%; aspect-ratio: 640 / 400; display: block; background: #000; border-radius: 10px;
+  box-shadow: inset 0 0 0 1px #262a33; }
 .oled { background: #000; border-radius: 8px; padding: 10px 12px; min-height: 120px;
   font-family: ui-monospace, "SF Mono", Menlo, monospace; color: var(--hud); font-size: 13px; }
 .oled div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -85,6 +87,8 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
 .lv.show { color: var(--text); } .lv.alert { color: var(--warn); } .lv.ring { color: var(--bad); }
 .compose { display: grid; grid-template-columns: auto 1fr 2fr auto; gap: 6px; margin-top: 8px; }
 @media (max-width: 640px) { .compose { grid-template-columns: 1fr 1fr; } }
+.pair { border: 1px dashed var(--accent); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+.pair .code { font: 600 30px/1.2 ui-monospace, Menlo, monospace; letter-spacing: .25em; color: var(--hud); margin-top: 4px; }
 #log { height: 260px; overflow-y: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; color: var(--dim); }
 #log .t { color: #59606c; } #log .tag { color: var(--accent); }
 #log .mcu .tag { color: var(--warn); } #log .soc .tag { color: var(--ok); }
@@ -130,6 +134,13 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
     </div>
     <div class="panel">
       <h2>眼镜显示屏</h2>
+      <div class="pair" id="pairBanner" style="display:none">
+        <div class="sub" style="margin:0">手机 App：设置 › AI 眼镜 › 打开“连接 AI 眼镜” → 输入配对码</div>
+        <div class="code" id="pairCode">––––––</div>
+      </div>
+      <canvas id="hudCanvas" width="640" height="400"></canvas>
+      <div class="sub" id="hudLayers">640×400 全彩 · 黑色在光波导上是透明的</div>
+      <div class="sub" style="margin-top:8px">显示记录</div>
       <div class="oled" id="oled"></div>
     </div>
     <div class="panel">
@@ -239,6 +250,19 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
           </select>
           <input id="detail" placeholder="细节（人名、文字…）">
           <button onclick="scene()">标注</button>
+        </div>
+        <div class="row">
+          <button onclick="cmd('/scene object qr:wanyi-menu://外婆家?table=12'); setTimeout(() => cmd('/tap'), 400)">扫点菜码</button>
+          <button onclick="cmd('/scene object qr:wxp://f2f0abc'); setTimeout(() => cmd('/tap'), 400)">扫收款码</button>
+          <button onclick="cmd('/swipe b')">后滑</button>
+          <button onclick="cmd('/swipe f')">前滑</button>
+          <button onclick="cmd('下单')">说“下单”</button>
+          <button onclick="cmd('确认')">说“确认”</button>
+        </div>
+        <div class="row">
+          <button onclick="cmd('导航到星巴克')">说“导航到星巴克”</button>
+          <button onclick="cmd('结束导航')">说“结束导航”</button>
+          <button onclick="cmd('/scene none')">清空画面</button>
         </div>
         <div class="sub">视频画面由模拟模型“识别”：用标注（或场景脚本）告诉模型画面里是什么。</div>
       </div>
@@ -457,6 +481,70 @@ function notify(n) {
   });
 }
 
+// The color display: widgets from hud_ui.hpp on a 640x400 canvas.
+let hudKey = '';
+function arrowPath(turn) {  // unit-square polylines; the head goes on the last segment
+  switch (turn) {
+    case 1: return [[0.62, 0.95], [0.62, 0.45], [0.18, 0.45]];          // left
+    case 2: return [[0.38, 0.95], [0.38, 0.45], [0.82, 0.45]];          // right
+    case 3: return [[0.6, 0.95], [0.6, 0.55], [0.25, 0.2]];             // slight left
+    case 4: return [[0.4, 0.95], [0.4, 0.55], [0.75, 0.2]];             // slight right
+    case 5: return [[0.68, 0.95], [0.68, 0.35], [0.5, 0.2], [0.32, 0.35], [0.32, 0.72]];  // u-turn
+    default: return [[0.5, 0.95], [0.5, 0.12]];                         // straight
+  }
+}
+function drawArrow(g, w) {
+  const lw = Math.max(6, w.w * 0.11);
+  g.strokeStyle = g.fillStyle = w.c; g.lineWidth = lw; g.lineCap = 'round'; g.lineJoin = 'round';
+  if (w.v === 6) {  // arrive: a ring with a check mark
+    g.beginPath(); g.arc(w.x + w.w / 2, w.y + w.h / 2, w.w * 0.42, 0, Math.PI * 2); g.stroke();
+    g.beginPath(); g.moveTo(w.x + w.w * 0.3, w.y + w.h * 0.52); g.lineTo(w.x + w.w * 0.45, w.y + w.h * 0.66);
+    g.lineTo(w.x + w.w * 0.72, w.y + w.h * 0.36); g.stroke(); return;
+  }
+  const pts = arrowPath(w.v).map(([u, v]) => [w.x + u * w.w, w.y + v * w.h]);
+  const [ax, ay] = pts[pts.length - 2], [bx, by] = pts[pts.length - 1];
+  const ang = Math.atan2(by - ay, bx - ax), head = lw * 2.2;
+  const ex = bx - Math.cos(ang) * head * 0.8, ey = by - Math.sin(ang) * head * 0.8;
+  g.beginPath(); g.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length - 1; ++i) g.lineTo(pts[i][0], pts[i][1]);
+  g.lineTo(ex, ey); g.stroke();
+  g.beginPath(); g.moveTo(bx, by);
+  g.lineTo(ex + Math.cos(ang + Math.PI / 2) * head, ey + Math.sin(ang + Math.PI / 2) * head);
+  g.lineTo(ex + Math.cos(ang - Math.PI / 2) * head, ey + Math.sin(ang - Math.PI / 2) * head);
+  g.closePath(); g.fill();
+}
+function fitText(g, text, max) {
+  if (!max || g.measureText(text).width <= max) return text;
+  let t = text;
+  while (t.length > 1 && g.measureText(t + '…').width > max) t = t.slice(0, -1);
+  return t + '…';
+}
+function drawHud(ui) {
+  if (!ui) return;
+  const key = JSON.stringify(ui);
+  if (key === hudKey) return;
+  hudKey = key;
+  const g = $('hudCanvas').getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 640, 400);
+  for (const w of ui.w) {
+    if (w.t === 'rect') { g.fillStyle = w.c; g.fillRect(w.x, w.y, w.w, w.h); }
+    else if (w.t === 'frame') { g.strokeStyle = w.c; g.lineWidth = 2; g.beginPath(); g.roundRect(w.x, w.y, w.w, w.h, 14); g.stroke(); }
+    else if (w.t === 'bar') {
+      g.fillStyle = '#262a33'; g.fillRect(w.x, w.y, w.w, w.h);
+      g.fillStyle = w.c; g.fillRect(w.x, w.y, w.w * w.v / 100, w.h);
+    } else if (w.t === 'arrow') drawArrow(g, w);
+    else if (w.t === 'text') {
+      g.font = (w.b ? '600 ' : '') + w.s + 'px -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif';
+      g.fillStyle = w.c;
+      const t = fitText(g, w.txt, w.w);
+      g.textAlign = w.a === 1 ? 'center' : w.a === 2 ? 'right' : 'left';
+      const x = w.a === 1 ? w.x + w.w / 2 : w.a === 2 ? w.x + w.w : w.x;
+      g.fillText(t, x, w.y);
+    }
+  }
+  $('hudLayers').textContent = '640×400 全彩 · 黑色在光波导上是透明的 · 当前：' + (ui.layers.join(' + ') || '空');
+}
+
 const socNames = { off: '关机', booting: '启动中', active: '清醒', sleeping: '休眠' };
 function status(s) {
   simNow = s.t;
@@ -466,6 +554,9 @@ function status(s) {
   $('agent').textContent = s.agent;
   $('link').textContent = s.link;
   $('linkChip').className = 'chip ' + (s.link === '已连接' ? 'on' : '');
+  const pairing = s.link.startsWith('等待配对');
+  $('pairBanner').style.display = pairing ? '' : 'none';
+  if (pairing) $('pairCode').textContent = s.link.replace('等待配对', '').trim();
   $('scene').textContent = s.scene;
   $('mw').textContent = s.avg_mw.toFixed(0);
   $('hours').textContent = s.battery_h > 0 ? s.battery_h.toFixed(1) + ' h' : '–';
@@ -494,6 +585,7 @@ function status(s) {
   }
   imu(s.imu);
   notify(s.notify);
+  drawHud(s.ui);
   $('stats').innerHTML = '';
   rows.forEach(([k, v]) => {
     const a = document.createElement('span'); a.textContent = k;

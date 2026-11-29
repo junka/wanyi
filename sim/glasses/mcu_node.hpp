@@ -76,6 +76,13 @@ public:
     std::uint32_t haptics() const { return haptics_; }
     // A call the SoC asked the MCU to ring for (pulses run here, the SoC sleeps).
     bool ringing() const { return ring_until_ != 0; }
+    // Turn-by-turn guidance: the route comes once from the SoC; progress
+    // comes from the walking speed (phone GPS when known); the MCU redraws
+    // the navigation card every second.
+    void start_nav(const NavRoute& route);
+    void stop_nav();
+    bool navigating() const { return nav_active_; }
+    void set_speed_probe(std::function<float()> kmh) { speed_probe_ = std::move(kmh); }
 
 private:
     class Rules;
@@ -93,6 +100,7 @@ private:
     void run_ipc();
     void run_imu();
     void run_ring();
+    void run_nav();
 
     ITinyModel& model_;
     IpcLink& ipc_;
@@ -118,7 +126,13 @@ private:
     std::uint32_t haptics_ = 0;
     SimTime ring_until_ = 0, next_ring_ = 0;
     int ring_pulses_ = 0;
-    char ring_line_[IpcMessage::kTextCapacity] = {};
+    std::string ring_caller_, ring_via_;
+    bool nav_active_ = false;
+    NavRoute nav_route_;
+    double nav_walked_m_ = 0;
+    std::string nav_alerted_;
+    SimTime next_nav_ = 0, last_nav_ = 0;
+    std::function<float()> speed_probe_;
     McuStats stats_;
 
     // Rule-only agent core for instant local responses.

@@ -1,0 +1,161 @@
+#pragma once
+
+// The glasses' color display (docs/hud-ui.md): a 640x400 full-color
+// micro-OLED behind the waveguide. Black pixels are transparent to the
+// wearer, so screens keep a black background and draw only what matters.
+//
+// A screen is a small list of widgets (text, filled / outlined rectangles,
+// progress bars, direction arrows) grouped into cards. Cards are built from
+// templates (home, notification, call, navigation, menu, order, payment) so
+// only a template id and its fields cross from the SoC to the MCU, which
+// renders them (LVGL-style) and keeps the home and call screens on its own.
+//
+// HudScreen stacks four layers, top wins: alert (a call, a payment) over a
+// toast (a notification, a short reply) over the app (navigation, menu) over
+// home (the watch face). A toast covers only the bottom band.
+
+#include "sim_types.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace agent::glasses {
+
+constexpr int kHudWidth = 640;
+constexpr int kHudHeight = 400;
+
+struct Rgb {
+    std::uint8_t r = 255, g = 255, b = 255;
+};
+
+enum class WidgetType : std::uint8_t { text, rect, frame, bar, arrow };
+enum class Turn : std::uint8_t { straight, left, right, slight_left, slight_right, u_turn, arrive };
+const char* turn_zh(Turn turn);      // "右转"
+const char* turn_id(Turn turn);      // "right"
+bool parse_turn(const std::string& id, Turn& out);
+
+struct Widget {
+    WidgetType type = WidgetType::text;
+    std::int16_t x = 0, y = 0, w = 0, h = 0;  // text: y is the baseline; w clips (0: none)
+    Rgb color;
+    std::uint8_t size = 24;   // text pixel size
+    bool bold = false;
+    std::uint8_t align = 0;   // text: 0 left, 1 center (of x..x+w), 2 right (x+w)
+    std::uint8_t value = 0;   // bar: percent; arrow: Turn
+    std::string text;
+};
+
+enum class HudLayer : std::uint8_t { home = 0, app = 1, toast = 2, alert = 3 };
+constexpr std::size_t kHudLayers = 4;
+
+struct HudCard {
+    std::string name;       // "home", "nav", "menu", ...
+    std::vector<Widget> widgets;
+    SimTime ttl_ms = 0;     // 0: stays until replaced or cleared
+};
+
+// One JSON object per screen: {"layers":["home","toast"],"w":[{...},...]}.
+std::string hud_json(const std::vector<const HudCard*>& visible);
+
+class HudScreen {
+public:
+    void set(HudLayer layer, HudCard card, SimTime now);
+    void clear(HudLayer layer);
+    // Expires toasts / timed cards; true when the screen changed.
+    bool tick(SimTime now);
+    // The cards on screen, bottom first (an alert hides app and home).
+    std::vector<const HudCard*> visible() const;
+    const HudCard* card(HudLayer layer) const;
+    std::uint32_t version() const { return version_; }
+
+private:
+    struct Slot {
+        bool used = false;
+        HudCard card;
+        SimTime until = 0;
+    };
+    std::array<Slot, kHudLayers> slots_{};
+    std::uint32_t version_ = 0;
+};
+
+// ---------------------------------------------------------------- templates
+
+namespace palette {
+constexpr Rgb text{235, 238, 242}, dim{130, 138, 150}, accent{106, 168, 255}, ok{76, 217, 123},
+    warn{255, 181, 71}, bad{255, 107, 107}, wechat{7, 193, 96}, alipay{22, 119, 255}, nav{0, 200, 255};
+}
+
+struct HomeInfo {
+    int minute_of_day = 12 * 60;
+    std::string weekday;       // "周五"
+    int battery_percent = -1;
+    bool phone = false;        // Wi-Fi link to the phone app
+    bool ble = false;          // ANCS ready
+    std::uint32_t unread = 0;  // notifications shown since the last look
+    std::string activity;      // "步行"
+};
+HudCard home_card(const HomeInfo& info);
+
+// A notification or a short message in the bottom band.
+HudCard toast_card(const std::string& app, const std::string& title, const std::string& text, Rgb color,
+                   SimTime ttl_ms = 4000);
+// Any line the old text-only API showed (a reply, a hint).
+HudCard line_card(const std::string& line, SimTime ttl_ms = 4000);
+Rgb app_color(const std::string& app_name);
+
+HudCard call_card(const std::string& caller, const std::string& via, bool silenced);
+
+struct NavView {
+    std::string dest;
+    Turn turn = Turn::straight;
+    int step_meters = 0;     // to the next turn
+    std::string street;      // the street after the turn
+    int left_meters = 0;     // to the destination
+    int total_meters = 1;
+    int minutes = 0;
+};
+HudCard nav_card(const NavView& view);
+
+// A walking route (the phone's maps app computes it on a product; the
+// simulator makes one up for any destination).
+struct NavStep {
+    Turn turn = Turn::straight;
+    int meters = 0;      // to walk before this turn
+    std::string street;  // the street after it
+};
+struct NavRoute {
+    std::string dest;
+    std::vector<NavStep> steps;  // the last one is Turn::arrive
+    int total_meters() const;
+};
+NavRoute demo_route(const std::string& dest);
+// Where the wearer is after walked meters: the view to show; arrived when past the end.
+NavView nav_view(const NavRoute& route, double walked_m, double speed_kmh, bool& arrived);
+HudCard arrived_card(const std::string& dest);
+
+struct MenuItem {
+    std::string name;
+    int price = 0;  // yuan
+    int count = 0;
+};
+struct MenuView {
+    std::string shop, table;
+    std::vector<MenuItem> items;
+    int cursor = 0;
+};
+HudCard menu_card(const MenuView& view);
+HudCard order_card(const MenuView& view);  // the summary to confirm
+HudCard done_card(const std::string& title, const std::string& detail);
+
+struct PayView {
+    std::string what;        // "微信收款码"
+    std::string payee;       // merchant, when known
+    int seconds_left = 8;
+    int seconds_total = 8;
+    bool link = false;       // a link to open rather than a payment
+};
+HudCard pay_card(const PayView& view);
+
+}  // namespace agent::glasses

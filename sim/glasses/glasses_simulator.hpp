@@ -87,6 +87,9 @@ struct SimSnapshot {
     std::uint32_t notices = 0, notices_shown = 0, bt_wakes = 0;
     bool ringing = false;
     std::string last_notice;
+    // The color display: the widgets on screen now (bottom card first).
+    std::vector<Widget> hud;
+    std::vector<std::string> hud_layers;
 };
 
 constexpr SimTime kImuHistoryMs = 4000;
@@ -110,6 +113,8 @@ public:
     void wake_word();
     void say(const std::string& text);  // Wake word followed by these words.
     void tap();
+    // Temple touchpad swipe: forward (toward the eye) or back.
+    void swipe(bool forward);
     void fall();
     void remote_input(const AgentEvent& event) { soc_->remote_input(event); }
     bool apply(const ScenarioStep& step, std::string& error);
@@ -200,6 +205,11 @@ private:
         bool answered = false;
     };
     std::vector<CallEnd> call_ends_;
+    // The home screen (watch face), redrawn when its content changes.
+    void refresh_home();
+    SimTime next_home_ = 0;
+    std::string home_key_;
+    std::uint32_t seen_notices_ = 0;  // shown count at the last look (tap)
 
 };
 

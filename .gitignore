@@ -18,3 +18,7 @@
 .DS_Store
 .vscode/
 .idea/
+
+# Simulator pairing state (device id and link secrets)
+.wanyi-glasses/
+.wanyi-soc/

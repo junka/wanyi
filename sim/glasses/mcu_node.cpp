@@ -128,6 +128,11 @@ void McuNode::on_sensor_event(const SensorEvent& event) {
     // A tap while a call rings only silences it here (the phone keeps ringing).
     if (event.kind == SensorKind::touch && ring_until_ != 0) {
         ring_until_ = 0;
+        display_.set_card(now_, HudLayer::alert, [&] {
+            HudCard c = call_card(ring_caller_, ring_via_, true);
+            c.ttl_ms = 3000;
+            return c;
+        }());
         if (log_) log_(now_, "MCU", "轻触：来电提醒已静音");
         return;
     }
@@ -274,16 +279,23 @@ void McuNode::run_ipc() {
             case IpcType::haptic:
                 haptic();
                 break;
-            case IpcType::ring_start:
-                std::strncpy(ring_line_, message.text, sizeof(ring_line_) - 1);
-                ring_line_[sizeof(ring_line_) - 1] = '\0';
+            case IpcType::ring_start: {
+                const std::string text = message.text;  // "caller\tvia"
+                const std::size_t tab = text.find('\t');
+                ring_caller_ = text.substr(0, tab);
+                ring_via_ = tab == std::string::npos ? std::string() : text.substr(tab + 1);
                 ring_until_ = now_ + static_cast<SimTime>(message.trigger.score) * 1000;
-                next_ring_ = now_ + 2000;  // the SoC already showed it and buzzed once
+                next_ring_ = now_ + 2000;  // the SoC already buzzed once
                 ring_pulses_ = 0;
+                display_.set_card(now_, HudLayer::alert, call_card(ring_caller_, ring_via_, false));
                 break;
+            }
             case IpcType::ring_stop:
                 if (ring_until_ != 0 && log_) log_(now_, "MCU", "来电结束，停止提醒");
                 ring_until_ = 0;
+                if (const HudCard* c = display_.screen().card(HudLayer::alert); c != nullptr && c->name == "call") {
+                    display_.clear_card(HudLayer::alert);
+                }
                 break;
             case IpcType::awake_notice:
                 soc_awake_ = true;
@@ -304,13 +316,61 @@ void McuNode::run_ring() {
     if (ring_until_ == 0) return;
     if (now_ >= ring_until_ || !worn_) {
         ring_until_ = 0;
+        if (const HudCard* c = display_.screen().card(HudLayer::alert); c != nullptr && c->name == "call") {
+            display_.clear_card(HudLayer::alert);
+        }
         return;
     }
     if (now_ >= next_ring_) {
         haptic();
-        if (++ring_pulses_ % 3 == 0) show(ring_line_);
+        ++ring_pulses_;
         next_ring_ = now_ + 2000;
     }
+}
+
+void McuNode::start_nav(const NavRoute& route) {
+    nav_route_ = route;
+    nav_walked_m_ = 0;
+    nav_alerted_.clear();
+    nav_active_ = true;
+    next_nav_ = now_;
+    last_nav_ = now_;
+    if (log_) log_(now_, "MCU", "导航开始：" + route.dest + "（" + std::to_string(route.total_meters()) + " m）");
+}
+
+void McuNode::stop_nav() {
+    if (!nav_active_) return;
+    nav_active_ = false;
+    display_.clear_card(HudLayer::app);
+    if (log_) log_(now_, "MCU", "导航结束");
+}
+
+void McuNode::run_nav() {
+    if (!nav_active_ || now_ < next_nav_) return;
+    // Walking pace unless the phone's GPS says otherwise.
+    float kmh = speed_probe_ ? speed_probe_() : -1.0f;
+    if (kmh <= 0.5f) kmh = 4.5f;
+    nav_walked_m_ += kmh / 3.6 * static_cast<double>(now_ - last_nav_) / 1000.0;
+    last_nav_ = now_;
+    next_nav_ = now_ + 1000;
+    bool arrived = false;
+    const NavView view = nav_view(nav_route_, nav_walked_m_, kmh, arrived);
+    if (arrived) {
+        nav_active_ = false;
+        display_.set_card(now_, HudLayer::app, arrived_card(nav_route_.dest));
+        haptic();
+        if (log_) log_(now_, "MCU", "导航：已到达 " + nav_route_.dest);
+        return;
+    }
+    // One pulse ~30 m before each turn.
+    const std::string key = std::string(turn_id(view.turn)) + view.street;
+    if (view.step_meters <= 30 && key != nav_alerted_) {
+        nav_alerted_ = key;
+        haptic();
+        if (log_) log_(now_, "MCU", "导航：" + std::to_string(view.step_meters) + " 米后" + turn_zh(view.turn) +
+                                      (view.street.empty() ? "" : "进入" + view.street));
+    }
+    display_.set_card(now_, HudLayer::app, nav_card(view));
 }
 
 void McuNode::on_imu(const ImuSample& sample) { motion_.push(sample); }
@@ -376,6 +436,7 @@ void McuNode::tick(SimTime now) {
     now_ = now;
     run_ipc();
     run_ring();
+    run_nav();
     run_imu();
     run_sensors();
     run_perception();

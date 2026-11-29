@@ -54,7 +54,13 @@ SceneResult SimSceneModel::analyze(const Frame& frame) {
             result.caption = detail.empty() ? "看到手势" : "看到手势：" + detail;
             break;
         case Label::object:
-            result.caption = detail.empty() ? "看到一个物体" : "看到" + detail;
+            // "qr:<payload>": a QR code in view (what a decoder would read).
+            if (detail.rfind("qr:", 0) == 0) {
+                result.qr = detail.substr(3);
+                result.caption = "看到一个二维码";
+            } else {
+                result.caption = detail.empty() ? "看到一个物体" : "看到" + detail;
+            }
             break;
     }
     return result;

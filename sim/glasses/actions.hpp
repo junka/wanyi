@@ -29,7 +29,7 @@ namespace agent::glasses {
 
 // --- QR codes ----------------------------------------------------------------
 
-enum class QrKind : std::uint8_t { payment, link, other };
+enum class QrKind : std::uint8_t { payment, link, menu, other };
 
 struct QrCode {
     std::string text;
@@ -69,6 +69,7 @@ enum class GlassesAction : std::uint8_t {
     translate,
     read_text,
     describe,
+    order_menu,    // a restaurant table code: browse the menu and order on the glasses
 };
 const char* action_name(GlassesAction action);
 
