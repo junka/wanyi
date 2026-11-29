@@ -22,6 +22,10 @@ struct ChatView: View {
     @StateObject private var recorder = VoiceRecorder()
     @StateObject private var player = VoicePlayer()
     @AppStorage("composerVoiceMode") private var voiceMode = false
+    /// One line of the input box (text + vertical padding). Every control in
+    /// the composer row gets this height, so their centers sit on the box's
+    /// center line (and on its last line once it grows).
+    @ScaledMetric(relativeTo: .body) private var composerRowHeight: CGFloat = 38
     @State private var holding = false
     @State private var cancelArmed = false
     @FocusState private var inputFocused: Bool
@@ -123,6 +127,7 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: important || searchArchive || toGlasses ? "plus.circle.fill" : "plus.circle")
                         .font(.title2)
+                        .frame(height: composerRowHeight)
                 }
                 Button {
                     voiceMode.toggle()
@@ -130,6 +135,7 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: voiceMode ? "keyboard" : "waveform.circle")
                         .font(.title2)
+                        .frame(height: composerRowHeight)
                 }
                 .accessibilityLabel(voiceMode ? "切换到键盘" : "切换到语音")
                 if voiceMode {
@@ -140,12 +146,15 @@ struct ChatView: View {
                         .focused($inputFocused)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
+                        .frame(minHeight: composerRowHeight)
                         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
                         .onSubmit(send)
                 }
                 if !voiceMode || !attachments.isEmpty {
                     Button(action: send) {
-                        Image(systemName: "arrow.up.circle.fill").font(.title)
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title)
+                            .frame(height: composerRowHeight)
                     }
                     .disabled(draftBytes == 0 || draftTooLong)
                 }
@@ -247,7 +256,7 @@ struct ChatView: View {
     private var holdToTalk: some View {
         Text(holding ? (cancelArmed ? "松开 取消" : "松开 发送") : "按住 说话")
             .font(.body.weight(.medium))
-            .frame(maxWidth: .infinity, minHeight: 38)
+            .frame(maxWidth: .infinity, minHeight: composerRowHeight)
             .background(holding ? Color(.systemGray4) : Color(.secondarySystemBackground),
                         in: RoundedRectangle(cornerRadius: 18))
             .contentShape(Rectangle())
