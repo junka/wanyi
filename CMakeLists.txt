@@ -42,6 +42,7 @@ if(AGENT_WITH_CLAUDE)
     if(CURL_FOUND)
         add_library(agent_claude
             platform/claude/claude_inference.cpp
+            platform/claude/claude_messages.cpp
             platform/claude/mini_json.cpp
         )
         target_include_directories(agent_claude PUBLIC platform/claude)
