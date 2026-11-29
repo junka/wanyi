@@ -31,6 +31,16 @@ bool route_without_model(const TaskRouteRequest& request, TaskRouteDecision& dec
 // blocks the conversation: continue the active task, or start one.
 void fallback_route(const TaskRouteRequest& request, TaskRouteDecision& decision);
 
+// Shared with the other dialects: the routing instructions, the JSON schema
+// of a decision and the user turn listing the tasks and the message.
+const char* route_system_prompt();
+const char* route_schema();
+std::string build_route_user_content(const TaskRouteRequest& request);
+// Checks a model's JSON decision ({action, task_id, title, clarification})
+// against the request; see parse_route_response.
+bool decision_from_route_text(const std::string& text, const TaskRouteRequest& request,
+                              TaskRouteDecision& decision, std::string& error);
+
 // Messages API body asking for a JSON routing decision (structured output).
 std::string build_route_request_body(const RouterConfig& config, const TaskRouteRequest& request);
 

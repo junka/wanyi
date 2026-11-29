@@ -5,7 +5,11 @@
 #import "AGTAgent.h"
 
 #include "apple_claude_inference.hpp"
-#include "apple_claude_router.hpp"
+#include "apple_model_router.hpp"
+#include "link_codec.hpp"
+#include "link_endpoint.hpp"
+#include "link_rpc.hpp"
+#include "pairing_store.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -33,7 +37,9 @@ static int g_failures = 0;
 @property (nonatomic, strong) NSMutableArray<AGTResponse*>* responses;
 @property (nonatomic, strong) NSMutableArray<AGTToolCall*>* approvals;
 @property (nonatomic, strong) NSMutableArray<NSString*>* traces;
+@property (nonatomic, strong) NSMutableArray<AGTGlassesEvent*>* glasses;
 @property (nonatomic) AGTAgentState state;
+@property (nonatomic) AGTLinkState linkState;
 @end
 
 @implementation Recorder
@@ -42,8 +48,15 @@ static int g_failures = 0;
         _responses = [NSMutableArray array];
         _approvals = [NSMutableArray array];
         _traces = [NSMutableArray array];
+        _glasses = [NSMutableArray array];
     }
     return self;
+}
+- (void)agent:(AGTAgent*)agent didChangeLink:(AGTLinkStatus*)status {
+    self.linkState = status.state;
+}
+- (void)agent:(AGTAgent*)agent didReceiveGlassesEvent:(AGTGlassesEvent*)event {
+    [self.glasses addObject:event];
 }
 - (void)agent:(AGTAgent*)agent didPublishResponse:(AGTResponse*)response {
     [self.responses addObject:response];
@@ -344,7 +357,7 @@ static void TestAppleClaudeEngine() {
     CHECK(no_key.last_error().find("test-key") == std::string::npos);
 }
 
-static agent::PollStatus PollRouteUntilDone(agent::apple::AppleClaudeTaskRouter& router,
+static agent::PollStatus PollRouteUntilDone(agent::apple::AppleModelTaskRouter& router,
                                             agent::RequestId id, agent::TaskRouteDecision& decision) {
     for (int i = 0; i < 500; ++i) {
         const agent::PollStatus status = router.poll(id, decision);
@@ -366,7 +379,7 @@ static void TestAppleTaskRouter() {
     claude::RouterConfig config;
     config.api_key = "test-key";
     config.base_url = "http://127.0.0.1:" + std::to_string(server.port());
-    apple::AppleClaudeTaskRouter router(config);
+    apple::AppleModelTaskRouter router(config);
 
     TaskRouteRequest request;
     request.event.text.assign("back to the trip");
@@ -390,7 +403,7 @@ static void TestAppleTaskRouter() {
     // Unreachable server: the turn continues the active task.
     claude::RouterConfig offline = config;
     offline.base_url = "http://127.0.0.1:1";
-    apple::AppleClaudeTaskRouter dead(offline);
+    apple::AppleModelTaskRouter dead(offline);
     CHECK(dead.submit(request, id));
     CHECK(PollRouteUntilDone(dead, id, decision) == PollStatus::ready);
     CHECK(decision.action == TaskRouteAction::continue_active);
@@ -451,6 +464,140 @@ static void TestAgentImages() {
     [stub stop];
 }
 
+// An OpenAI-compatible provider (DeepSeek here) answers through the same
+// bridge; the key goes in a Bearer header and images are off without vision.
+static void TestOpenAIProvider() {
+    LoopbackServer server(
+        R"({"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop",)"
+        R"("message":{"role":"assistant","content":"你好，我是 DeepSeek"}}]})");
+    AGTAgentConfiguration* config = [AGTAgentConfiguration new];
+    config.api = AGTModelAPIOpenAICompatible;
+    config.providerName = @"DeepSeek";
+    config.apiKey = @"test-key";
+    config.model = @"deepseek-chat";
+    config.routerModel = @"deepseek-chat";
+    config.baseURL = [NSString stringWithFormat:@"http://127.0.0.1:%d/v1", server.port()];
+    Recorder* recorder = [Recorder new];
+    AGTAgent* agent = [[AGTAgent alloc] initWithConfiguration:config];
+    agent.delegate = recorder;
+    NSError* error = nil;
+    CHECK([agent start:&error]);
+    CHECK([agent.backendDescription isEqualToString:@"DeepSeek (deepseek-chat)"]);
+    CHECK(!agent.supportsImages);
+    CHECK([agent sendText:@"你好" options:nil error:&error] != 0);
+    CHECK(RunUntil(^{ return recorder.responses.count >= 1; }));
+    CHECK(recorder.responses.count >= 1 &&
+          [recorder.responses[0].text isEqualToString:@"你好，我是 DeepSeek"]);
+    const std::string request = server.last_request();
+    CHECK(request.find("POST /v1/chat/completions") == 0);
+    CHECK(request.find("Bearer test-key") != std::string::npos);
+    CHECK(request.find("\"model\":\"deepseek-chat\"") != std::string::npos);
+    [agent stop];
+
+    // A local server needs no key.
+    AGTAgentConfiguration* local = [AGTAgentConfiguration new];
+    local.api = AGTModelAPIOpenAICompatible;
+    local.requiresAPIKey = NO;
+    local.model = @"qwen2.5";
+    local.baseURL = config.baseURL;
+    AGTAgent* ollama = [[AGTAgent alloc] initWithConfiguration:local];
+    CHECK([ollama start:&error]);
+    CHECK([ollama.backendDescription hasSuffix:@"(qwen2.5)"]);
+    [ollama stop];
+}
+
+// The phone links with glasses (a SoC endpoint in this test): it pairs with
+// the code, answers the glasses' inference calls with its own backend, and
+// reports what the glasses heard and showed.
+static void TestGlassesLink() {
+    using namespace agent;
+    link::MemoryPairingStore soc_store;
+    link::LinkConfig soc_config;
+    soc_config.role = link::LinkRole::soc;
+    soc_config.device_id = "soc-bridge";
+    soc_config.device_name = "测试眼镜";
+    soc_config.port = 0;
+    soc_config.pairings = &soc_store;
+    soc_config.pair_code = "246810";
+    link::LinkEndpoint soc(soc_config);
+    std::string link_error;
+    CHECK(soc.start(link_error));
+    link::LinkRemote remote(soc, 5000);
+
+    AGTAgentConfiguration* config = [AGTAgentConfiguration new];
+    config.linkEnabled = YES;
+    config.linkHost = @"127.0.0.1";
+    config.linkPort = soc.status().port;
+    config.linkPairCode = @"246810";
+    config.deviceId = @"phone-bridge";
+    config.deviceName = @"测试手机";
+    Recorder* recorder = [Recorder new];
+    AGTAgent* agent = [[AGTAgent alloc] initWithConfiguration:config];
+    agent.delegate = recorder;
+    NSError* error = nil;
+    CHECK([agent start:&error]);
+    CHECK(agent.linkWarning == nil);
+    CHECK(RunUntil(^{ return recorder.linkState == AGTLinkStateConnected; }));
+    CHECK([agent.linkStatus.peerName isEqualToString:@"测试眼镜"]);
+    CHECK(soc.status().peer_name == "测试手机");
+
+    // What the glasses heard and showed appears on the phone.
+    AgentEvent heard;
+    heard.id = 7;
+    heard.text.assign("导航到公司");
+    soc.send(link::soc_event_frame(heard));
+    AgentResponse shown;
+    shown.event_id = 7;
+    shown.task_id = 2;
+    shown.text.assign("已开始导航");
+    soc.send(link::soc_response_frame(shown));
+    CHECK(RunUntil(^{ return recorder.glasses.count >= 2; }));
+    CHECK(recorder.glasses.count >= 2 && recorder.glasses[0].kind == AGTGlassesEventInput &&
+          [recorder.glasses[0].text isEqualToString:@"导航到公司"] &&
+          recorder.glasses[1].kind == AGTGlassesEventReply &&
+          [recorder.glasses[1].text isEqualToString:@"已开始导航"] &&
+          recorder.glasses[1].taskId == 2);
+
+    // The glasses ask the phone's model (the offline stub here).
+    InferenceRequest request;
+    request.event.id = 8;
+    request.event.text.assign("眼镜你好");
+    std::string body;
+    link::write_inference_request(body, request);
+    std::uint32_t call = 0;
+    CHECK(remote.call("infer", body, call));
+    __block std::string frame;
+    __block std::string call_error;
+    __block link::LinkRemote::CallState state = link::LinkRemote::CallState::pending;
+    link::LinkRemote* remote_ptr = &remote;
+    CHECK(RunUntil(^{
+        remote_ptr->pump({});
+        state = remote_ptr->take(call, frame, call_error);
+        return state != link::LinkRemote::CallState::pending;
+    }));
+    CHECK(state == link::LinkRemote::CallState::ok);
+    CHECK(frame.find("Linux demo: 眼镜你好") != std::string::npos);
+
+    // Input typed on the phone for the glasses.
+    CHECK([agent sendTextToGlasses:@"打开相机"]);
+    __block bool got_input = false;
+    link::LinkEndpoint* soc_ptr = &soc;
+    CHECK(RunUntil(^{
+        link::LinkMessage message;
+        while (soc_ptr->receive(message)) {
+            AgentEvent event;
+            std::string err;
+            got_input = got_input || (message.type == "soc_input" &&
+                                      link::read_soc_input(message.json, event, err) &&
+                                      event.text.equals("打开相机"));
+        }
+        return got_input;
+    }));
+    [agent stop];
+    CHECK(RunUntil(^{ return soc_ptr->status().state == link::LinkState::listening; }));
+    soc.stop();
+}
+
 int main() {
     @autoreleasepool {
         TestStubConversation();
@@ -459,6 +606,8 @@ int main() {
         TestAppleClaudeEngine();
         TestAgentImages();
         TestAppleTaskRouter();
+        TestOpenAIProvider();
+        TestGlassesLink();
     }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

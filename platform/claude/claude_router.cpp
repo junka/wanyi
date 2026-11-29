@@ -110,19 +110,11 @@ void fallback_route(const TaskRouteRequest& request, TaskRouteDecision& decision
     }
 }
 
-std::string build_route_request_body(const RouterConfig& config, const TaskRouteRequest& request) {
-    std::string body = "{\"model\":";
-    json::append_string(body, config.model);
-    body += ",\"max_tokens\":" + std::to_string(config.max_tokens);
-    body += ",\"output_config\":{\"effort\":";
-    json::append_string(body, config.effort);
-    body += ",\"format\":{\"type\":\"json_schema\",\"schema\":";
-    body += kRouteSchema;
-    body += "}},\"system\":";
-    json::append_string(body, kRouterSystemPrompt);
+const char* route_system_prompt() { return kRouterSystemPrompt; }
 
-    // Tasks and the message are volatile, so they go in the user turn and the
-    // system prompt and schema stay a stable prefix.
+const char* route_schema() { return kRouteSchema; }
+
+std::string build_route_user_content(const TaskRouteRequest& request) {
     std::string content;
     if (request.has_active_task) {
         content += "Active task:\n";
@@ -139,9 +131,23 @@ std::string build_route_request_body(const RouterConfig& config, const TaskRoute
     }
     content += "\nMessage:\n";
     content.append(request.event.text.c_str(), request.event.text.size());
+    return content;
+}
 
+std::string build_route_request_body(const RouterConfig& config, const TaskRouteRequest& request) {
+    std::string body = "{\"model\":";
+    json::append_string(body, config.model);
+    body += ",\"max_tokens\":" + std::to_string(config.max_tokens);
+    body += ",\"output_config\":{\"effort\":";
+    json::append_string(body, config.effort);
+    body += ",\"format\":{\"type\":\"json_schema\",\"schema\":";
+    body += kRouteSchema;
+    body += "}},\"system\":";
+    json::append_string(body, kRouterSystemPrompt);
+    // Tasks and the message are volatile, so they go in the user turn and the
+    // system prompt and schema stay a stable prefix.
     body += ",\"messages\":[{\"role\":\"user\",\"content\":";
-    json::append_string(body, content);
+    json::append_string(body, build_route_user_content(request));
     body += "}]}";
     return body;
 }
@@ -181,7 +187,13 @@ bool parse_route_response(long http_status, const std::string& body,
             text += block.get("text") != nullptr ? block.get("text")->str() : std::string();
         }
     }
+    return decision_from_route_text(text, request, decision, error);
+}
+
+bool decision_from_route_text(const std::string& text, const TaskRouteRequest& request,
+                              TaskRouteDecision& decision, std::string& error) {
     json::Value out;
+    std::string parse_error;
     if (text.empty() || !json::parse(text, out, parse_error) ||
         out.kind != json::Value::Kind::object) {
         error = "router output is not a JSON object";

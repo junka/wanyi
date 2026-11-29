@@ -1,23 +1,38 @@
-#include "apple_claude_router.hpp"
+#include "apple_model_router.hpp"
 
 #include "apple_messages_client.hpp"
 
 #if !__has_feature(objc_arc)
-#error "apple_claude_router.mm must be compiled with ARC (-fobjc-arc)"
+#error "apple_model_router.mm must be compiled with ARC (-fobjc-arc)"
 #endif
 
 namespace agent::apple {
 
-AppleClaudeTaskRouter::AppleClaudeTaskRouter(claude::RouterConfig config,
-                                             std::function<void()> on_ready)
-    : config_(std::move(config)),
-      client_(std::make_unique<AppleMessagesClient>(config_.api_key, config_.base_url,
-                                                    config_.http_timeout_ms,
-                                                    std::move(on_ready))) {}
+AppleModelTaskRouter::AppleModelTaskRouter(claude::RouterConfig config,
+                                           std::function<void()> on_ready)
+    : client_(std::make_unique<AppleMessagesClient>(
+          HttpEndpoint::claude(config.api_key, config.base_url), config.http_timeout_ms,
+          std::move(on_ready))) {
+    build_ = [config](const TaskRouteRequest& request) {
+        return claude::build_route_request_body(config, request);
+    };
+    parse_ = claude::parse_route_response;
+}
 
-AppleClaudeTaskRouter::~AppleClaudeTaskRouter() = default;
+AppleModelTaskRouter::AppleModelTaskRouter(openai::RouterChatConfig config,
+                                           std::function<void()> on_ready)
+    : client_(std::make_unique<AppleMessagesClient>(
+          HttpEndpoint::openai(config.api_key, config.base_url), config.http_timeout_ms,
+          std::move(on_ready))) {
+    build_ = [config](const TaskRouteRequest& request) {
+        return openai::build_route_chat_body(config, request);
+    };
+    parse_ = openai::parse_route_chat_response;
+}
 
-AppleClaudeTaskRouter::Slot* AppleClaudeTaskRouter::find(RequestId id) noexcept {
+AppleModelTaskRouter::~AppleModelTaskRouter() = default;
+
+AppleModelTaskRouter::Slot* AppleModelTaskRouter::find(RequestId id) noexcept {
     for (Slot& slot : slots_) {
         if (slot.active && slot.id == id) {
             return &slot;
@@ -26,7 +41,7 @@ AppleClaudeTaskRouter::Slot* AppleClaudeTaskRouter::find(RequestId id) noexcept 
     return nullptr;
 }
 
-bool AppleClaudeTaskRouter::submit(const TaskRouteRequest& request, RequestId& id) noexcept {
+bool AppleModelTaskRouter::submit(const TaskRouteRequest& request, RequestId& id) noexcept {
     Slot* slot = nullptr;
     for (Slot& candidate : slots_) {
         if (!candidate.active) {
@@ -41,8 +56,8 @@ bool AppleClaudeTaskRouter::submit(const TaskRouteRequest& request, RequestId& i
     *slot = Slot{};
     slot->request = request;
     if (!claude::route_without_model(request, slot->decision)) {
-        const std::string body = claude::build_route_request_body(config_, request);
-        if (!client_->submit(body, nullptr, slot->client_id, last_error_)) {
+        const std::string body = build_(request);
+        if (!client_->submit(body, slot->client_id, last_error_)) {
             // Cannot even start (no key, bad URL): decide locally.
             claude::fallback_route(request, slot->decision);
             slot->client_id = 0;
@@ -56,7 +71,7 @@ bool AppleClaudeTaskRouter::submit(const TaskRouteRequest& request, RequestId& i
     return true;
 }
 
-PollStatus AppleClaudeTaskRouter::poll(RequestId id, TaskRouteDecision& decision) noexcept {
+PollStatus AppleModelTaskRouter::poll(RequestId id, TaskRouteDecision& decision) noexcept {
     Slot* slot = find(id);
     if (slot == nullptr) {
         return PollStatus::failed;
@@ -74,8 +89,7 @@ PollStatus AppleClaudeTaskRouter::poll(RequestId id, TaskRouteDecision& decision
             error = "transport: " + result.transport_error;
         } else {
             // Leaves error empty on success.
-            claude::parse_route_response(result.http_status, result.body, slot->request,
-                                         slot->decision, error);
+            parse_(result.http_status, result.body, slot->request, slot->decision, error);
         }
         if (!error.empty()) {
             last_error_ = error;
@@ -88,7 +102,7 @@ PollStatus AppleClaudeTaskRouter::poll(RequestId id, TaskRouteDecision& decision
     return PollStatus::ready;
 }
 
-void AppleClaudeTaskRouter::cancel(RequestId id) noexcept {
+void AppleModelTaskRouter::cancel(RequestId id) noexcept {
     Slot* slot = find(id);
     if (slot == nullptr) {
         return;

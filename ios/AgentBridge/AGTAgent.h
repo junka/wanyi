@@ -49,15 +49,58 @@ NS_SWIFT_NAME(SensorRules)
 @property (nonatomic) BOOL alertAbove;
 @end
 
+// The wire protocol of the model provider.
+typedef NS_ENUM(NSInteger, AGTModelAPI) {
+    // Anthropic Messages API (Claude).
+    AGTModelAPIAnthropic,
+    // OpenAI-compatible Chat Completions: OpenAI, DeepSeek, Qwen, Kimi,
+    // GLM, Ollama, vLLM, ...
+    AGTModelAPIOpenAICompatible,
+} NS_SWIFT_NAME(ModelAPI);
+
+typedef NS_ENUM(NSInteger, AGTLinkState) {
+    AGTLinkStateOff,
+    // Looking for glasses on the local network (mDNS).
+    AGTLinkStateSearching,
+    AGTLinkStateConnecting,
+    // The glasses do not know this phone: enter the code they show.
+    AGTLinkStatePairingRequired,
+    AGTLinkStateConnected,
+    AGTLinkStateRetrying,
+} NS_SWIFT_NAME(LinkState);
+
 NS_SWIFT_NAME(AgentConfiguration)
 @interface AGTAgentConfiguration : NSObject
-// Empty selects the offline stub backend (deterministic, no network).
+@property (nonatomic) AGTModelAPI api;
+// Display name of the provider, e.g. "DeepSeek" (backendDescription).
+@property (nonatomic, copy) NSString *providerName;
+// Empty selects the offline stub backend (deterministic, no network),
+// unless requiresAPIKey is NO (a local server).
 @property (nonatomic, copy) NSString *apiKey;
+@property (nonatomic) BOOL requiresAPIKey;
 @property (nonatomic, copy) NSString *model;
+// Anthropic: the host (https://api.anthropic.com). OpenAI-compatible: up
+// to the version path (https://api.deepseek.com/v1).
 @property (nonatomic, copy) NSString *baseURL;
 // Model that routes each message to a task (continue / resume / new /
-// clarify) when an API key is set; default claude-haiku-5-5.
+// clarify) when a model is configured; default claude-haiku-5-5.
 @property (nonatomic, copy) NSString *routerModel;
+// OpenAI-compatible only: the model accepts images (Claude always does).
+@property (nonatomic) BOOL supportsVision;
+
+// Link with AI glasses (SoC) on the local network: the phone answers their
+// routing and model requests and mirrors their conversation.
+@property (nonatomic) BOOL linkEnabled;
+// Empty finds the glasses by mDNS (_wanyi._tcp).
+@property (nonatomic, copy) NSString *linkHost;
+@property (nonatomic) uint16_t linkPort;
+// One-time code shown by the glasses, for the first connection.
+@property (nonatomic, copy) NSString *linkPairCode;
+// File holding pairing secrets; nil keeps them in memory.
+@property (nonatomic, copy, nullable) NSString *linkStatePath;
+// Stable id and name this phone presents to the glasses.
+@property (nonatomic, copy) NSString *deviceId;
+@property (nonatomic, copy) NSString *deviceName;
 // SQLite database file; nil keeps tasks in memory for this run only.
 @property (nonatomic, copy, nullable) NSString *databasePath;
 // Ask the user before the model copies to the clipboard (default YES).
@@ -109,6 +152,37 @@ NS_SWIFT_NAME(AgentToolCall)
 @property (nonatomic, readonly, copy) NSString *arguments;
 @end
 
+NS_SWIFT_NAME(LinkStatus)
+@interface AGTLinkStatus : NSObject
+@property (nonatomic, readonly) AGTLinkState state;
+@property (nonatomic, readonly, copy) NSString *peerName;
+@property (nonatomic, readonly, copy) NSString *host;
+// Why the last attempt failed or the link dropped.
+@property (nonatomic, readonly, copy) NSString *detail;
+@end
+
+typedef NS_ENUM(NSInteger, AGTGlassesEventKind) {
+    // The glasses took an input (their microphone, a sensor, or the phone).
+    AGTGlassesEventInput,
+    // The glasses showed a reply.
+    AGTGlassesEventReply,
+    // Battery and state report.
+    AGTGlassesEventStatus,
+} NS_SWIFT_NAME(GlassesEventKind);
+
+NS_SWIFT_NAME(GlassesEvent)
+@interface AGTGlassesEvent : NSObject
+@property (nonatomic, readonly) AGTGlassesEventKind kind;
+@property (nonatomic, readonly, copy) NSString *text;
+@property (nonatomic, readonly) BOOL isError;
+// Input only: set for sensor events.
+@property (nonatomic, readonly) BOOL isSensor;
+@property (nonatomic, readonly) uint32_t eventId;
+@property (nonatomic, readonly) uint32_t taskId;
+// Status only; -1 when unknown.
+@property (nonatomic, readonly) NSInteger battery;
+@end
+
 @class AGTAgent;
 
 NS_SWIFT_NAME(AgentDelegate)
@@ -124,6 +198,10 @@ NS_SWIFT_NAME(AgentDelegate)
 // One line per core trace event (observability).
 - (void)agent:(AGTAgent *)agent didTrace:(NSString *)line
     NS_SWIFT_NAME(agent(_:didTrace:));
+- (void)agent:(AGTAgent *)agent didChangeLink:(AGTLinkStatus *)status
+    NS_SWIFT_NAME(agent(_:didChangeLink:));
+- (void)agent:(AGTAgent *)agent didReceiveGlassesEvent:(AGTGlassesEvent *)event
+    NS_SWIFT_NAME(agent(_:didReceive:));
 @end
 
 NS_SWIFT_NAME(Agent)
@@ -144,6 +222,10 @@ NS_SWIFT_NAME(Agent)
 @property (nonatomic, readonly) BOOL supportsImages;
 // Set when the database could not be opened and tasks are kept in memory.
 @property (nonatomic, readonly, copy, nullable) NSString *storageWarning;
+// Set when the glasses link or discovery could not start.
+@property (nonatomic, readonly, copy, nullable) NSString *linkWarning;
+// Latest glasses link status (Off when the link is disabled).
+@property (nonatomic, readonly) AGTLinkStatus *linkStatus;
 
 - (instancetype)initWithConfiguration:(AGTAgentConfiguration *)configuration NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
@@ -178,6 +260,16 @@ NS_SWIFT_NAME(Agent)
 - (void)updateSensorRules:(AGTSensorRules *)rules NS_SWIFT_NAME(update(sensorRules:));
 
 - (void)resolveApproval:(BOOL)approved;
+
+// Glasses link (configuration.linkEnabled). Text and sensor input for the
+// glasses' own agent, as if spoken to them. NO when not connected.
+- (BOOL)sendTextToGlasses:(NSString *)text NS_SWIFT_NAME(sendToGlasses(_:));
+- (BOOL)sendSensorToGlasses:(AGTSensor)sensor value:(nullable NSString *)value
+    NS_SWIFT_NAME(sendToGlasses(sensor:value:));
+// Pair with the code the glasses show (reconnects at once).
+- (void)pairGlassesWithCode:(NSString *)code NS_SWIFT_NAME(pairGlasses(code:));
+// Drop the pairing with the connected (or last seen) glasses.
+- (void)forgetGlasses;
 // Abandon the in-flight turn (it is answered with an error response).
 - (void)cancelTurn;
 // The active task (first, if any) followed by suspended tasks, newest first.

@@ -40,6 +40,11 @@ include/agent/realtime.hpp        双向实时会话与多模态分片契约
 include/agent/realtime_bridge.hpp 实时 session 到任务/记忆域的应用层桥
 src/realtime_bridge.cpp           实时 turn 路由、记忆写入与工具回传
 include/agent/fixed_text.hpp      固定容量文本类型
+platform/claude/                  Claude Messages 请求/响应映射、模型任务路由（无传输）
+platform/openai/                  OpenAI 兼容 Chat Completions 映射（DeepSeek、通义、Kimi、GLM、Ollama…）
+platform/apple/                   NSURLSession 传输与两种协议的推理引擎、任务路由
+platform/link/                    眼镜（SoC）与手机的局域网链路与 RPC 适配器（见 soc-link.md）
+app/soc_sim.cpp                   眼镜模拟器，与手机互联自检
 tests/core_tests.cpp              Linux 验证适配器上的行为测试
 ```
 

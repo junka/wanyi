@@ -37,17 +37,55 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     endif()
 endif()
 
+# Model API mappings without a transport: Claude Messages and the
+# OpenAI-compatible Chat Completions dialect (DeepSeek, Qwen, Kimi, GLM,
+# Ollama, ...). Apple platforms send them over NSURLSession, Linux over curl.
+add_library(agent_llm
+    platform/claude/claude_messages.cpp
+    platform/claude/claude_router.cpp
+    platform/claude/mini_json.cpp
+    platform/openai/openai_chat.cpp
+)
+target_include_directories(agent_llm PUBLIC platform/claude platform/openai)
+target_link_libraries(agent_llm PUBLIC agent_core)
+target_compile_features(agent_llm PUBLIC cxx_std_17)
+
+# SoC <-> phone link (docs/soc-link.md): POSIX TCP, pairing, RPC adapters,
+# mDNS discovery where dns_sd.h exists (Apple; avahi-compat on Linux).
+find_package(Threads REQUIRED)
+add_library(agent_link
+    platform/link/link_codec.cpp
+    platform/link/link_crypto.cpp
+    platform/link/link_discovery.cpp
+    platform/link/link_endpoint.cpp
+    platform/link/link_rpc.cpp
+    platform/link/pairing_store.cpp
+)
+target_include_directories(agent_link PUBLIC platform/link)
+target_link_libraries(agent_link PUBLIC agent_llm Threads::Threads)
+target_compile_features(agent_link PUBLIC cxx_std_17)
+if(NOT APPLE)
+    find_path(AGENT_DNSSD_INCLUDE dns_sd.h PATH_SUFFIXES avahi-compat-libdns_sd)
+    find_library(AGENT_DNSSD_LIBRARY dns_sd)
+    if(AGENT_DNSSD_INCLUDE AND AGENT_DNSSD_LIBRARY)
+        target_include_directories(agent_link PRIVATE ${AGENT_DNSSD_INCLUDE})
+        target_link_libraries(agent_link PRIVATE ${AGENT_DNSSD_LIBRARY})
+    else()
+        message(STATUS "dns_sd not found; link discovery disabled (manual address only)")
+    endif()
+endif()
+
+foreach(target agent_llm agent_link)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endforeach()
+
 if(AGENT_WITH_CLAUDE)
     find_package(CURL)
     if(CURL_FOUND)
-        add_library(agent_claude
-            platform/claude/claude_inference.cpp
-            platform/claude/claude_messages.cpp
-            platform/claude/claude_router.cpp
-            platform/claude/mini_json.cpp
-        )
-        target_include_directories(agent_claude PUBLIC platform/claude)
-        target_link_libraries(agent_claude PUBLIC agent_core PRIVATE CURL::libcurl)
+        add_library(agent_claude platform/claude/claude_inference.cpp)
+        target_link_libraries(agent_claude PUBLIC agent_llm PRIVATE CURL::libcurl)
         target_compile_features(agent_claude PUBLIC cxx_std_17)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(agent_claude PRIVATE -Wall -Wextra -Wpedantic)
@@ -89,6 +127,10 @@ if(AGENT_BUILD_LINUX_DEMO)
         target_link_libraries(agent_linux_demo PRIVATE agent_sqlite)
         target_compile_definitions(agent_linux_demo PRIVATE AGENT_HAVE_SQLITE=1)
     endif()
+
+    # The glasses side of the link, for self-tests against the phone app.
+    add_executable(wanyi_soc_sim app/soc_sim.cpp)
+    target_link_libraries(wanyi_soc_sim PRIVATE agent_link agent_linux)
 endif()
 
 if(AGENT_BUILD_TESTS)
@@ -96,6 +138,16 @@ if(AGENT_BUILD_TESTS)
     add_executable(agent_core_tests tests/core_tests.cpp)
     target_link_libraries(agent_core_tests PRIVATE agent_linux)
     add_test(NAME agent_core_tests COMMAND agent_core_tests)
+
+    add_executable(openai_chat_tests tests/openai_chat_tests.cpp)
+    target_link_libraries(openai_chat_tests PRIVATE agent_llm)
+    add_test(NAME openai_chat_tests COMMAND openai_chat_tests)
+
+    if(APPLE OR UNIX)
+        add_executable(link_tests tests/link_tests.cpp)
+        target_link_libraries(link_tests PRIVATE agent_link agent_linux)
+        add_test(NAME link_tests COMMAND link_tests)
+    endif()
 
     if(TARGET agent_sqlite AND (APPLE OR UNIX))
         add_executable(sqlite_store_tests tests/sqlite_store_tests.cpp)
@@ -127,16 +179,13 @@ if(AGENT_BUILD_TESTS AND APPLE AND TARGET agent_sqlite)
         ios/Tests/bridge_tests.mm
         ios/AgentBridge/AGTAgent.mm
         platform/apple/apple_claude_inference.mm
-        platform/apple/apple_claude_router.mm
+        platform/apple/apple_model_router.mm
         platform/apple/apple_messages_client.mm
-        platform/claude/claude_messages.cpp
-        platform/claude/claude_router.cpp
-        platform/claude/mini_json.cpp
+        platform/apple/apple_openai_inference.mm
     )
-    target_include_directories(apple_bridge_tests PRIVATE
-        ios/AgentBridge platform/apple platform/claude)
+    target_include_directories(apple_bridge_tests PRIVATE ios/AgentBridge platform/apple)
     target_compile_options(apple_bridge_tests PRIVATE -fobjc-arc)
     target_link_libraries(apple_bridge_tests PRIVATE
-        agent_linux agent_sqlite ${AGENT_SQLITE_TARGET} "-framework Foundation")
+        agent_link agent_linux agent_sqlite ${AGENT_SQLITE_TARGET} "-framework Foundation")
     add_test(NAME apple_bridge_tests COMMAND apple_bridge_tests)
 endif()

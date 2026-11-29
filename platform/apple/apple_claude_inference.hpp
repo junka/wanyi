@@ -39,6 +39,8 @@ public:
 
     // Applies to later submits; set once at startup (prompt cache).
     void set_tools(std::vector<claude::ToolSpec> tools);
+    // Declare each request's own tools (serving the glasses over the link).
+    void set_per_request_tools(bool on);
     // Images attached to an event, looked up on every submit for that event
     // (each tool step resends them). Called on the core thread.
     using ImageLookup = std::function<std::vector<claude::ImageInput>(std::uint32_t event_id)>;

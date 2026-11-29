@@ -2,8 +2,15 @@
 
 #include "agent/agent_core.hpp"
 #include "apple_claude_inference.hpp"
-#include "apple_claude_router.hpp"
+#include "apple_model_router.hpp"
+#include "apple_openai_inference.hpp"
+#include "link_codec.hpp"
+#include "link_crypto.hpp"
+#include "link_discovery.hpp"
+#include "link_endpoint.hpp"
+#include "link_rpc.hpp"
 #include "linux_adapters.hpp"
+#include "pairing_store.hpp"
 #include "sqlite_store.hpp"
 
 #import <TargetConditionals.h>
@@ -103,10 +110,18 @@ static std::uint64_t AGTWallClockMs() {
 - (instancetype)init {
     if ((self = [super init])) {
         _sensorRules = [AGTSensorRules new];
+        _api = AGTModelAPIAnthropic;
+        _providerName = @"Claude";
         _apiKey = @"";
+        _requiresAPIKey = YES;
         _model = @"claude-opus-5-5";
         _routerModel = @"claude-haiku-5-5";
         _baseURL = @"https://api.anthropic.com";
+        _linkHost = @"";
+        _linkPort = agent::link::kDefaultPort;
+        _linkPairCode = @"";
+        _deviceId = @"";
+        _deviceName = @"iPhone";
         _confirmClipboard = YES;
         _memoryTools = YES;
     }
@@ -144,6 +159,60 @@ static std::uint64_t AGTWallClockMs() {
 }
 @end
 
+@implementation AGTLinkStatus
+- (instancetype)initWithStatus:(const agent::link::LinkStatus&)status enabled:(BOOL)enabled {
+    if ((self = [super init])) {
+        using agent::link::LinkState;
+        switch (status.state) {
+            case LinkState::stopped: _state = AGTLinkStateOff; break;
+            case LinkState::listening:
+            case LinkState::idle: _state = enabled ? AGTLinkStateSearching : AGTLinkStateOff; break;
+            case LinkState::connecting:
+            case LinkState::handshaking: _state = AGTLinkStateConnecting; break;
+            case LinkState::pairing_required: _state = AGTLinkStatePairingRequired; break;
+            case LinkState::connected: _state = AGTLinkStateConnected; break;
+            case LinkState::retry_wait: _state = AGTLinkStateRetrying; break;
+        }
+        _peerName = AGTString(status.peer_name.c_str());
+        _host = AGTString(status.host.c_str());
+        _detail = AGTString(status.detail.c_str());
+    }
+    return self;
+}
+
+- (instancetype)initOff {
+    if ((self = [super init])) {
+        _state = AGTLinkStateOff;
+        _peerName = @"";
+        _host = @"";
+        _detail = @"";
+    }
+    return self;
+}
+@end
+
+@implementation AGTGlassesEvent
+- (instancetype)initWithKind:(AGTGlassesEventKind)kind text:(NSString*)text {
+    if ((self = [super init])) {
+        _kind = kind;
+        _text = [text copy];
+        _battery = -1;
+    }
+    return self;
+}
+
+- (void)setEventId:(uint32_t)eventId taskId:(uint32_t)taskId error:(BOOL)error sensor:(BOOL)sensor {
+    _eventId = eventId;
+    _taskId = taskId;
+    _isError = error;
+    _isSensor = sensor;
+}
+
+- (void)setBattery:(NSInteger)battery {
+    _battery = battery;
+}
+@end
+
 @implementation AGTToolCall
 - (instancetype)initWithRequest:(const agent::ToolRequest&)request {
     if ((self = [super init])) {
@@ -152,6 +221,10 @@ static std::uint64_t AGTWallClockMs() {
     }
     return self;
 }
+@end
+
+@interface AGTAgent ()
+- (void)setLinkStatusFromEngine:(AGTLinkStatus*)status;
 @end
 
 namespace {
@@ -469,8 +542,8 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     // hint-driven router (the offline fallback for claude_router), a bytes/4
     // token estimate and an extractive compressor.
     linux_port::StubTaskRouter router;
-    // With an API key a small model routes each message (see start:).
-    std::unique_ptr<apple::AppleClaudeTaskRouter> claude_router;
+    // With a model configured a small model routes each message (start:).
+    std::unique_ptr<apple::AppleModelTaskRouter> claude_router;
     linux_port::ApproxTokenCounter token_counter;
     linux_port::BoundedExtractiveCompressor compressor;
     IOSSensorRules rules;
@@ -478,10 +551,28 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     // Declared before the engine whose lookup reads it.
     ImageAttachmentStore images;
     std::unique_ptr<apple::AppleClaudeInferenceEngine> claude_inference;
+    std::unique_ptr<apple::AppleOpenAIInferenceEngine> openai_inference;
     linux_port::LoopbackNetworkClient network;
     IOSToolExecutor tools;
     linux_port::StaticToolPolicy policy;
     std::unique_ptr<AgentCore> core;
+
+    // Glasses link: the endpoint, mDNS browser, and the backends that answer
+    // the glasses (separate from the core's own so they never compete).
+    bool link_enabled = false;
+    std::string link_fixed_host;
+    std::uint16_t link_port = link::kDefaultPort;
+    std::unique_ptr<link::IPairingStore> pairings;
+    std::unique_ptr<link::LinkEndpoint> link;
+    std::unique_ptr<link::LinkBrowser> browser;
+    std::unique_ptr<IInferenceEngine> serve_engine;
+    std::unique_ptr<ITaskRouter> serve_router;
+    std::function<std::string()> serve_error;
+    std::unique_ptr<link::LinkService> service;
+    link::LinkState last_link_state = link::LinkState::stopped;
+    std::string last_link_detail;
+    std::string last_peer_id;
+    std::atomic<bool> browse_changed{false};
 
     std::thread thread;
     std::mutex mutex;
@@ -591,6 +682,136 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         }
     }
 
+    void deliver_link_status() {
+        if (!link) {
+            return;
+        }
+        const link::LinkStatus status = link->status();
+        if (status.state == last_link_state && status.detail == last_link_detail) {
+            return;
+        }
+        if (last_link_state == link::LinkState::connected &&
+            status.state != link::LinkState::connected && service) {
+            service->reset();
+        }
+        if (!status.peer_id.empty()) {
+            last_peer_id = status.peer_id;
+        }
+        last_link_state = status.state;
+        last_link_detail = status.detail;
+        AGTLinkStatus* object = [[AGTLinkStatus alloc] initWithStatus:status enabled:YES];
+        deliver(^(AGTAgent* agent) {
+            [agent setLinkStatusFromEngine:object];
+            id<AGTAgentDelegate> delegate = agent.delegate;
+            if ([delegate respondsToSelector:@selector(agent:didChangeLink:)]) {
+                [delegate agent:agent didChangeLink:object];
+            }
+        });
+    }
+
+    void deliver_glasses(AGTGlassesEvent* event) {
+        deliver(^(AGTAgent* agent) {
+            id<AGTAgentDelegate> delegate = agent.delegate;
+            if ([delegate respondsToSelector:@selector(agent:didReceiveGlassesEvent:)]) {
+                [delegate agent:agent didReceiveGlassesEvent:event];
+            }
+        });
+    }
+
+    // Notifications from the glasses, for the phone's chat.
+    void on_glasses_message(const link::LinkMessage& message) {
+        link::json::Value value;
+        std::string error;
+        if (!link::json::parse(message.json, value, error)) {
+            return;
+        }
+        if (message.type == "soc_event") {
+            AgentEvent event;
+            const link::json::Value* body = value.get("event");
+            if (body == nullptr || !link::read_event(*body, event)) {
+                return;
+            }
+            NSString* text = AGTString(event.text.c_str());
+            const bool sensor = event.kind == EventKind::sensor;
+            if (sensor) {
+                switch (event.sensor) {
+                    case SensorCode::wake_word: text = @"（唤醒词）"; break;
+                    case SensorCode::gesture: text = @"（手势）"; break;
+                    case SensorCode::threshold:
+                        text = [@"（阈值读数）" stringByAppendingString:text];
+                        break;
+                    case SensorCode::none: break;
+                }
+            }
+            AGTGlassesEvent* object = [[AGTGlassesEvent alloc] initWithKind:AGTGlassesEventInput
+                                                                       text:text];
+            [object setEventId:event.id taskId:0 error:NO sensor:sensor];
+            deliver_glasses(object);
+        } else if (message.type == "soc_response") {
+            AgentResponse response;
+            const link::json::Value* body = value.get("response");
+            if (body == nullptr || !link::read_response(*body, response)) {
+                return;
+            }
+            AGTGlassesEvent* object =
+                [[AGTGlassesEvent alloc] initWithKind:AGTGlassesEventReply
+                                                 text:AGTString(response.text.c_str())];
+            [object setEventId:response.event_id
+                        taskId:response.task_id
+                         error:response.is_error
+                        sensor:NO];
+            deliver_glasses(object);
+        } else if (message.type == "soc_status") {
+            const link::json::Value* state = value.get("state");
+            const link::json::Value* battery = value.get("battery");
+            AGTGlassesEvent* object = [[AGTGlassesEvent alloc]
+                initWithKind:AGTGlassesEventStatus
+                        text:AGTString(state != nullptr ? state->str().c_str() : "")];
+            if (battery != nullptr && battery->kind == link::json::Value::Kind::number) {
+                [object setBattery:static_cast<NSInteger>(battery->number)];
+            }
+            deliver_glasses(object);
+        }
+    }
+
+    // Picks the glasses to connect to when no address is configured: the
+    // ones we paired with, else the first found.
+    void follow_discovery() {
+        if (!browser || !link_fixed_host.empty() || !browse_changed.exchange(false)) {
+            return;
+        }
+        const std::vector<link::DiscoveredDevice> devices = browser->devices();
+        const link::DiscoveredDevice* chosen = nullptr;
+        for (const link::DiscoveredDevice& device : devices) {
+            if (!device.device_id.empty() && !pairings->secret(device.device_id).empty()) {
+                chosen = &device;
+                break;
+            }
+        }
+        if (chosen == nullptr && !devices.empty()) {
+            chosen = &devices.front();
+        }
+        if (chosen != nullptr) {
+            link->set_target(chosen->host, chosen->port);
+        }
+    }
+
+    void pump_link() {
+        if (!link) {
+            return;
+        }
+        follow_discovery();
+        link::LinkMessage message;
+        while (link->receive(message)) {
+            if (service->handle(message)) {
+                continue;
+            }
+            on_glasses_message(message);
+        }
+        service->poll();
+        deliver_link_status();
+    }
+
     void run() {
         for (;;) {
             std::deque<std::function<void()>> pending;
@@ -609,15 +830,22 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             if (stop) {
                 core->cancel_turn();
                 notify_changes();
+                if (service) {
+                    service->reset();
+                }
                 return;
             }
             TickResult result;
             @autoreleasepool {
+                pump_link();
                 result = core->tick(now_ms());
                 notify_changes();
             }
             if (result == TickResult::progress || result == TickResult::error) {
                 continue;
+            }
+            if (service && service->busy()) {
+                result = TickResult::waiting;
             }
             // Idle: sleep until an event or command arrives. Waiting: the
             // Claude engine wakes us when a response lands; the short cap
@@ -636,6 +864,15 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     AGTAgentConfiguration* _configuration;
     std::unique_ptr<AGTEngine> _engine;
     BOOL _running;
+    AGTLinkStatus* _linkStatus;
+}
+
+- (AGTLinkStatus*)linkStatus {
+    return _linkStatus ?: [[AGTLinkStatus alloc] initOff];
+}
+
+- (void)setLinkStatusFromEngine:(AGTLinkStatus*)status {
+    _linkStatus = status;
 }
 
 + (NSUInteger)maxImages {
@@ -692,40 +929,128 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
 
     IInferenceEngine* inference = &engine->stub_inference;
     std::uint32_t wait_timeout_ms = _configuration.waitTimeoutMs;
-    if (_configuration.apiKey.length > 0) {
+    const BOOL openai_api = _configuration.api == AGTModelAPIOpenAICompatible;
+    const BOOL has_model = _configuration.apiKey.length > 0 ||
+                           (openai_api && !_configuration.requiresAPIKey &&
+                            _configuration.baseURL.length > 0);
+    const std::string api_key = (_configuration.apiKey ?: @"").UTF8String;
+    const std::string model = (_configuration.model ?: @"").UTF8String;
+    const std::string base_url = (_configuration.baseURL ?: @"").UTF8String;
+    const std::string router_model = _configuration.routerModel.length > 0
+                                         ? _configuration.routerModel.UTF8String
+                                         : model;
+    // Builds the configured provider's engine and router; called twice when
+    // the glasses link is on (the glasses get their own pair).
+    auto make_engine = [&](bool per_request_tools) -> std::unique_ptr<IInferenceEngine> {
+        if (openai_api) {
+            agent::openai::ChatConfig config;
+            config.api_key = api_key;
+            config.base_url = base_url;
+            config.model = model;
+            config.vision = _configuration.supportsVision;
+            config.per_request_tools = per_request_tools;
+            auto engine_ptr = std::make_unique<agent::apple::AppleOpenAIInferenceEngine>(
+                config, [raw] { raw->signal(); });
+            engine_ptr->set_image_lookup(
+                [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
+            return engine_ptr;
+        }
         agent::claude::ClaudeConfig config;
-        config.api_key = _configuration.apiKey.UTF8String;
-        if (_configuration.model.length > 0) {
-            config.model = _configuration.model.UTF8String;
-        }
-        if (_configuration.baseURL.length > 0) {
-            config.base_url = _configuration.baseURL.UTF8String;
-        }
-        engine->claude_inference = std::make_unique<agent::apple::AppleClaudeInferenceEngine>(
+        config.api_key = api_key;
+        if (!model.empty()) config.model = model;
+        if (!base_url.empty()) config.base_url = base_url;
+        config.per_request_tools = per_request_tools;
+        auto engine_ptr = std::make_unique<agent::apple::AppleClaudeInferenceEngine>(
             config, [raw] { raw->signal(); });
-        agent::claude::RouterConfig router_config;
-        router_config.api_key = config.api_key;
-        router_config.base_url = config.base_url;
-        if (_configuration.routerModel.length > 0) {
-            router_config.model = _configuration.routerModel.UTF8String;
-        }
-        engine->claude_router = std::make_unique<agent::apple::AppleClaudeTaskRouter>(
-            router_config, [raw] { raw->signal(); });
-        engine->claude_inference->set_image_lookup(
+        engine_ptr->set_image_lookup(
             [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
-        inference = engine->claude_inference.get();
-        _supportsImages = YES;
+        return engine_ptr;
+    };
+    auto make_router = [&]() -> std::unique_ptr<agent::apple::AppleModelTaskRouter> {
+        if (openai_api) {
+            agent::openai::RouterChatConfig config;
+            config.api_key = api_key;
+            config.base_url = base_url;
+            config.model = router_model;
+            return std::make_unique<agent::apple::AppleModelTaskRouter>(
+                config, [raw] { raw->signal(); });
+        }
+        agent::claude::RouterConfig config;
+        config.api_key = api_key;
+        if (!base_url.empty()) config.base_url = base_url;
+        if (_configuration.routerModel.length > 0) config.model = router_model;
+        return std::make_unique<agent::apple::AppleModelTaskRouter>(config,
+                                                                    [raw] { raw->signal(); });
+    };
+    NSString* provider = _configuration.providerName.length > 0 ? _configuration.providerName
+                                                                : (openai_api ? @"OpenAI 兼容" : @"Claude");
+    if (has_model) {
+        auto main_engine = make_engine(false);
+        if (openai_api) {
+            engine->openai_inference.reset(
+                static_cast<agent::apple::AppleOpenAIInferenceEngine*>(main_engine.release()));
+            inference = engine->openai_inference.get();
+            _supportsImages = _configuration.supportsVision;
+        } else {
+            engine->claude_inference.reset(
+                static_cast<agent::apple::AppleClaudeInferenceEngine*>(main_engine.release()));
+            inference = engine->claude_inference.get();
+            _supportsImages = YES;
+        }
+        engine->claude_router = make_router();
         if (wait_timeout_ms == 0) {
             wait_timeout_ms = 90000;
         }
-        _backendDescription = [NSString stringWithFormat:@"Claude (%s)", config.model.c_str()];
-        _routerDescription = [NSString stringWithFormat:@"模型路由（%s）", router_config.model.c_str()];
+        _backendDescription = [NSString stringWithFormat:@"%@ (%s)", provider, model.c_str()];
+        _routerDescription = [NSString stringWithFormat:@"模型路由（%s）", router_model.c_str()];
     } else {
         if (wait_timeout_ms == 0) {
             wait_timeout_ms = 2000;
         }
         _backendDescription = @"离线 Stub（未配置 API Key）";
         _routerDescription = @"规则路由（离线）";
+    }
+
+    // Glasses link: the phone serves their routing and inference.
+    if (_configuration.linkEnabled) {
+        if (has_model) {
+            engine->serve_engine = make_engine(true);
+            engine->serve_router = make_router();
+            IInferenceEngine* serving = engine->serve_engine.get();
+            engine->serve_error = [serving, openai_api]() -> std::string {
+                if (openai_api) {
+                    return static_cast<agent::apple::AppleOpenAIInferenceEngine*>(serving)->last_error();
+                }
+                return static_cast<agent::apple::AppleClaudeInferenceEngine*>(serving)->last_error();
+            };
+        } else {
+            engine->serve_engine = std::make_unique<linux_port::StubInferenceEngine>();
+            engine->serve_router = std::make_unique<linux_port::StubTaskRouter>();
+        }
+        if (_configuration.linkStatePath.length > 0) {
+            engine->pairings = std::make_unique<agent::link::FilePairingStore>(
+                _configuration.linkStatePath.fileSystemRepresentation);
+        } else {
+            engine->pairings = std::make_unique<agent::link::MemoryPairingStore>();
+        }
+        agent::link::LinkConfig link_config;
+        link_config.role = agent::link::LinkRole::phone;
+        link_config.device_id = _configuration.deviceId.length > 0
+                                    ? _configuration.deviceId.UTF8String
+                                    : "phone-" + agent::link::random_hex(6);
+        link_config.device_name = (_configuration.deviceName ?: @"iPhone").UTF8String;
+        link_config.host = (_configuration.linkHost ?: @"").UTF8String;
+        link_config.port = _configuration.linkPort != 0 ? _configuration.linkPort
+                                                        : agent::link::kDefaultPort;
+        link_config.pair_code = (_configuration.linkPairCode ?: @"").UTF8String;
+        link_config.pairings = engine->pairings.get();
+        link_config.on_activity = [raw] { raw->signal(); };
+        engine->link_enabled = true;
+        engine->link_fixed_host = link_config.host;
+        engine->link_port = link_config.port;
+        engine->link = std::make_unique<agent::link::LinkEndpoint>(link_config);
+        engine->service = std::make_unique<agent::link::LinkService>(
+            *engine->link, *engine->serve_router, *engine->serve_engine, engine->serve_error);
     }
 
     engine->rules.configure(MakeSensorRuleConfig(_configuration.sensorRules));
@@ -754,18 +1079,42 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     engine->core->set_tracer(engine.get());
     engine->core->set_memory_tools(_configuration.memoryTools);
 
-    if (engine->claude_inference) {
+    if (engine->claude_inference || engine->openai_inference) {
         agent::ToolCatalog catalog;
         if (!engine->core->model_tool_catalog(catalog)) {
             if (error) *error = AGTMakeError(AGTAgentErrorStartup, @"无法读取工具目录");
             return NO;
         }
-        engine->claude_inference->set_tools(agent::claude::tools_from_catalog(catalog));
+        if (engine->claude_inference) {
+            engine->claude_inference->set_tools(agent::claude::tools_from_catalog(catalog));
+        } else {
+            engine->openai_inference->set_tools(agent::claude::tools_from_catalog(catalog));
+        }
     }
     // The thread is not running yet, so this call is the core's only user.
     if (!engine->core->restore_active_task()) {
         if (error) *error = AGTMakeError(AGTAgentErrorStartup, @"无法恢复上次的活动任务");
         return NO;
+    }
+
+    if (engine->link) {
+        std::string link_error;
+        if (!engine->link->start(link_error)) {
+            _linkWarning = AGTString(link_error.c_str());
+            engine->service.reset();
+            engine->link.reset();
+        } else if (engine->link_fixed_host.empty()) {
+            engine->browser = std::make_unique<agent::link::LinkBrowser>();
+            if (!engine->browser->start(
+                    [raw] {
+                        raw->browse_changed = true;
+                        raw->signal();
+                    },
+                    link_error)) {
+                _linkWarning = AGTString(link_error.c_str());
+                engine->browser.reset();
+            }
+        }
     }
 
     _engine = std::move(engine);
@@ -787,7 +1136,14 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     if (_engine->thread.joinable()) {
         _engine->thread.join();
     }
+    if (_engine->browser) {
+        _engine->browser->stop();
+    }
+    if (_engine->link) {
+        _engine->link->stop();
+    }
     _engine.reset();
+    _linkStatus = nil;
 }
 
 - (uint32_t)enqueue:(agent::AgentEvent&)event error:(NSError**)error {
@@ -929,6 +1285,41 @@ static const char* AGTImageMediaType(NSData* data) {
     if (!_running) return;
     AGTEngine* engine = _engine.get();
     engine->post([engine, approved] { engine->core->resolve_approval(approved); });
+}
+
+- (BOOL)sendTextToGlasses:(NSString*)text {
+    if (!_running || !_engine->link) return NO;
+    NSString* trimmed =
+        [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    const char* utf8 = trimmed.UTF8String;
+    if (utf8 == nullptr || *utf8 == '\0' || std::strlen(utf8) > AGTAgent.maxMessageBytes) {
+        return NO;
+    }
+    return _engine->link->send(agent::link::soc_input_frame("text", utf8));
+}
+
+- (BOOL)sendSensorToGlasses:(AGTSensor)sensor value:(NSString*)value {
+    if (!_running || !_engine->link) return NO;
+    const char* kind = sensor == AGTSensorWakeWord  ? "wake_word"
+                       : sensor == AGTSensorGesture ? "gesture"
+                                                    : "threshold";
+    return _engine->link->send(agent::link::soc_input_frame(kind, (value ?: @"").UTF8String));
+}
+
+- (void)pairGlassesWithCode:(NSString*)code {
+    if (!_running || !_engine->link) return;
+    NSString* digits =
+        [code stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    _engine->link->set_pair_code(digits.UTF8String);
+}
+
+- (void)forgetGlasses {
+    if (!_running || !_engine->link) return;
+    AGTEngine* engine = _engine.get();
+    engine->post([engine] {
+        const std::string peer = engine->link->status().peer_id;
+        engine->link->forget(peer.empty() ? engine->last_peer_id : peer);
+    });
 }
 
 - (void)cancelTurn {

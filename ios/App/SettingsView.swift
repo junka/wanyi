@@ -5,30 +5,68 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: AgentSettings
     @Environment(\.dismiss) private var dismiss
 
-    @State private var apiKey = ""
-    @State private var model = ""
-    @State private var baseURL = ""
+    @State private var providerId = "claude"
+    @State private var drafts: [String: ProviderProfile] = [:]
     @State private var confirmClipboard = true
     @State private var memoryTools = true
+
+    private var preset: ProviderPreset { ProviderPreset.find(providerId) }
+    private var draft: Binding<ProviderProfile> {
+        Binding(get: { drafts[providerId] ?? settings.profiles[providerId]! },
+                set: { drafts[providerId] = $0 })
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    SecureField("sk-ant-…", text: $apiKey)
+                    Picker("厂商", selection: $providerId) {
+                        ForEach(ProviderPreset.all) { Text($0.name).tag($0.id) }
+                    }
+                    SecureField(preset.keyHint, text: draft.apiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("模型", text: $model)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("API 地址", text: $baseURL)
+                    LabeledContent("模型") {
+                        TextField(preset.model.isEmpty ? "模型名" : preset.model, text: draft.model)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("路由模型") {
+                        TextField("同上", text: draft.routerModel)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    TextField("API 地址", text: draft.baseURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if preset.api == .openAICompatible {
+                        Toggle("模型支持图片", isOn: draft.vision)
+                    }
+                    if !preset.baseURL.isEmpty && draft.wrappedValue.baseURL != preset.baseURL {
+                        Button("恢复默认地址") { draft.wrappedValue.baseURL = preset.baseURL }
+                    }
                 } header: {
-                    Text("Claude")
+                    Text("模型")
                 } footer: {
-                    Text("API Key 仅保存在本机钥匙串。留空则使用离线 Stub 后端（输入 “tool:文字” 可测试工具调用）。任务归属：\(session.router)。")
+                    Text("\(preset.note) Key 仅保存在本机钥匙串，每个厂商各存一份。没配 Key 时用离线 Stub 后端（输入 “tool:文字” 可测试工具调用）。路由模型判断每条消息归哪个任务，建议用便宜的小模型。当前任务归属：\(session.router)。")
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+                Section {
+                    NavigationLink {
+                        GlassesSettingsView()
+                    } label: {
+                        HStack {
+                            Label("AI 眼镜", systemImage: "eyeglasses")
+                            Spacer()
+                            Text(session.link?.state.label ?? "未开启")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("设备连接")
+                } footer: {
+                    Text("眼镜在本机局域网内与手机配对，眼镜上的任务路由和大模型请求由手机代为完成。")
                 }
 
                 Section {
@@ -68,9 +106,8 @@ struct SettingsView: View {
                 }
             }
             .onAppear {
-                apiKey = settings.apiKey
-                model = settings.model
-                baseURL = settings.baseURL
+                providerId = settings.providerId
+                drafts = settings.profiles
                 confirmClipboard = settings.confirmClipboard
                 memoryTools = settings.memoryTools
             }
@@ -78,12 +115,21 @@ struct SettingsView: View {
     }
 
     private func save() {
-        let changed = apiKey != settings.apiKey || model != settings.model ||
-            baseURL != settings.baseURL || confirmClipboard != settings.confirmClipboard ||
-            memoryTools != settings.memoryTools
-        settings.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var changed = providerId != settings.providerId ||
+            confirmClipboard != settings.confirmClipboard || memoryTools != settings.memoryTools
+        for (id, profile) in drafts {
+            let clean = ProviderProfile(
+                apiKey: profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                model: profile.model.trimmingCharacters(in: .whitespacesAndNewlines),
+                routerModel: profile.routerModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                baseURL: profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                vision: profile.vision)
+            if clean != settings.profiles[id] {
+                settings.setProfile(clean, for: id)
+                changed = changed || id == providerId
+            }
+        }
+        settings.providerId = providerId
         settings.confirmClipboard = confirmClipboard
         settings.memoryTools = memoryTools
         // The core reads its configuration at start; rebuild it on change.

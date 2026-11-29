@@ -16,7 +16,10 @@ struct AppleClaudeInferenceEngine::Impl {
 
     Impl(claude::ClaudeConfig cfg, std::function<void()> on_ready)
         : config(std::move(cfg)),
-          client(config.api_key, config.base_url, config.http_timeout_ms, std::move(on_ready)) {}
+          client(HttpEndpoint::claude(config.api_key, config.base_url,
+                                      config.refusal_fallback ? claude::kRefusalFallbackBeta
+                                                              : nullptr),
+                 config.http_timeout_ms, std::move(on_ready)) {}
 };
 
 AppleClaudeInferenceEngine::AppleClaudeInferenceEngine(claude::ClaudeConfig config,
@@ -33,10 +36,14 @@ void AppleClaudeInferenceEngine::set_tools(std::vector<claude::ToolSpec> tools) 
     impl_->config.tools = std::move(tools);
 }
 
+void AppleClaudeInferenceEngine::set_per_request_tools(bool on) {
+    impl_->config.per_request_tools = on;
+}
+
 bool AppleClaudeInferenceEngine::submit(const InferenceRequest& request,
                                         RequestId& id) noexcept {
     Impl& impl = *impl_;
-    if (!impl.client.has_api_key()) {
+    if (!impl.client.usable()) {
         last_error_ = "missing API key";
         return false;
     }
@@ -50,9 +57,7 @@ bool AppleClaudeInferenceEngine::submit(const InferenceRequest& request,
         images = impl.images(request.event.id);
     }
     const std::string body = claude::build_request_body(impl.config, request, turns, images);
-    return impl.client.submit(body,
-                              impl.config.refusal_fallback ? claude::kRefusalFallbackBeta : nullptr,
-                              id, last_error_);
+    return impl.client.submit(body, id, last_error_);
 }
 
 PollStatus AppleClaudeInferenceEngine::poll(RequestId id, AgentDecision& decision) noexcept {

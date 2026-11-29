@@ -1,0 +1,156 @@
+# 测试命令手册
+
+开发中实际用到的测试命令，按“主机测试 → 真机构建安装 → 眼镜链路互联自检”的顺序排列。所有命令都在仓库根目录执行。
+
+## 1. 主机测试
+
+三套预设，提交前都应通过：
+
+```bash
+# dev：Debug + ASan/UBSan，全部 adapter
+cmake --preset dev && cmake --build --preset dev && ctest --test-dir build --output-on-failure
+
+# strict：Release + -Werror（每次提交的门槛）
+cmake --preset strict && cmake --build --preset strict && ctest --test-dir build-strict --output-on-failure
+
+# core-only：不依赖 libcurl / SQLite 的最小构建
+cmake --preset core-only && cmake --build --preset core-only && ctest --test-dir build-core --output-on-failure
+```
+
+单独跑某个测试：
+
+```bash
+ctest --test-dir build -R link_tests --output-on-failure   # 眼镜链路
+ctest --test-dir build -R openai_chat --output-on-failure  # OpenAI 兼容映射
+ctest --test-dir build -R apple_bridge --output-on-failure # iOS 桥接层（仅 macOS）
+./build/link_tests                                         # 也可以直接运行可执行文件
+```
+
+| 测试 | 覆盖内容 |
+| --- | --- |
+| `agent_core_tests` | 核心状态机、任务栈、记忆、工具循环 |
+| `sqlite_store_tests` | SQLite 持久化（fork 持久性用例偶发失败，与改动无关，可用 `-E sqlite_store_tests` 排除后单独重跑确认） |
+| `claude_adapter_tests` | Claude 请求/响应映射、curl 引擎对本地 HTTP |
+| `openai_chat_tests` | OpenAI 兼容请求体、图片、工具步骤、响应解析、JSON 模式路由 |
+| `link_tests` | SHA-256/HMAC 向量、编解码、配对/重连/取消配对、眼镜核心经回环 TCP 完成路由+推理+工具往返、离线回复 |
+| `apple_bridge_tests` | `AGTAgent` 全链路、NSURLSession 引擎、DeepSeek 兼容接口、眼镜链路配对与代推理 |
+| `claude_e2e` | 真实 Claude API，默认跳过；`AGENT_E2E=1 ANTHROPIC_API_KEY=… ctest --test-dir build -L e2e` |
+
+## 2. iOS 真机构建与安装
+
+先设置自己的账号信息（不要把这些值和密钥文件提交进仓库）：
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+TEAM_ID=<开发团队 ID>
+ASC_KEY_ID=<App Store Connect API Key ID>
+ASC_ISSUER_ID=<Issuer ID>
+ASC_KEY_PATH=~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+DEVICE_UDID=<xcodebuild 用的设备 UDID>      # xcrun xctrace list devices
+DEVICE_ID=<devicectl 用的设备 Identifier>   # xcrun devicectl list devices
+BUNDLE_ID=com.wanyi.agent
+```
+
+```bash
+# 新增/删除源文件后重新生成工程（保留已有缓存配置）
+cmake -S ios -B build-ios
+
+# 编译并签名（-allowProvisioningUpdates 自动更新描述文件）
+xcodebuild -project build-ios/WanyiAgent.xcodeproj -scheme WanyiAgent -configuration Debug \
+  -destination id=$DEVICE_UDID -derivedDataPath build-ios-dev \
+  -allowProvisioningUpdates -authenticationKeyID $ASC_KEY_ID \
+  -authenticationKeyIssuerID $ASC_ISSUER_ID -authenticationKeyPath $ASC_KEY_PATH \
+  DEVELOPMENT_TEAM=$TEAM_ID build
+
+# 安装
+xcrun devicectl device install app --device $DEVICE_ID build-ios/Debug-iphoneos/WanyiAgent.app
+
+# 启动（手机锁屏时会报 FBSOpenApplicationErrorDomain Locked，解锁后重试）
+xcrun devicectl device process launch --terminate-existing --device $DEVICE_ID $BUNDLE_ID
+
+# 启动并抓取控制台输出 N 秒（macOS 没有 timeout 命令，用 perl alarm）
+perl -e 'alarm 60; exec @ARGV' xcrun devicectl device process launch --console \
+  --terminate-existing --device $DEVICE_ID $BUNDLE_ID > console.log 2>&1
+```
+
+启动参数会进入 UserDefaults 参数域，优先于 App 里保存的设置，可用来免点界面地测试（`--` 之后是传给 App 的参数）：
+
+```bash
+xcrun devicectl device process launch --terminate-existing --device $DEVICE_ID $BUNDLE_ID \
+  -- -linkEnabled YES -linkHost "" -linkPairCode 135790
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `-linkEnabled YES` | 开启眼镜链路 |
+| `-linkHost ""` / `-linkHost 192.168.x.x` | 留空走 mDNS 自动发现，或指定地址 |
+| `-linkPort 47100` | 眼镜端口 |
+| `-linkPairCode 135790` | 本次启动用的一次性配对码 |
+
+## 3. 眼镜链路互联自检
+
+手机和 Mac 需在同一局域网；首次连接时手机会弹“本地网络”权限，需要点允许。
+
+```bash
+ipconfig getifaddr en0                                   # Mac 的局域网地址（手填地址时用）
+/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate   # 防火墙开着可能挡住 47100
+```
+
+### 交互式
+
+```bash
+./build/wanyi_soc_sim --pair-code 135790
+```
+
+模拟器里直接输入文字＝对眼镜说话；`/wake`、`/gesture`、`/threshold 42` 模拟传感器；`/status` 查看链路；`/unpair` 清除配对；`/quit` 退出。手机上：设置 → AI 眼镜 → 打开开关（地址留空）→ 输入配对码。
+
+其他选项：`--port N`、`--name 名称`、`--state 目录`（设备 id 和配对密钥，默认 `.wanyi-soc`）、`--no-mdns`、`--trace`、`--exit-after 秒`。
+
+### 自动化（不碰手机界面）
+
+```bash
+# 1. 用全新的状态目录启动模拟器；--say 在手机连上后依次输入
+rm -rf /tmp/soc-state
+./build/wanyi_soc_sim --state /tmp/soc-state --pair-code 135790 \
+  --say "你好眼镜" --say /wake --say "tool:眼镜工具测试" > /tmp/soc.log 2>&1 &
+
+# 2. 确认 mDNS 广播（Ctrl-C 结束）
+dns-sd -B _wanyi._tcp local.
+
+# 3. 安装并带参数启动 App（见第 2 节），然后看模拟器日志
+sleep 10; cat /tmp/soc.log
+```
+
+期望日志：
+
+```text
+[链路] 已连接手机：iPhone（phone-…）
+[眼镜麦克风] 你好眼镜
+[眼镜屏幕] Linux demo: 你好眼镜        ← 手机代推理（手机未配 Key 时是离线 Stub 的回复）
+[眼镜麦克风] （唤醒词）
+[眼镜屏幕] 我在，请说                  ← 眼镜本地规则
+[眼镜麦克风] tool:眼镜工具测试
+[眼镜屏幕] tool: 眼镜工具测试          ← 模型调用、眼镜执行工具、结果回传
+```
+
+### 重连与运行中输入
+
+```bash
+# 凭保存的密钥重连：不带配对码重启 App，日志应再次出现“已连接手机”
+xcrun devicectl device process launch --terminate-existing --device $DEVICE_ID $BUNDLE_ID \
+  -- -linkEnabled YES -linkHost ""
+cut -f1,3 /tmp/soc-state/pairings          # 眼镜侧保存的已配对手机
+
+# 眼镜重启后手机自动重连；用 FIFO 作 stdin，便于脚本继续往模拟器输入
+pkill -f wanyi_soc_sim
+rm -f /tmp/soc.in && mkfifo /tmp/soc.in
+sleep 100000 > /tmp/soc.in &               # 保持 FIFO 写端打开
+./build/wanyi_soc_sim --state /tmp/soc-state --pair-code 135790 < /tmp/soc.in > /tmp/soc2.log 2>&1 &
+sleep 10; cat /tmp/soc2.log                # 几秒内应出现“已连接手机”
+
+printf '帮我记一下明天九点开会\n/threshold 42\n/gesture\n/status\n' > /tmp/soc.in
+sleep 4; tail /tmp/soc2.log
+
+# 清理
+pkill -f wanyi_soc_sim; pkill -f "sleep 100000"
+```

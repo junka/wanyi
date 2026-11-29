@@ -8,7 +8,7 @@ namespace agent::claude {
 namespace {
 
 // Text holds kTextCapacity - 1 bytes; the prompt asks for well under that.
-constexpr const char* kSystemPrompt =
+constexpr const char* kAgentSystemPrompt =
     "You are the assistant of an on-device agent. The device shows your reply "
     "verbatim on a small screen with a hard limit of 180 bytes of UTF-8, so "
     "answer in one or two short plain-text sentences (at most about 50 Chinese "
@@ -48,6 +48,43 @@ std::size_t utf8_prefix(const std::string& text, std::size_t limit) {
 
 }  // namespace
 
+const char* agent_system_prompt() { return kAgentSystemPrompt; }
+
+std::string build_user_content(const InferenceRequest& request) {
+    std::string content;
+    const TaskSnapshot& task = request.task;
+    append_section(content, "Task", task.title.c_str(), task.title.size());
+    const MemoryContext& memory = request.memory;
+    append_section(content, "Task summary", memory.summary.c_str(),
+                   memory.summary.size());
+    append_section(content, "Protected facts", memory.protected_facts.c_str(),
+                   memory.protected_facts.size());
+    append_section(content, "Recent turns", memory.recent.c_str(),
+                   memory.recent.size());
+    append_section(content, "Retrieved archive", memory.archive.c_str(),
+                   memory.archive.size());
+    content += "User: ";
+    content.append(request.event.text.c_str(), request.event.text.size());
+    return content;
+}
+
+bool assign_reply(const std::string& reply, AgentDecision& decision, std::string& error) {
+    std::string text = reply;
+    decision = AgentDecision{};
+    decision.kind = DecisionKind::reply;
+    const std::size_t limit = decision.text.capacity();
+    if (text.size() > limit) {
+        const std::size_t keep = utf8_prefix(text, limit - std::strlen(kEllipsis));
+        text.resize(keep);
+        text += kEllipsis;
+    }
+    if (!decision.text.assign(text.c_str(), text.size())) {
+        error = "reply does not fit Text";
+        return false;
+    }
+    return true;
+}
+
 std::vector<ToolSpec> tools_from_catalog(const ToolCatalog& catalog) {
     std::vector<ToolSpec> tools;
     for (std::size_t i = 0; i < catalog.count && i < catalog.items.size(); ++i) {
@@ -74,7 +111,7 @@ std::string build_request_body(const ClaudeConfig& config,
         body += ",\"fallbacks\":\"default\"";
     }
     body += ",\"system\":";
-    json::append_string(body, kSystemPrompt);
+    json::append_string(body, kAgentSystemPrompt);
 
     const std::vector<ToolSpec> tools =
         config.per_request_tools ? tools_from_catalog(request.tools) : config.tools;
@@ -101,20 +138,7 @@ std::string build_request_body(const ClaudeConfig& config,
 
     // Volatile per-turn context goes in the user message so the system prompt
     // and tools stay a stable prefix.
-    std::string content;
-    const TaskSnapshot& task = request.task;
-    append_section(content, "Task", task.title.c_str(), task.title.size());
-    const MemoryContext& memory = request.memory;
-    append_section(content, "Task summary", memory.summary.c_str(),
-                   memory.summary.size());
-    append_section(content, "Protected facts", memory.protected_facts.c_str(),
-                   memory.protected_facts.size());
-    append_section(content, "Recent turns", memory.recent.c_str(),
-                   memory.recent.size());
-    append_section(content, "Retrieved archive", memory.archive.c_str(),
-                   memory.archive.size());
-    content += "User: ";
-    content.append(request.event.text.c_str(), request.event.text.size());
+    const std::string content = build_user_content(request);
 
     // The first user message is rebuilt identically on every step of a turn,
     // so the history only ever grows by appending.
@@ -243,19 +267,7 @@ bool parse_response(long http_status,
         error = "empty reply (stop_reason " + stop_reason + ")";
         return false;
     }
-    decision = AgentDecision{};
-    decision.kind = DecisionKind::reply;
-    const std::size_t limit = decision.text.capacity();
-    if (text.size() > limit) {
-        const std::size_t keep = utf8_prefix(text, limit - std::strlen(kEllipsis));
-        text.resize(keep);
-        text += kEllipsis;
-    }
-    if (!decision.text.assign(text.c_str(), text.size())) {
-        error = "reply does not fit Text";
-        return false;
-    }
-    return true;
+    return assign_reply(text, decision, error);
 }
 
 std::uint32_t RecordedTurnStore::put(RecordedToolTurn turn) {

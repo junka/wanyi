@@ -24,6 +24,8 @@ struct ChatMessage: Identifiable, Equatable {
     var taskSwitch: TaskSwitch?
     /// Voice messages hide their transcript until asked.
     var showTranscript = false
+    /// Heard or shown by the linked glasses rather than this phone's agent.
+    var fromGlasses = false
 }
 
 /// Owns the core (through the Objective-C++ bridge) and turns its callbacks
@@ -37,6 +39,9 @@ final class AgentSession: NSObject, ObservableObject {
     @Published private(set) var traceLines: [String] = []
     @Published private(set) var backend = ""
     @Published private(set) var router = ""
+    /// Glasses link (nil while the link is off).
+    @Published private(set) var link: LinkStatus?
+    @Published private(set) var glassesBattery: Int?
     /// The task the last reply belonged to, to notice the router switching.
     private var currentTaskId: UInt32 = 0
     /// Where the next message goes: the router decides, a new task, or a
@@ -66,13 +71,28 @@ final class AgentSession: NSObject, ObservableObject {
     func restart() {
         agent?.stop()
         agent = nil
+        link = nil
         pendingApproval = nil
         state = .idle
 
         let config = AgentConfiguration()
-        config.apiKey = settings.apiKey
-        config.model = settings.model
-        config.baseURL = settings.baseURL
+        let provider = settings.provider
+        let profile = settings.profile
+        config.api = provider.api
+        config.providerName = provider.name
+        config.apiKey = profile.apiKey
+        config.requiresAPIKey = provider.requiresKey
+        config.model = profile.model
+        config.routerModel = profile.routerModel
+        config.baseURL = profile.baseURL
+        config.supportsVision = profile.vision
+        config.linkEnabled = settings.linkEnabled
+        config.linkHost = settings.linkHost
+        config.linkPort = UInt16(clamping: settings.linkPort)
+        config.linkPairCode = settings.launchPairCode
+        config.linkStatePath = AgentSettings.linkStateURL?.path
+        config.deviceId = settings.deviceId
+        config.deviceName = UIDevice.current.name
         config.databasePath = Self.databaseURL()?.path
         config.confirmClipboard = settings.confirmClipboard
         config.memoryTools = settings.memoryTools
@@ -88,6 +108,11 @@ final class AgentSession: NSObject, ObservableObject {
             append(.init(role: .system, text: "已连接：\(agent.backendDescription)"))
             if let warning = agent.storageWarning {
                 append(.init(role: .error, text: warning))
+            }
+            link = settings.linkEnabled ? agent.linkStatus : nil
+            glassesBattery = nil
+            if let warning = agent.linkWarning {
+                append(.init(role: .error, text: "眼镜连接：\(warning)"))
             }
             refreshTasks()
         } catch {
@@ -119,7 +144,7 @@ final class AgentSession: NSObject, ObservableObject {
             let eventId = try agent.send(text, images: jpegs.isEmpty ? nil : jpegs, options: options)
             append(.init(role: .user, text: text, eventId: eventId, pending: true, images: images))
             if !images.isEmpty && !agent.supportsImages {
-                append(.init(role: .system, text: "离线 Stub 看不到图片，配置 API Key 后由 Claude 识图"))
+                append(.init(role: .system, text: "当前模型看不到图片（离线 Stub 或未开启识图的模型）"))
             }
             // A route choice applies to one message; later ones continue it.
             route = .automatic
@@ -151,6 +176,36 @@ final class AgentSession: NSObject, ObservableObject {
             append(.init(role: .error, text: error.localizedDescription))
             return 0
         }
+    }
+
+    // MARK: Glasses
+
+    var glassesConnected: Bool { link?.state == .connected }
+
+    /// Text for the glasses' own agent, as if spoken to them.
+    @discardableResult
+    func sendToGlasses(_ text: String) -> Bool {
+        guard let agent else { return false }
+        guard agent.sendToGlasses(text) else {
+            append(.init(role: .error, text: "眼镜未连接，消息没有发出"))
+            return false
+        }
+        return true
+    }
+
+    func sendSensorToGlasses(_ sensor: AgentSensor) {
+        guard let agent, agent.sendToGlasses(sensor: sensor, value: nil) else {
+            append(.init(role: .error, text: "眼镜未连接"))
+            return
+        }
+    }
+
+    func pairGlasses(code: String) {
+        agent?.pairGlasses(code: code)
+    }
+
+    func forgetGlasses() {
+        agent?.forgetGlasses()
     }
 
     // MARK: Sensor triggers
@@ -369,6 +424,41 @@ extension AgentSession: AgentDelegate {
         MainActor.assumeIsolated {
             pendingApproval = call
             onApprovalRequest?(call)
+        }
+    }
+
+    nonisolated func agent(_ agent: Agent, didChangeLink status: LinkStatus) {
+        MainActor.assumeIsolated {
+            let was = link?.state
+            link = status
+            guard was != status.state else { return }
+            switch status.state {
+            case .connected:
+                append(.init(role: .system, text: "已连接眼镜：\(status.peerName)"))
+            case .pairingRequired where was != nil:
+                append(.init(role: .system, text: "眼镜需要配对：\(status.detail)"))
+            default:
+                if was == .connected {
+                    append(.init(role: .system, text: "眼镜已断开：\(status.detail)"))
+                    glassesBattery = nil
+                }
+            }
+        }
+    }
+
+    nonisolated func agent(_ agent: Agent, didReceive event: GlassesEvent) {
+        MainActor.assumeIsolated {
+            switch event.kind {
+            case .input:
+                append(.init(role: .user, text: event.text, eventId: event.eventId, fromGlasses: true))
+            case .reply:
+                append(.init(role: event.isError ? .error : .agent, text: event.text,
+                             taskId: event.taskId, eventId: event.eventId, fromGlasses: true))
+            case .status:
+                if event.battery >= 0 { glassesBattery = event.battery }
+            @unknown default:
+                break
+            }
         }
     }
 

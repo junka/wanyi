@@ -12,6 +12,9 @@ struct ChatView: View {
     @State private var showSettings = false
     @State private var showTrace = false
     @State private var showCall = false
+    @State private var showGlasses = false
+    /// The next typed message goes to the glasses' agent instead.
+    @State private var toGlasses = false
     @State private var attachments: [UIImage] = []
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
@@ -50,6 +53,9 @@ struct ChatView: View {
             .sheet(isPresented: $showTasks) { TasksView() }
             .sheet(isPresented: $showSettings) { SettingsView() }
             .sheet(isPresented: $showTrace) { TraceView() }
+            .sheet(isPresented: $showGlasses) {
+                NavigationStack { GlassesSettingsView() }
+            }
             .fullScreenCover(isPresented: $showCall) { VoiceCallView() }
             .onChange(of: showCall) { _, presenting in
                 if presenting {
@@ -106,12 +112,16 @@ struct ChatView: View {
                 Menu {
                     Toggle("记为重要事实", isOn: $important)
                     Toggle("检索归档", isOn: $searchArchive)
+                    if session.link != nil {
+                        Toggle("发给眼镜", systemImage: "eyeglasses", isOn: $toGlasses)
+                            .disabled(!session.glassesConnected)
+                    }
                     Button("照片", systemImage: "photo.on.rectangle") { showPhotoPicker = true }
-                        .disabled(!canAttach)
+                        .disabled(!canAttach || toGlasses)
                     Button("拍照", systemImage: "camera") { showCamera = true }
-                        .disabled(!canAttach || !CameraPicker.isAvailable)
+                        .disabled(!canAttach || toGlasses || !CameraPicker.isAvailable)
                 } label: {
-                    Image(systemName: important || searchArchive ? "plus.circle.fill" : "plus.circle")
+                    Image(systemName: important || searchArchive || toGlasses ? "plus.circle.fill" : "plus.circle")
                         .font(.title2)
                 }
                 Button {
@@ -146,6 +156,7 @@ struct ChatView: View {
                         .foregroundStyle(.orange)
                         .lineLimit(2)
                 }
+                if toGlasses { Label("发给眼镜", systemImage: "eyeglasses") }
                 if important { Label("重要", systemImage: "star.fill") }
                 if searchArchive { Label("检索归档", systemImage: "archivebox") }
                 Spacer()
@@ -209,6 +220,12 @@ struct ChatView: View {
             }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
+            if let link = session.link {
+                Button { showGlasses = true } label: {
+                    Image(systemName: "eyeglasses").foregroundStyle(link.state.symbolColor)
+                }
+                .accessibilityLabel("AI 眼镜：\(link.state.label)")
+            }
             Button { showCall = true } label: { Image(systemName: "phone") }
                 .accessibilityLabel("语音通话")
             if wakeListener.status == .listening {
@@ -287,6 +304,15 @@ struct ChatView: View {
 
     private func send() {
         guard draftBytes > 0, !draftTooLong else { return }
+        if toGlasses {
+            guard attachments.isEmpty else {
+                return  // The link carries text only.
+            }
+            if session.sendToGlasses(draft) {
+                draft = ""
+            }
+            return
+        }
         if session.send(draft, images: attachments, important: important,
                         searchArchive: searchArchive) != 0 {
             draft = ""
@@ -301,6 +327,15 @@ private struct MessageRow: View {
     let message: ChatMessage
 
     var body: some View {
+        if message.fromGlasses {
+            GlassesMessageRow(message: message)
+        } else {
+            row
+        }
+    }
+
+    @ViewBuilder
+    private var row: some View {
         switch message.role {
         case .system where message.taskSwitch != nil:
             TaskSwitchRow(change: message.taskSwitch!)
@@ -495,5 +530,33 @@ private struct TaskSwitchRow: View {
                 }
             }
             .accessibilityHint("长按可纠正下一条消息归属的任务")
+    }
+}
+
+/// A line of the glasses' own conversation, mirrored over the link.
+private struct GlassesMessageRow: View {
+    let message: ChatMessage
+
+    var body: some View {
+        let heard = message.role == .user
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: heard ? "ear" : "eyeglasses")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 8)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(heard ? "眼镜听到" : "眼镜显示")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(message.text)
+                    .textSelection(.enabled)
+                    .foregroundStyle(message.role == .error ? .red : .primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(heard ? Color.teal.opacity(0.15) : Color.indigo.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 14))
+            }
+            Spacer(minLength: 40)
+        }
     }
 }

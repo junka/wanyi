@@ -38,9 +38,17 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/claude/claude_messages.cpp
     ${AGENT_ROOT}/platform/claude/claude_router.cpp
     ${AGENT_ROOT}/platform/claude/mini_json.cpp
+    ${AGENT_ROOT}/platform/openai/openai_chat.cpp
+    ${AGENT_ROOT}/platform/link/link_codec.cpp
+    ${AGENT_ROOT}/platform/link/link_crypto.cpp
+    ${AGENT_ROOT}/platform/link/link_discovery.cpp
+    ${AGENT_ROOT}/platform/link/link_endpoint.cpp
+    ${AGENT_ROOT}/platform/link/link_rpc.cpp
+    ${AGENT_ROOT}/platform/link/pairing_store.cpp
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
-    ${AGENT_ROOT}/platform/apple/apple_claude_router.mm
+    ${AGENT_ROOT}/platform/apple/apple_model_router.mm
     ${AGENT_ROOT}/platform/apple/apple_messages_client.mm
+    ${AGENT_ROOT}/platform/apple/apple_openai_inference.mm
     AgentBridge/AGTAgent.mm
 )
 target_include_directories(agent_ios PUBLIC
@@ -48,6 +56,8 @@ target_include_directories(agent_ios PUBLIC
     ${AGENT_ROOT}/platform/linux
     ${AGENT_ROOT}/platform/sqlite
     ${AGENT_ROOT}/platform/claude
+    ${AGENT_ROOT}/platform/openai
+    ${AGENT_ROOT}/platform/link
     ${AGENT_ROOT}/platform/apple
     AgentBridge
 )
@@ -67,6 +77,7 @@ set(APP_SOURCES
     App/ChatView.swift
     App/TasksView.swift
     App/SettingsView.swift
+    App/GlassesSettingsView.swift
     App/SensorSettingsView.swift
     App/SensorTriggers.swift
     App/Speech.swift

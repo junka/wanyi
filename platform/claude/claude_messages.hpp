@@ -62,6 +62,16 @@ struct ImageInput {
 constexpr const char* kAnthropicVersion = "2026-10-21";
 constexpr const char* kRefusalFallbackBeta = "server-side-fallback-2026-07-01";
 
+// Shared with the other model dialects (OpenAI-compatible), so every
+// backend gives the model the same instructions and context.
+const char* agent_system_prompt();
+// The volatile per-turn context: task, summary, facts, recent turns,
+// archive hits and the user's message.
+std::string build_user_content(const InferenceRequest& request);
+// A reply decision; text longer than Text is cut at a UTF-8 boundary and
+// ends with "…". False only when even that does not fit.
+bool assign_reply(const std::string& text, AgentDecision& decision, std::string& error);
+
 // Pure request/response mapping, exposed for offline tests. turns[i] is the
 // recorded assistant turn for request.steps.items[i]; it must hold exactly
 // request.steps.count entries. images, when given, come before the text in

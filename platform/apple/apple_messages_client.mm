@@ -1,6 +1,7 @@
 #include "apple_messages_client.hpp"
 
 #include "claude_messages.hpp"
+#include "openai_chat.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -30,9 +31,39 @@ struct Slot {
 
 }  // namespace
 
+HttpEndpoint HttpEndpoint::claude(const std::string& api_key, const std::string& base_url,
+                                  const char* beta) {
+    HttpEndpoint endpoint;
+    std::string base = base_url;
+    while (!base.empty() && base.back() == '/') {
+        base.pop_back();
+    }
+    endpoint.url = base + "/v1/messages";
+    endpoint.headers.emplace_back("x-api-key", api_key);
+    endpoint.headers.emplace_back("anthropic-version", claude::kAnthropicVersion);
+    if (beta != nullptr) {
+        endpoint.headers.emplace_back("anthropic-beta", beta);
+    }
+    if (api_key.empty()) {
+        endpoint.unusable = "missing API key";
+    }
+    return endpoint;
+}
+
+HttpEndpoint HttpEndpoint::openai(const std::string& api_key, const std::string& base_url) {
+    HttpEndpoint endpoint;
+    endpoint.url = openai::chat_completions_url(base_url);
+    if (!api_key.empty()) {
+        endpoint.headers.emplace_back("authorization", "Bearer " + api_key);
+    }
+    if (base_url.empty()) {
+        endpoint.unusable = "missing API base URL";
+    }
+    return endpoint;
+}
+
 struct AppleMessagesClient::Impl {
-    std::string api_key;
-    std::string base_url;
+    HttpEndpoint endpoint;
     std::function<void()> on_ready;
     NSURLSession* session = nil;
     std::array<Slot, kMaxInFlight> slots{};
@@ -55,11 +86,10 @@ struct AppleMessagesClient::Impl {
     }
 };
 
-AppleMessagesClient::AppleMessagesClient(std::string api_key, std::string base_url,
-                                         std::uint32_t timeout_ms, std::function<void()> on_ready)
+AppleMessagesClient::AppleMessagesClient(HttpEndpoint endpoint, std::uint32_t timeout_ms,
+                                         std::function<void()> on_ready)
     : impl_(std::make_unique<Impl>()) {
-    impl_->api_key = std::move(api_key);
-    impl_->base_url = std::move(base_url);
+    impl_->endpoint = std::move(endpoint);
     impl_->on_ready = std::move(on_ready);
     // Ephemeral: no cookies, cache or credentials written to disk.
     NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -76,14 +106,13 @@ AppleMessagesClient::~AppleMessagesClient() {
     [impl_->session invalidateAndCancel];
 }
 
-bool AppleMessagesClient::has_api_key() const noexcept { return !impl_->api_key.empty(); }
+bool AppleMessagesClient::usable() const noexcept { return impl_->endpoint.unusable.empty(); }
 
-bool AppleMessagesClient::submit(const std::string& body, const char* beta, RequestId& id,
-                                 std::string& error) {
+bool AppleMessagesClient::submit(const std::string& body, RequestId& id, std::string& error) {
     @autoreleasepool {
         Impl& impl = *impl_;
-        if (impl.api_key.empty()) {
-            error = "missing API key";
+        if (!impl.endpoint.unusable.empty()) {
+            error = impl.endpoint.unusable;
             return false;
         }
         Slot* slot = nullptr;
@@ -97,8 +126,7 @@ bool AppleMessagesClient::submit(const std::string& body, const char* beta, Requ
             error = "all request slots busy";
             return false;
         }
-        const std::string url_text = impl.base_url + "/v1/messages";
-        NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:url_text.c_str()]];
+        NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:impl.endpoint.url.c_str()]];
         if (url == nil) {
             error = "invalid base URL";
             return false;
@@ -107,11 +135,9 @@ bool AppleMessagesClient::submit(const std::string& body, const char* beta, Requ
         http.HTTPMethod = @"POST";
         http.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
         [http setValue:@"application/json" forHTTPHeaderField:@"content-type"];
-        [http setValue:@(claude::kAnthropicVersion) forHTTPHeaderField:@"anthropic-version"];
-        [http setValue:[NSString stringWithUTF8String:impl.api_key.c_str()]
-            forHTTPHeaderField:@"x-api-key"];
-        if (beta != nullptr) {
-            [http setValue:@(beta) forHTTPHeaderField:@"anthropic-beta"];
+        for (const auto& header : impl.endpoint.headers) {
+            [http setValue:[NSString stringWithUTF8String:header.second.c_str()]
+                forHTTPHeaderField:[NSString stringWithUTF8String:header.first.c_str()]];
         }
 
         auto outcome = std::make_shared<Outcome>();

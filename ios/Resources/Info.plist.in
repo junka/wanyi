@@ -30,6 +30,18 @@
 	<string>开启语音唤醒后，应用在前台时用麦克风监听你设置的唤醒词。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>语音输入、通话和唤醒词需要语音识别。优先在本机识别；若系统未开启“听写”，音频会发送给 Apple 识别。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>在局域网内寻找并连接你的 AI 眼镜，替眼镜完成任务路由和大模型请求；也用于连接局域网内的本地模型服务（如 Ollama）。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_wanyi._tcp</string>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<!-- Plain HTTP only to local-network model servers (Ollama, vLLM). -->
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

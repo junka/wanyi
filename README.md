@@ -9,8 +9,10 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 
 - [Architecture and design principles](docs/architecture.md)
 - [Development, build, and test guide](docs/development.md)
+- [Test command handbook (host, device, glasses link)](docs/testing.md)
 - [Realtime multimodal API and wire protocol](docs/realtime-api.md)
 - [Platform porting guide](docs/porting.md)
+- [SoC (AI glasses) <-> phone link](docs/soc-link.md)
 - [iOS client](ios/README.md)
 - [Storage design (SQLite)](docs/storage.md)
 - [Cloud sync design (per-user drive backups; schema reservations done)](docs/cloud-sync.md)
@@ -185,7 +187,10 @@ token counting and compression remain the deterministic Linux adapters.
 - **iOS:** build with an iOS CMake toolchain or Xcode and bridge Swift using
   Objective-C++.
 - **SoC Linux:** replace demo adapters with production inference, tokenizer,
-  semantic task routing, durable archive, and memory backends.
+  semantic task routing, durable archive, and memory backends. The glasses can
+  instead delegate routing and inference to a paired phone over the local
+  network (`platform/link/`, [docs/soc-link.md](docs/soc-link.md));
+  `wanyi_soc_sim` simulates the glasses side for self-tests.
 - **FreeRTOS/Zephyr MCU:** build only `agent_core`; use a platform-verified
   bounded queue and rule-only execution when semantic services are unavailable.
   Task routing, summarization, and archive search can be delegated to a phone or
