@@ -11,6 +11,7 @@ struct ChatMessage: Identifiable, Equatable {
     var eventId: UInt32 = 0
     var pending = false
     var images: [UIImage] = []
+    var voice: VoiceClip?
 }
 
 /// Owns the core (through the Objective-C++ bridge) and turns its callbacks
@@ -209,6 +210,33 @@ final class AgentSession: NSObject, ObservableObject {
 
     func clearConversation() {
         messages.removeAll()
+        VoiceClip.removeAll()
+    }
+
+    /// Sends a voice message: the agent receives its transcript (the Claude
+    /// API takes no audio), the chat shows the playable clip.
+    @discardableResult
+    func send(voice clip: VoiceClip) -> UInt32 {
+        guard let agent else { return 0 }
+        let options = AgentSendOptions()
+        if let task = resumeTask {
+            options.route = .resumeTask
+            options.taskId = task.taskId
+        } else {
+            options.route = route
+        }
+        // The core holds a fixed number of UTF-8 bytes per message.
+        let text = ("[语音] " + clip.transcript).prefix(utf8Bytes: Int(Agent.maxMessageBytes))
+        do {
+            let eventId = try agent.send(text, options: options)
+            append(.init(role: .user, text: clip.transcript, eventId: eventId, pending: true, voice: clip))
+            route = .automatic
+            resumeTask = nil
+            return eventId
+        } catch {
+            append(.init(role: .error, text: error.localizedDescription))
+            return 0
+        }
     }
 
     /// The text the core receives: a tag marks attached images, so the task

@@ -40,8 +40,16 @@ final class WakeWordListener: ObservableObject {
     private var wanted = false
     private var lastFired = Date.distantPast
 
+    private static let needsOnDevice = "唤醒词只用本机识别，请在 设置→通用→键盘 打开“启用听写”"
+
     init() {
         stream.onTranscript = { [weak self] text in self?.heard(text) }
+        // Listening all the time must not stream audio to a server.
+        stream.requireOnDevice = true
+        stream.onServerFallback = { [weak self] in
+            self?.stop()
+            self?.status = .unavailable(Self.needsOnDevice)
+        }
     }
 
     func start(phrase: String, onDetect: @escaping () -> Void) {
@@ -56,6 +64,10 @@ final class WakeWordListener: ObservableObject {
         self.phrase = normalized
         if wanted && (status == .listening || status == .requesting) {
             if changed && status == .listening { stream.restartSegment(reportEnd: false) }
+            return
+        }
+        if SpeechStream.onDeviceRefused {
+            status = .unavailable(Self.needsOnDevice)
             return
         }
         wanted = true

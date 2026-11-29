@@ -1,61 +1,187 @@
 import AVFoundation
 import UIKit
 
-/// Push-to-toggle dictation into the composer.
+/// A recorded voice message: the audio file plus what it said.
+struct VoiceClip: Equatable {
+    let url: URL
+    let duration: TimeInterval
+    let transcript: String
+
+    /// Where clips live: Caches (the conversation itself is not persisted).
+    static var directory: URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("voice", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func removeAll() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+/// Hold-to-talk voice messages: records the microphone to a file and
+/// transcribes it live, so the transcript is ready when the finger lifts.
 @MainActor
-final class VoiceDictation: ObservableObject {
-    @Published private(set) var isRecording = false
-    @Published private(set) var error: String?
+final class VoiceRecorder: ObservableObject {
+    enum State { case idle, preparing, recording, finishing }
+
+    static let maxDuration: TimeInterval = 60
+    static let minDuration: TimeInterval = 0.8
+
+    @Published private(set) var state: State = .idle
+    @Published private(set) var elapsed: TimeInterval = 0
+    /// Last outcome to show briefly ("too short", permission, fallback…).
+    @Published var notice: String?
 
     private let stream = SpeechStream()
     private var committed = ""
-    private var onText: ((String) -> Void)?
+    private var url: URL?
+    private var started = Date()
+    private var ticker: Task<Void, Never>?
     private weak var session: AgentSession?
+    /// Called when the time limit ends a recording without a release.
+    var onAutoFinish: ((VoiceClip?) -> Void)?
 
     init() {
-        stream.onTranscript = { [weak self] text in
-            guard let self else { return }
-            self.onText?(self.committed + text)
-        }
-        stream.onSegmentEnd = { [weak self] text in
-            self?.committed += text
+        stream.onSegmentEnd = { [weak self] text in self?.committed += text }
+        stream.onServerFallback = { [weak self] in self?.notice = SpeechStream.serverFallbackNotice }
+        stream.onError = { [weak self] error in self?.notice = "识别出错：\(error.message)" }
+    }
+
+    func begin(session: AgentSession) {
+        guard state == .idle else { return }
+        self.session = session
+        state = .preparing
+        notice = nil
+        committed = ""
+        elapsed = 0
+        session.beginVoice()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        Task {
+            guard await SpeechStream.authorize() else {
+                self.notice = SpeechStream.Failure.denied.localizedDescription
+                self.reset()
+                return
+            }
+            // Released while the permission prompt was up.
+            guard self.state == .preparing else { return }
+            let url = VoiceClip.directory.appendingPathComponent(UUID().uuidString + ".m4a")
+            do {
+                try self.stream.start(recordTo: url)
+            } catch {
+                self.notice = "无法录音：\(error.localizedDescription)"
+                self.reset()
+                return
+            }
+            self.url = url
+            self.started = Date()
+            self.state = .recording
+            self.ticker = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard let self, self.state == .recording else { return }
+                    self.elapsed = Date().timeIntervalSince(self.started)
+                    if self.elapsed >= Self.maxDuration {
+                        let clip = await self.end(send: true)
+                        self.onAutoFinish?(clip)
+                        return
+                    }
+                }
+            }
         }
     }
 
-    /// `onText` receives everything dictated so far in this recording.
-    func start(session: AgentSession, onText: @escaping (String) -> Void) {
-        guard !isRecording else { return }
-        self.session = session
-        self.onText = onText
-        committed = ""
-        error = nil
-        isRecording = true
-        session.beginVoice()
-        Task {
-            guard await SpeechStream.authorize() else {
-                self.fail(SpeechStream.Failure.denied.localizedDescription)
-                return
-            }
-            guard self.isRecording else { return }
-            do {
-                try self.stream.start()
-            } catch {
-                self.fail(error.localizedDescription)
-            }
+    /// Ends the recording. Returns the clip to send, or nil when cancelled,
+    /// too short or nothing was understood (the audio is then deleted).
+    func end(send: Bool) async -> VoiceClip? {
+        switch state {
+        case .idle, .finishing:
+            return nil
+        case .preparing:
+            reset()
+            return nil
+        case .recording:
+            break
+        }
+        state = .finishing
+        ticker?.cancel()
+        let duration = Date().timeIntervalSince(started)
+        guard send, duration >= Self.minDuration else {
+            stream.stop()
+            if send { notice = "说话时间太短" }
+            discard()
+            return nil
+        }
+        let tail = await stream.finish()
+        let transcript = (committed + tail).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url else { reset(); return nil }
+        guard !transcript.isEmpty else {
+            notice = "没听清，请再说一次"
+            discard()
+            return nil
+        }
+        self.url = nil
+        reset()
+        return VoiceClip(url: url, duration: min(duration, Self.maxDuration), transcript: transcript)
+    }
+
+    private func discard() {
+        if let url { try? FileManager.default.removeItem(at: url) }
+        url = nil
+        reset()
+    }
+
+    private func reset() {
+        ticker?.cancel()
+        ticker = nil
+        stream.stop()
+        if state != .idle {
+            state = .idle
+            session?.endVoice()
+        }
+    }
+}
+
+/// Plays voice clips, one at a time.
+@MainActor
+final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    @Published private(set) var playing: URL?
+    private var player: AVAudioPlayer?
+
+    func toggle(_ clip: VoiceClip) {
+        if playing == clip.url {
+            stop()
+            return
+        }
+        stop()
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+            try AVAudioSession.sharedInstance().setActive(true)
+            let player = try AVAudioPlayer(contentsOf: clip.url)
+            player.delegate = self
+            player.play()
+            self.player = player
+            playing = clip.url
+        } catch {
+            playing = nil
         }
     }
 
     func stop() {
-        guard isRecording else { return }
-        isRecording = false
-        stream.stop()
-        onText = nil
-        session?.endVoice()
+        player?.stop()
+        player = nil
+        playing = nil
     }
 
-    private func fail(_ message: String) {
-        error = message
-        stop()
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.player = nil
+                self.playing = nil
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
     }
 }
 
