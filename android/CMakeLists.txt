@@ -79,6 +79,9 @@ if(WANYI_WITH_HTTP)
 endif()
 if(WANYI_WITH_LINK)
     list(APPEND WANYI_PORT_OPTIONS WITH_LINK)
+    # The app facade (platform/android) needs the link and, for its model
+    # backends, HTTP; without HTTP it still builds against the offline stub.
+    list(APPEND WANYI_PORT_OPTIONS WITH_ANDROID)
 endif()
 
 wanyi_add_port_library(wanyi_agent ${WANYI_PORT_OPTIONS})

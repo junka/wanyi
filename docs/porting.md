@@ -68,16 +68,18 @@ Linux 是行为和算法验证基线。当前仓库只带有内存型验证 adap
 
 ```sh
 cmake --preset strict -DAGENT_BUILD_PORT_LIBRARY=ON   # 构建 wanyi_port_check
-ctest --test-dir build-strict -R "port_wiring|http_router"
+ctest --test-dir build-strict -R "port_wiring|http_router|android_facade"
 ```
+
+**门面层已实现**：`platform/android/android_agent.{hpp,cpp}`（`agent::android_app::AndroidAgent`）是 iOS `AGTAgent` 的 C++ 对应物——单核心线程，公开 API 可跨线程调用，回调经 `Callbacks::dispatch` 投递。它不含任何 JNI/Android 类型，由 `android_facade_tests` 在主机上驱动完整对话和眼镜链路。JNI 层只需：Java `String`/`byte[]` ↔ C++ 参数转换、`Callbacks` ↔ Java 回调、`dispatch` 里 post 到主线程 looper。
 
 Android 特有的接入点：
 
-- **libcurl**：NDK 不提供。为目标 ABI 交叉编译 libcurl（或静态库）后设 `CMAKE_PREFIX_PATH`；没有时配置 `-DWANYI_WITH_HTTP=OFF`，App 退回离线 Stub 后端（与 iOS 未填 Key 时同一条路径，不静默降级——`backendDescription` 会写明）。
+- **libcurl**：NDK 不提供。为目标 ABI 交叉编译 libcurl（或静态库）后设 `CMAKE_PREFIX_PATH`；没有时配置 `-DWANYI_WITH_HTTP=OFF`，门面退回离线 Stub 后端（与 iOS 未填 Key 时同一条路径，不静默降级——`backend_description()` 会写明）。
 - **SQLite**：NDK 导出 `sqlite3` 符号但**没有头文件**，也不能保证 FTS5。vendor SQLite amalgamation 为 `sqlite3.c`，配置 `-DSQLITE3_AMALGAMATION=<path>`（`android/CMakeLists.txt` 会加 `SQLITE_ENABLE_FTS5`，`docs/storage.md` 的 trigram 子串检索依赖它）。缺省时 `-DWANYI_WITH_SQLITE=OFF`，任务只留内存。
-- **mDNS 发现**：NDK 无 `dns_sd.h`，`platform/link/link_discovery.cpp` 自动走文档化的降级分支（`discovery_available()` 返回 `false`，只支持手填地址）。App 用 `NsdManager` 找眼镜后把 host 填进 `LinkConfig.host`，核心不改。
-- **JNI 门面**：照 `ios/AgentBridge/AGTAgent.h` 的公开 API 写 Kotlin/JNI 层，保留同样的“单核心线程 + 命令队列 + 主线程回调”模型（`AGTAgent.mm:527-877` 是可移植的参考实现）。Java 字符串在进入核心前转成固定容量的 C++ 值类型并检查长度/编码。
-- **传输不要各写一套**：用 `http::HttpClient`，别在 JNI 里另写 OkHttp 请求后手动拼 JSON——协议映射已经在 `platform/claude`/`platform/openai` 里，重写会和 iOS 漂移。
+- **mDNS 发现**：NDK 无 `dns_sd.h`，`platform/link/link_discovery.cpp` 自动走文档化的降级分支（`discovery_available()` 返回 `false`）。App 用 `NsdManager` 找眼镜后调用 `AndroidAgent::set_glasses_target(host, port)`，核心不改。
+- **平台能力**：地点/活动/气压用 `FusedLocation` + `Activity Recognition`，日历/联系人用 `*Contract`，相机/相册编码后作 base64 传入，语音走 `SpeechRecognizer`/`TextToSpeech`——分别实现 `link::IPhoneSensors`/`IPhoneLookup` 并注入，或在 Kotlin 侧处理；对应 iOS 的 `AGTPhoneSensors`/`AGTPhoneLookup`/`Workout`/`Speech`。
+- **通知转发**：与 iOS 不同，Android 可用 `NotificationListenerService` 由手机自己把通知发给眼镜，但需扩链路协议（当前手机侧只处理 `notify_rules`/`notify_stats`），属新功能。
 
 其余建议：
 
@@ -85,7 +87,7 @@ Android 特有的接入点：
 - 传感器/音频回调向 `IEventQueue` 投递轻量事件，不从回调直接执行 Agent。
 - Vulkan、NNAPI 或厂商 NPU 后端应封装在 `IInferenceEngine` 或新增计算接口中；当前核心并没有通用 `ComputeTask` API。
 
-**本仓库尚未验证的部分**：`android/` 只有 CMake 接线，没有 JNI 门面、Gradle 工程或移动端 CI（缺 NDK 工具链与设备）。主机侧已验证的是 port 源列表与路由器；真机上的交叉编译、`libwanyi_agent.so` 打包、`NsdManager`、`NotificationListenerService` 等仍需在设备上补测。
+**本仓库尚未验证的部分**：`android/` 只有 CMake 接线和可移植门面，没有 JNI 实现、Gradle 工程或移动端 CI（缺 NDK 工具链与设备）。主机侧已验证的是 port 源列表、路由器与 `AndroidAgent` 全链路；真机上的交叉编译、`libwanyi_agent.so` 打包、JNI 类型转换、`NsdManager`、`NotificationListenerService` 等仍需在设备上补测。
 
 ## 5. iOS
 

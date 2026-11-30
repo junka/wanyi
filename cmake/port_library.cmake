@@ -3,7 +3,7 @@
 # the verification adapters that iOS already ships (platform/linux, despite the
 # name, is portable host code -- see ios/CMakeLists.txt).
 #
-#   wanyi_add_port_library(<target> [WITH_LINK] [WITH_HTTP] [WITH_SQLITE])
+#   wanyi_add_port_library(<target> [WITH_LINK] [WITH_HTTP] [WITH_SQLITE] [WITH_ANDROID])
 #
 # WITH_LINK   the SoC <-> phone link and the phone-side backends (POSIX TCP,
 #             mDNS discovery where dns_sd.h exists; otherwise manual address)
@@ -11,6 +11,8 @@
 # WITH_SQLITE the durable SQLite store; the caller must supply a sqlite3
 #             target (find_package(SQLite3), or a vendored amalgamation on
 #             Android, which ships no public sqlite3 headers)
+# WITH_ANDROID the portable Android app facade (platform/android), which
+#             requires WITH_LINK
 #
 # Every port that uses this shares one source list, so the Android and iOS
 # builds cannot drift apart. The core stays dependency-free: adding this
@@ -65,10 +67,19 @@ set(WANYI_PORT_ENGINE_SOURCES
     ${WANYI_ROOT}/platform/openai/openai_inference.cpp
 )
 
+# The portable Android facade (platform/android): the C++ half of the iOS
+# bridge. Needs the link (for its link and phone-tool types) and the SQLite
+# store when compiled in; the HTTP engines are optional and guarded by
+# WANYI_WITH_HTTP in the source.
+set(WANYI_PORT_ANDROID_SOURCES
+    ${WANYI_ROOT}/platform/android/android_agent.cpp
+)
+
 function(wanyi_add_port_library target)
-    cmake_parse_arguments(PORT "WITH_LINK;WITH_HTTP;WITH_SQLITE" "" "" ${ARGN})
+    cmake_parse_arguments(PORT "WITH_LINK;WITH_HTTP;WITH_SQLITE;WITH_ANDROID" "" "" ${ARGN})
     set(sources ${WANYI_PORT_CORE_SOURCES})
     set(link_libs "")
+    set(public_defs "")
     set(include_dirs
         ${WANYI_ROOT}/include
         ${WANYI_ROOT}/platform/linux
@@ -80,24 +91,41 @@ function(wanyi_add_port_library target)
         list(APPEND include_dirs ${WANYI_ROOT}/platform/link)
         find_package(Threads REQUIRED)
         list(APPEND link_libs Threads::Threads)
+        list(APPEND public_defs WANYI_WITH_LINK=1)
     endif()
     if(PORT_WITH_HTTP)
         find_package(CURL REQUIRED)
         list(APPEND sources ${WANYI_PORT_HTTP_SOURCES} ${WANYI_PORT_ENGINE_SOURCES})
         list(APPEND include_dirs ${WANYI_ROOT}/platform/http)
         list(APPEND link_libs CURL::libcurl)
+        list(APPEND public_defs WANYI_WITH_HTTP=1)
     endif()
     if(PORT_WITH_SQLITE)
         list(APPEND sources ${WANYI_PORT_SQLITE_SOURCES})
         list(APPEND include_dirs ${WANYI_ROOT}/platform/sqlite)
+        list(APPEND public_defs WANYI_WITH_SQLITE=1)
     endif()
 
     add_library(${target} ${sources})
     target_include_directories(${target} PUBLIC ${include_dirs})
     target_compile_features(${target} PUBLIC cxx_std_17)
     target_link_libraries(${target} PUBLIC ${link_libs})
+    if(public_defs)
+        target_compile_definitions(${target} PUBLIC ${public_defs})
+    endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+    if(PORT_WITH_ANDROID)
+        if(NOT PORT_WITH_LINK)
+            message(FATAL_ERROR
+                "wanyi_add_port_library(${target} WITH_ANDROID) needs WITH_LINK "
+                "(the facade uses the link and phone-tool types).")
+        endif()
+        # Added after the target exists; the compile definitions above apply.
+        target_sources(${target} PRIVATE ${WANYI_PORT_ANDROID_SOURCES})
+        target_include_directories(${target} PUBLIC ${WANYI_ROOT}/platform/android)
+        target_compile_definitions(${target} PUBLIC WANYI_WITH_ANDROID=1)
     endif()
     if(PORT_WITH_SQLITE)
         # The port supplies sqlite3: an imported target on host builds, the
@@ -115,5 +143,6 @@ function(wanyi_add_port_library target)
         endif()
     endif()
     message(STATUS "wanyi_add_port_library(${target}): link=${PORT_WITH_LINK} "
-                   "http=${PORT_WITH_HTTP} sqlite=${PORT_WITH_SQLITE}")
+                   "http=${PORT_WITH_HTTP} sqlite=${PORT_WITH_SQLITE} "
+                   "android=${PORT_WITH_ANDROID}")
 endfunction()

@@ -38,6 +38,7 @@ ctest --test-dir build -R apple_bridge --output-on-failure # iOS 桥接层（仅
 | `link_tests` | SHA-256/HMAC 向量、编解码、配对/重连/取消配对、眼镜核心经回环 TCP 完成路由+推理+工具往返、离线回复 |
 | `http_router_tests` | `platform/http` 共享传输（端点/头部、本地假服务器往返、取消与容量上限）和 `CurlModelTaskRouter`（Claude 与 OpenAI 两种格式、失败退回继续当前任务） |
 | `port_wiring_tests` | port 源列表（`cmake/port_library.cmake`）编成一个库后全部能力齐备：核心、协议映射、链路、libcurl 引擎与路由、SQLite 存储；需 `-DAGENT_BUILD_PORT_LIBRARY=ON` |
+| `android_facade_tests` | `AndroidAgent` 全链路（离线 Stub）：工具往返、传感器规则、任务切换与删除、输入/图片校验，以及与真实 `LinkEndpoint` 眼镜的配对和 `soc_input`/`soc_action` 往返；需 `-DAGENT_BUILD_PORT_LIBRARY=ON` 且有 libcurl |
 | `glasses_sim_tests` | 眼镜模拟器：ST YOLOX-nano 解码（合成张量）、STM32N6 配置（NN 通路、功耗）、COCO 80 类解码与危险判定、CTC 解码、真实模型与 PP-OCRv4（有 ONNX Runtime 和模型文件时；`GLASSES_TEST_IMAGE` / `GLASSES_TEST_SIGN` 指定照片时检查人数和文字）、相机分路帧率（MCU 1 fps 常开、SoC 10 fps 仅清醒时、同一帧缓冲）、JPEG 编码（ffmpeg 解码校验）、视频文件输入、查看器 HTTP/SSE/MJPEG、核间帧与 CRC、场景解析、静默功耗、人→SoC→手机、唤醒词本地回答与休眠恢复、升级顺序（手机/云端/离线）、危险与跌倒的 MCU 即时反馈、启动期间画面变化、同种子回放一致 |
 | `apple_bridge_tests` | `AGTAgent` 全链路、NSURLSession 引擎、DeepSeek 兼容接口、眼镜链路配对与代推理 |
 | `claude_e2e` | 真实 Claude API，默认跳过；`AGENT_E2E=1 ANTHROPIC_API_KEY=… ctest --test-dir build -L e2e` |
