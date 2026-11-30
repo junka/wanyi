@@ -130,6 +130,12 @@ public:
     virtual void clear_card(HudLayer layer) { (void)layer; }
     // Turn-by-turn guidance on the MCU: the SoC hands over the route once,
     // the MCU follows progress and updates the screen while the SoC sleeps.
+    // The next ask() is about text at (x, y) in the current camera image
+    // (0..1): its answer is shown as a label that follows that text.
+    virtual void anchor_next_ask(float x, float y) {
+        (void)x;
+        (void)y;
+    }
     virtual void start_navigation(const NavRoute& route) { (void)route; }
     virtual void stop_navigation() {}
     virtual bool navigating() const { return false; }

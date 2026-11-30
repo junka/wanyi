@@ -176,7 +176,20 @@ GlassesAction intent_of(const std::string& u) {
     return GlassesAction::none;
 }
 
+ActionDecision decide_action_impl(const SceneResult& scene, const std::string& utterance);
+
 ActionDecision decide_action(const SceneResult& scene, const std::string& utterance) {
+    ActionDecision d = decide_action_impl(scene, utterance);
+    if (!scene.text.empty() && scene.text_at &&
+        (d.action == GlassesAction::translate || d.action == GlassesAction::read_text)) {
+        d.anchored = true;
+        d.anchor_x = scene.text_x;
+        d.anchor_y = scene.text_y;
+    }
+    return d;
+}
+
+ActionDecision decide_action_impl(const SceneResult& scene, const std::string& utterance) {
     ActionDecision d;
     QrCode qr;
     qr.text = scene.qr;

@@ -118,7 +118,7 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
             return;
         }
         display_->record(now_, Core::soc, line);
-        display_->set_card(now_, HudLayer::toast, toast_card(app, title, body, app_color(app)));
+        display_->enqueue_toast(now_, toast_card(app, title, body, app_color(app)));
     };
     out.haptic = [this] {
         IpcMessage buzz;
@@ -302,6 +302,11 @@ std::uint32_t SocNode::ask(const std::string& text, Escalation where) {
         return 0;
     }
     askers_[event.id] = {current_app_, where};
+    if (pending_anchor_.on) {
+        anchors_[event.id] = pending_anchor_;
+        pending_anchor_ = CaptionAnchor{};
+    }
+    if (text.rfind("[翻译]", 0) == 0 || text.rfind("翻译", 0) == 0) translations_[event.id] = true;
     while (askers_.size() > 32) {
         askers_.erase(askers_.begin());
     }
@@ -361,6 +366,10 @@ void SocNode::stop_navigation() {
 
 bool SocNode::navigating() const { return nav_.active && nav_.active(); }
 
+void SocNode::anchor_next_ask(float x, float y) {
+    if (captions_.capture) pending_anchor_ = captions_.capture(x, y);
+}
+
 void SocNode::log(const std::string& text) {
     if (log_) {
         log_(now_, current_app_ != nullptr ? current_app_->name() : "SoC", text);
@@ -385,9 +394,20 @@ void SocNode::deliver_reply(const AgentResponse& response) {
     pinned_frame_ = nullptr;
     current_app_ = previous;
     if (!handled) {
-        show(response.text.c_str());
+        // Answers scroll as captions on the MCU; a translation follows its text.
+        const auto anchor = anchors_.find(response.event_id);
+        const bool translation = translations_.count(response.event_id) != 0;
+        if (captions_.show && display_ != nullptr && !response.is_error) {
+            display_->record(now_, Core::soc, response.text.c_str());
+            captions_.show(response.text.c_str(), translation,
+                           anchor != anchors_.end() ? anchor->second : CaptionAnchor{});
+        } else {
+            show(response.text.c_str());
+        }
         speak(response.text.c_str());
     }
+    anchors_.erase(response.event_id);
+    translations_.erase(response.event_id);
     last_busy_ = now_;
 }
 

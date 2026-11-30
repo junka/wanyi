@@ -48,6 +48,8 @@ public:
         screen_.set(layer, std::move(card), t);
     }
     void clear_card(HudLayer layer) { screen_.clear(layer); }
+    // A notification: shown now, or after the one on screen (queued).
+    void enqueue_toast(SimTime t, HudCard card) { screen_.enqueue_toast(std::move(card), t); }
     void tick(SimTime t) { screen_.tick(t); }
     const HudScreen& screen() const { return screen_; }
     std::string screen_json() const { return hud_json(screen_.visible()); }

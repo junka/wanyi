@@ -480,6 +480,8 @@ SceneResult VisionSceneModel::analyze(const Frame& frame) {
 
     // Real text when OCR is there; the annotation otherwise.
     std::string text;
+    bool text_at = false;
+    float text_x = 0.5f, text_y = 0.5f;  // the first line's center (a translation label follows it)
     if (ocr_) {
         std::vector<OcrLine> lines;
         if (ocr_->read(frame.rgb.data(), frame.width, frame.height, lines, error_, 0.85f)) {
@@ -491,6 +493,7 @@ SceneResult VisionSceneModel::analyze(const Frame& frame) {
                     ignored = ignored || (cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3]);
                 }
                 if (ignored) continue;
+                if (!text_at) text_at = true, text_x = cx, text_y = cy;
                 if (!text.empty()) text += ' ';
                 text += line.text;
                 if (text.size() > 120) break;
@@ -498,6 +501,7 @@ SceneResult VisionSceneModel::analyze(const Frame& frame) {
         }
     } else if (annotated.label == Label::text) {
         text = annotated.text;
+        text_at = annotated.text_at, text_x = annotated.text_x, text_y = annotated.text_y;
     }
 
     // Count what was found, by class, in order of first appearance.
@@ -544,6 +548,9 @@ SceneResult VisionSceneModel::analyze(const Frame& frame) {
     }
 
     result.text = text;
+    result.text_at = text_at && !text.empty();
+    result.text_x = text_x;
+    result.text_y = text_y;
     if (hazard) {
         result.label = Label::hazard;
         result.confidence = 90;

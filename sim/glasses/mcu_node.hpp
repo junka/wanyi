@@ -21,6 +21,7 @@
 #include "imu.hpp"
 #include "ipc.hpp"
 #include "linux_adapters.hpp"
+#include "hud_caption.hpp"
 #include "models.hpp"
 #include "power.hpp"
 
@@ -87,6 +88,15 @@ public:
     // the dead-reckoned progress to it. Returns the correction in meters.
     double nav_fix(const MapPoint& at);
     double nav_walked_m() const { return nav_walked_m_; }
+    // Captions (hud_caption.hpp): an answer scrolls in the bottom panel; a
+    // translation with an anchor follows its text as the head turns.
+    enum class CaptionKind : std::uint8_t { answer, translation };
+    void show_caption(const std::string& text, CaptionKind kind, const CaptionAnchor& anchor);
+    // The head now, to anchor a label to what the camera sees at this moment.
+    CaptionAnchor capture_anchor(float cam_x, float cam_y) const;
+    HeadPose head_pose() const;
+    const CaptionStream& answers() const { return answers_; }
+    const CaptionStream& translation() const { return translation_; }
     const NavRoute& nav_route() const { return nav_route_; }
 
 private:
@@ -138,6 +148,14 @@ private:
     std::string nav_alerted_;
     SimTime next_nav_ = 0, last_nav_ = 0;
     std::function<float()> speed_probe_;
+    // Captions and the head's yaw (gyro, integrated) for anchored labels.
+    void run_ui();
+    CaptionStream answers_, translation_;
+    CaptionAnchor anchor_;
+    SimTime next_ui_ = 0;
+    double yaw_deg_ = 0;
+    SimTime last_imu_t_ = 0;
+    bool imu_seen_ = false;
     McuStats stats_;
 
     // Rule-only agent core for instant local responses.

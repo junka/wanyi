@@ -5,6 +5,7 @@
 #include "mini_json.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace agent::glasses {
@@ -145,7 +146,10 @@ std::string hud_json(const std::vector<const HudCard*>& visible) {
 void HudScreen::set(HudLayer layer, HudCard card, SimTime now) {
     Slot& s = slots_[static_cast<std::size_t>(layer)];
     s.used = true;
+    s.since = now;
     s.until = card.ttl_ms > 0 ? now + card.ttl_ms : 0;
+    s.animated = false;
+    for (const Widget& w : card.widgets) s.animated = s.animated || w.anim != Anim::none;
     s.card = std::move(card);
     ++version_;
 }
@@ -157,13 +161,40 @@ void HudScreen::clear(HudLayer layer) {
     ++version_;
 }
 
+void HudScreen::enqueue_toast(HudCard card, SimTime now) {
+    const Slot& toast = slots_[static_cast<std::size_t>(HudLayer::toast)];
+    if (!toast.used || (toast.until != 0 && now >= toast.until)) {
+        set(HudLayer::toast, std::move(card), now);
+        return;
+    }
+    if (queue_.size() == kMaxQueued) queue_.pop_front();
+    queue_.push_back(std::move(card));
+    ++version_;  // the "还有 N 条" badge
+}
+
 bool HudScreen::tick(SimTime now) {
     bool changed = false;
-    for (Slot& s : slots_) {
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        Slot& s = slots_[i];
         if (s.used && s.until != 0 && now >= s.until) {
             s = Slot{};
             changed = true;
+            if (i == static_cast<std::size_t>(HudLayer::toast) && !queue_.empty()) {
+                HudCard next = std::move(queue_.front());
+                queue_.pop_front();
+                set(HudLayer::toast, std::move(next), now);
+            }
         }
+    }
+    // Animations step 5 times a second (a redraw of what moves only).
+    bool animated = false;
+    for (const HudCard* c : visible()) {
+        for (const Slot& s : slots_) animated = animated || (s.used && s.animated && &s.card == c);
+    }
+    const std::uint32_t step = static_cast<std::uint32_t>(now / 200);
+    if (animated && step != anim_step_) {
+        anim_step_ = step;
+        changed = true;
     }
     if (changed) ++version_;
     return changed;
@@ -188,9 +219,63 @@ std::vector<const HudCard*> HudScreen::visible() const {
     } else if (home.used) {
         out.push_back(&home.card);
     }
-    const Slot& toast = slots_[static_cast<std::size_t>(HudLayer::toast)];
-    if (toast.used) out.push_back(&toast.card);
+    for (HudLayer l : {HudLayer::caption, HudLayer::toast}) {
+        const Slot& s = slots_[static_cast<std::size_t>(l)];
+        if (s.used) out.push_back(&s.card);
+    }
     if (alert.used) out.push_back(&alert.card);  // a call over the top half
+    return out;
+}
+
+std::vector<Widget> HudScreen::compose(SimTime now) const {
+    std::vector<Widget> out;
+    for (const HudCard* c : visible()) {
+        const Slot* slot = nullptr;
+        for (const Slot& s : slots_) {
+            if (s.used && &s.card == c) slot = &s;
+        }
+        for (const Widget& w : c->widgets) {
+            Widget x = w;
+            switch (w.anim) {
+                case Anim::countdown:
+                    if (slot != nullptr && slot->until > slot->since) {
+                        const double left = static_cast<double>(slot->until > now ? slot->until - now : 0) /
+                                            static_cast<double>(slot->until - slot->since);
+                        x.value = static_cast<std::uint8_t>(std::lround(std::clamp(left, 0.0, 1.0) * 100));
+                    }
+                    break;
+                case Anim::level: {
+                    // A speaking-like meter: each bar its own phase.
+                    const double t = static_cast<double>(now) / 1000.0;
+                    const double f = 0.35 + 0.65 * std::abs(std::sin(t * 5.3 + w.value * 1.7) * std::cos(t * 2.1 + w.value));
+                    const int h = std::max<int>(4, static_cast<int>(w.h * f));
+                    x.y = static_cast<std::int16_t>(w.y + (w.h - h) / 2);
+                    x.h = static_cast<std::int16_t>(h);
+                    break;
+                }
+                case Anim::blink:
+                    if ((now / 400) % 2 == 1) continue;
+                    break;
+                case Anim::none:
+                    break;
+            }
+            out.push_back(std::move(x));
+        }
+        // More notifications waiting: a badge on the current one.
+        if (slot == &slots_[static_cast<std::size_t>(HudLayer::toast)] && !queue_.empty()) {
+            Widget b;
+            b.type = WidgetType::badge;
+            b.text = "还有 " + std::to_string(queue_.size()) + " 条";
+            b.size = 14;
+            b.w = 84;
+            b.h = 24;
+            b.x = static_cast<std::int16_t>(kHudWidth - 40 - b.w);
+            b.y = 258;
+            b.color = palette::accent;
+            b.aux_color = Rgb{0, 0, 0};
+            out.push_back(std::move(b));
+        }
+    }
     return out;
 }
 
@@ -259,6 +344,14 @@ HudCard toast_card(const std::string& app, const std::string& title, const std::
                    16, Align::start),
                BoxStyle().padding(18, 12).background(Rgb{18, 22, 30}, 14).accent_bar(color, 6)),
            20, 248, kHudWidth - 40, 148, c.widgets);
+    // The time left, as a thin bar along the bottom edge.
+    Widget bar;
+    bar.type = WidgetType::bar;
+    bar.x = 34, bar.y = 388, bar.w = kHudWidth - 68, bar.h = 3;
+    bar.color = color;
+    bar.value = 100;
+    bar.anim = Anim::countdown;
+    c.widgets.push_back(bar);
     return c;
 }
 
@@ -286,6 +379,55 @@ HudCard call_card(const std::string& caller, const std::string& via, bool silenc
                    22, Align::center),
                BoxStyle().padding(24, 14).background(Rgb{12, 26, 18}, 16).accent_bar(palette::ok, 8)),
            16, 8, kHudWidth - 32, 184, c.widgets);
+    return c;
+}
+
+HudCard listening_card(SimTime ttl_ms) {
+    using namespace ui;
+    HudCard c;
+    c.name = "listening";
+    c.ttl_ms = ttl_ms;
+    c.full_screen = false;
+    layout(box(row({icon(Icon::mic, 36, palette::accent), text("聆听中…", 24, palette::text, true), spacer()}, 14),
+               BoxStyle().padding(20, 14).background(Rgb{18, 22, 30}, 14)),
+           20, 12, kHudWidth - 40, 76, c.widgets);  // the top band: notifications keep the bottom
+    // The level meter on the right: bars that move while the SoC listens.
+    for (int i = 0; i < 7; ++i) {
+        Widget bar;
+        bar.type = WidgetType::rect;
+        bar.x = static_cast<std::int16_t>(kHudWidth - 200 + i * 20);
+        bar.y = 26;
+        bar.w = 10;
+        bar.h = 48;
+        bar.radius = 5;
+        bar.color = palette::accent;
+        bar.value = static_cast<std::uint8_t>(i);
+        bar.anim = Anim::level;
+        c.widgets.push_back(bar);
+    }
+    return c;
+}
+
+HudCard hazard_card(const std::string& message, SimTime ttl_ms) {
+    using namespace ui;
+    HudCard c;
+    c.name = "hazard";
+    c.ttl_ms = ttl_ms;
+    c.full_screen = false;
+    Widget border;
+    border.type = WidgetType::frame;
+    border.x = 2, border.y = 2, border.w = kHudWidth - 4, border.h = kHudHeight - 4;
+    border.color = palette::bad;
+    border.stroke = 8;
+    border.radius = 18;
+    border.anim = Anim::blink;
+    c.widgets.push_back(border);
+    std::string what = message;
+    if (what.rfind("⚠", 0) == 0) what = what.substr(std::string("⚠").size());
+    while (!what.empty() && what.front() == ' ') what.erase(0, 1);
+    layout(box(row({icon(Icon::warning, 40, palette::bad), text(what, 30, palette::text, true)}, 14),
+               BoxStyle().padding(20, 10).background(Rgb{40, 12, 12}, 14)),
+           60, 24, kHudWidth - 120, 64, c.widgets);
     return c;
 }
 

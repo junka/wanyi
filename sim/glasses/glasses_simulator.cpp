@@ -65,6 +65,12 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     nav.stop = [mcu] { mcu->stop_nav(); };
     nav.active = [mcu] { return mcu->navigating(); };
     soc_->set_nav_hooks(std::move(nav));
+    SocNode::CaptionHooks captions;
+    captions.show = [mcu](const std::string& text, bool translation, const CaptionAnchor& anchor) {
+        mcu->show_caption(text, translation ? McuNode::CaptionKind::translation : McuNode::CaptionKind::answer, anchor);
+    };
+    captions.capture = [mcu](float x, float y) { return mcu->capture_anchor(x, y); };
+    soc_->set_caption_hooks(std::move(captions));
     // The micro-display: fonts for the MCU's renderer, and the panel's power-on.
     std::string font_error;
     if (!raster_.load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
@@ -157,10 +163,8 @@ void GlassesSimulator::refresh_panel() {
     const std::uint32_t version = display_.screen().version();
     if (version == drawn_version_) return;
     drawn_version_ = version;
-    std::vector<Widget> widgets;
-    for (const HudCard* card : display_.screen().visible()) {
-        widgets.insert(widgets.end(), card->widgets.begin(), card->widgets.end());
-    }
+    // As the screen looks now: countdowns, meters and blinking resolved.
+    const std::vector<Widget> widgets = display_.screen().compose(now_);
     // The 640x400 UI area centered on the 640x480 panel.
     raster_.render(widgets, frame_, (frame_.width - kHudWidth) / 2, (frame_.height - kHudHeight) / 2);
     panel_.present(frame_, now_);
@@ -179,8 +183,8 @@ void GlassesSimulator::refresh_panel() {
 void GlassesSimulator::refresh_home() {
     constexpr SimTime kHomeTimeoutMs = 10000;
     const HudScreen& screen = display_.screen();
-    if (screen.card(HudLayer::app) != nullptr || screen.card(HudLayer::toast) != nullptr ||
-        screen.card(HudLayer::alert) != nullptr) {
+    if (screen.card(HudLayer::app) != nullptr || screen.card(HudLayer::caption) != nullptr ||
+        screen.card(HudLayer::toast) != nullptr || screen.card(HudLayer::alert) != nullptr) {
         last_ui_ = now_;  // something is up: the watch face comes back after it
     }
     if (now_ - last_ui_ > kHomeTimeoutMs) {
@@ -229,7 +233,19 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
             error = "unknown label " + name;
             return false;
         }
+        // "... @0.7,0.35": where it is in the camera image.
+        float ax = 0.5f, ay = 0.5f;
+        bool at = false;
+        const std::size_t pos = detail.rfind(" @");
+        if (pos != std::string::npos && std::sscanf(detail.c_str() + pos + 2, "%f,%f", &ax, &ay) == 2) {
+            detail = detail.substr(0, pos);
+            at = true;
+        } else if (detail.rfind("@", 0) == 0 && std::sscanf(detail.c_str() + 1, "%f,%f", &ax, &ay) == 2) {
+            detail.clear();
+            at = true;
+        }
         set_scene(label, detail);
+        if (at) camera_.set_scene_position(ax, ay);
     } else if (step.command == "wake") {
         wake_word();
     } else if (step.command == "say") {

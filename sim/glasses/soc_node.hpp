@@ -15,6 +15,7 @@
 #include "devices.hpp"
 #include "ipc.hpp"
 #include "linux_adapters.hpp"
+#include "hud_caption.hpp"
 #include "models.hpp"
 #include "notify_center.hpp"
 #include "power.hpp"
@@ -102,6 +103,13 @@ public:
         std::function<bool()> active;
     };
     void set_nav_hooks(NavHooks hooks) { nav_ = std::move(hooks); }
+    // The MCU's captions: answers scroll, translations follow their text
+    // (on hardware a caption frame with the text, sent once).
+    struct CaptionHooks {
+        std::function<void(const std::string& text, bool translation, const CaptionAnchor& anchor)> show;
+        std::function<CaptionAnchor(float x, float y)> capture;
+    };
+    void set_caption_hooks(CaptionHooks hooks) { captions_ = std::move(hooks); }
     bool phone_up() const { return phone_connected(); }
     // Must be called once after apps are added (reads the tool catalog).
     bool start(std::string& error);
@@ -160,6 +168,7 @@ private:
     void start_navigation(const NavRoute& route) override;
     void stop_navigation() override;
     bool navigating() const override;
+    void anchor_next_ask(float x, float y) override;
 
     void wake(SimTime now, const char* why);
     void set_power(SocPower state);
@@ -237,6 +246,10 @@ private:
     std::function<bool()> notify_worn_;
     Display* display_ = nullptr;
     NavHooks nav_;
+    CaptionHooks captions_;
+    CaptionAnchor pending_anchor_;
+    std::map<std::uint32_t, CaptionAnchor> anchors_;  // by event
+    std::map<std::uint32_t, bool> translations_;      // events that ask for a translation
     std::uint32_t next_event_ = 1;
 };
 

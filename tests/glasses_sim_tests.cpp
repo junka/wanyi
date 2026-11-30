@@ -6,6 +6,7 @@
 #include "actions.hpp"
 #include "frame_source.hpp"
 #include "glasses_simulator.hpp"
+#include "hud_caption.hpp"
 #include "hud_layout.hpp"
 #include "hud_map.hpp"
 #include "imu.hpp"
@@ -1175,6 +1176,89 @@ bool test_route_map() {
     return ok;
 }
 
+bool test_hud_scenes() {
+    // Notifications: one at a time, 5 s each, a countdown, the next after it.
+    HudScreen screen;
+    screen.enqueue_toast(toast_card("微信", "张三", "在吗", palette::wechat), 0);
+    screen.enqueue_toast(toast_card("信息", "95588", "消费 38 元", palette::ok), 100);
+    bool ok = expect(screen.queued() == 1 && screen.card(HudLayer::toast)->widgets.size() > 0, "a second notification waits");
+    const auto bar_value = [&screen](SimTime now) {
+        for (const Widget& w : screen.compose(now)) {
+            if (w.anim == Anim::countdown) return static_cast<int>(w.value);
+        }
+        return -1;
+    };
+    bool badge = false;
+    for (const Widget& w : screen.compose(1000)) badge = badge || (w.type == WidgetType::badge && w.text == "还有 1 条");
+    ok = expect(badge && bar_value(0) == 100 && bar_value(2500) == 50, "a countdown bar and a 还有 1 条 badge") && ok;
+    screen.tick(5001);
+    ok = expect(screen.queued() == 0 && screen.card(HudLayer::toast) != nullptr, "after 5 s the next one shows") && ok;
+    screen.tick(10002);
+    ok = expect(screen.card(HudLayer::toast) == nullptr, "and goes after its own 5 s") && ok;
+
+    // Captions: wrapped, revealed line by line, scrolled at 4 lines, faded out.
+    const std::vector<std::string> lines =
+        wrap_text("这是一段比较长的回答，会按照显示区域的宽度自动换行，一行一行地出现在眼镜上，看完的行会向上滚动并逐渐消失。", 24, 300);
+    ok = expect(lines.size() >= 4 && lines[1].rfind("，", 0) != 0, "wrapped; no line starts with a comma") && ok;
+    CaptionStream c;
+    CaptionStream::Style st;
+    st.wrap_px = 200;
+    c.set_style(st);
+    c.push("第一行内容。第二行内容。第三行内容。第四行内容。第五行内容。第六行内容。", 0);
+    c.tick(0);
+    ok = expect(c.visible().size() == 1 && c.pending() > 0, "the first line at once, the rest wait") && ok;
+    for (SimTime t = 0; t <= 6000; t += 100) c.tick(t);
+    ok = expect(c.visible().size() == 4 && c.pending() == 0, "revealed at a reading pace, scrolled to 4 lines") && ok;
+    for (SimTime t = 6000; t <= 20000; t += 100) c.tick(t);
+    ok = expect(!c.active(), "every line fades out and goes") && ok;
+
+    // Anchors: a sign right of center sits right; turning the head left moves it further right.
+    CaptionAnchor a;
+    a.on = true;
+    a.cam_x = 0.55f;
+    a.cam_y = 0.5f;
+    float ux = 0, uy = 0;
+    ok = expect(anchor_point(a, HeadPose{}, HudOptics{}, ux, uy) && ux > 320 && std::abs(uy - 200) < 1,
+                "a sign right of center is right of center on the display") && ok;
+    const float before = ux;
+    HeadPose turned;
+    turned.yaw_deg = 5;
+    anchor_point(a, turned, HudOptics{}, ux, uy);
+    ok = expect(ux - before > 120, "turn left 5°: the label moves right by 5° of display (~133 px)") && ok;
+    turned.yaw_deg = 20;
+    ok = expect(!anchor_point(a, turned, HudOptics{}, ux, uy), "turned far: out of view") && ok;
+
+    // End to end: a translation label follows the sign; hazards blink; listening moves.
+    SensorRig rig;
+    rig.play("1s scene text Exit @0.6,0.4\n+8s head turn left\n+3s scene hazard 台阶\n+4s end\n");
+    rig.sim->run_until(8500);
+    const HudCard* cap = rig.sim->display().screen().card(HudLayer::caption);
+    bool ring = false, has_label = false;
+    for (const Widget& w : cap != nullptr ? cap->widgets : std::vector<Widget>{}) {
+        ring = ring || w.type == WidgetType::ring;
+        has_label = has_label || (w.type == WidgetType::text && w.text == "翻译");
+    }
+    ok = expect(ring && has_label && rig.sim->mcu().translation().active(), "the translation label marks the sign") && ok;
+    rig.sim->run_until(10500);
+    cap = rig.sim->display().screen().card(HudLayer::caption);
+    bool arrow_at_edge = false;
+    for (const Widget& w : cap != nullptr ? cap->widgets : std::vector<Widget>{}) {
+        arrow_at_edge = arrow_at_edge || (w.type == WidgetType::line && w.points.size() == 6);
+    }
+    ok = expect(arrow_at_edge, "after the head turns away: held at the edge with an arrow") && ok;
+    rig.sim->run_until(13000);
+    const HudCard* alert = rig.sim->display().screen().card(HudLayer::alert);
+    ok = expect(alert != nullptr && alert->name == "hazard" && !alert->full_screen, "a hazard over the screen") && ok;
+    std::size_t on = 0, off = 0;
+    for (SimTime t : {13000, 13400}) {
+        bool border = false;
+        for (const Widget& w : rig.sim->display().screen().compose(t)) border = border || (w.anim == Anim::blink);
+        (border ? on : off)++;
+    }
+    ok = expect(on == 1 && off == 1, "its border blinks") && ok;
+    return ok;
+}
+
 bool test_sound_events() {
     SensorRig rig;
     rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
@@ -1614,6 +1698,7 @@ int main() {
     ok = test_microled_panel() && ok;
     ok = test_hud_components() && ok;
     ok = test_route_map() && ok;
+    ok = test_hud_scenes() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

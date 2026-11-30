@@ -41,6 +41,9 @@ bool parse_label(const std::string& name, Label& label) noexcept;
 struct SceneTruth {
     Label label = Label::none;
     std::string detail;  // Who the person is, what the text says, ...
+    // Where it is in the image (0..1), when the annotation says ("@0.7,0.35").
+    bool at = false;
+    float x = 0.5f, y = 0.5f;
 };
 
 // One camera frame. The MIPI stream is split in hardware: the MCU and the
@@ -150,6 +153,8 @@ struct SceneResult {
     std::string caption;  // A short description.
     std::string name;     // person: who (empty when unknown).
     std::string text;     // text: what it says (OCR).
+    bool text_at = false;  // where the text is in the image (0..1), when known
+    float text_x = 0.5f, text_y = 0.5f;
     std::string qr;       // a QR code decoded in the frame (SoC, zxing-cpp).
     std::vector<SceneObject> objects;  // detector inventory (real models only)
     bool ego_visible = false;          // the wearer's hands / handlebar in view

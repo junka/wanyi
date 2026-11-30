@@ -174,7 +174,94 @@ void McuNode::set_ambient(Ambient ambient) {
     if (log_) log_(now_, "MCU", std::string("环境声：") + ambient_zh(ambient));
 }
 
-void McuNode::show(const char* text) { display_.show(now_, Core::mcu, text); }
+void McuNode::show(const char* text) {
+    const std::string line = text;
+    // Some lines have their own screen: listening and hazards.
+    if (line.rfind("聆听", 0) == 0) {
+        display_.record(now_, Core::mcu, line);
+        // Over everything without ending a notification on screen.
+        if (const HudCard* a = display_.screen().card(HudLayer::alert); a == nullptr || a->name == "listening") {
+            display_.set_card(now_, HudLayer::alert, listening_card());
+        }
+        return;
+    }
+    if (line.rfind("⚠", 0) == 0) {
+        display_.record(now_, Core::mcu, line);
+        display_.set_card(now_, HudLayer::alert, hazard_card(line));
+        return;
+    }
+    display_.show(now_, Core::mcu, line);
+}
+
+HeadPose McuNode::head_pose() const {
+    HeadPose p;
+    p.yaw_deg = static_cast<float>(yaw_deg_);
+    p.pitch_deg = motion_.head(now_).pitch_deg;
+    return p;
+}
+
+CaptionAnchor McuNode::capture_anchor(float cam_x, float cam_y) const {
+    CaptionAnchor a;
+    a.on = true;
+    a.cam_x = cam_x;
+    a.cam_y = cam_y;
+    a.then = head_pose();
+    return a;
+}
+
+void McuNode::show_caption(const std::string& text, CaptionKind kind, const CaptionAnchor& anchor) {
+    if (kind == CaptionKind::translation) {
+        // A new translation replaces the last one (it is about another sign).
+        CaptionStream::Style st;
+        st.title = "翻译";
+        st.accent = palette::ok;
+        st.size = 22;
+        st.wrap_px = anchor.on ? 340 : 520;
+        st.max_lines = anchor.on ? 3 : 4;
+        st.hold_ms = 9000;
+        translation_.set_style(st);
+        translation_.clear();
+        translation_.push(text, now_);
+        anchor_ = anchor;
+    } else {
+        CaptionStream::Style st;
+        st.title = "回答";
+        answers_.set_style(st);
+        answers_.push(text, now_);  // follows what is already scrolling
+    }
+    next_ui_ = now_;
+}
+
+// Every 100 ms: reveal / scroll / fade the captions, and move an anchored
+// label by how far the head has turned since its frame.
+void McuNode::run_ui() {
+    if (now_ < next_ui_) return;
+    next_ui_ = now_ + 100;
+    const bool answers_changed = answers_.tick(now_);  // both tick every time
+    const bool translation_changed = translation_.tick(now_);
+    const bool changed = answers_changed || translation_changed;
+    const bool following = translation_.active() && anchor_.on;
+    if (!changed && !following) return;
+    if (!answers_.active() && !translation_.active()) {
+        display_.clear_card(HudLayer::caption);
+        return;
+    }
+    // Above a notification when one is up.
+    const int bottom = display_.screen().card(HudLayer::toast) != nullptr ? 244 : 392;
+    HudCard card = caption_card(answers_, now_, bottom);
+    card.name = "caption";
+    if (translation_.active()) {
+        if (anchor_.on) {
+            float ux = 0, uy = 0;
+            const bool inside = anchor_point(anchor_, head_pose(), HudOptics{}, ux, uy);
+            anchored_widgets(translation_, now_, ux, uy, inside, card.widgets);
+        } else {
+            const HudCard t = caption_card(translation_, now_, answers_.active() ? 200 : bottom);
+            card.widgets.insert(card.widgets.end(), t.widgets.begin(), t.widgets.end());
+        }
+    }
+    display_.set_card(now_, HudLayer::caption, std::move(card));
+}
 
 void McuNode::haptic() {
     ++haptics_;
@@ -414,7 +501,15 @@ double McuNode::nav_fix(const MapPoint& at) {
     return correction;
 }
 
-void McuNode::on_imu(const ImuSample& sample) { motion_.push(sample); }
+void McuNode::on_imu(const ImuSample& sample) {
+    motion_.push(sample);
+    // Yaw: the head turning left is a positive rate about the gyro's y axis.
+    if (imu_seen_ && sample.t > last_imu_t_) {
+        yaw_deg_ += sample.gy * static_cast<double>(sample.t - last_imu_t_) / 1000.0 * 57.29578;
+    }
+    last_imu_t_ = sample.t;
+    imu_seen_ = true;
+}
 
 void McuNode::run_imu() {
     if (!worn_) {
@@ -478,6 +573,7 @@ void McuNode::tick(SimTime now) {
     run_ipc();
     run_ring();
     run_nav();
+    run_ui();
     run_imu();
     run_sensors();
     run_perception();

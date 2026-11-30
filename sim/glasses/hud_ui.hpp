@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,6 +62,14 @@ const char* turn_zh(Turn turn);      // "右转"
 const char* turn_id(Turn turn);      // "right"
 bool parse_turn(const std::string& id, Turn& out);
 
+// Widgets that change with time without a new card (HudScreen::compose).
+enum class Anim : std::uint8_t {
+    none = 0,
+    countdown = 1,  // bar: value = the card's remaining time, 100 -> 0
+    level = 2,      // rect: height pulses (a listening meter); value = the bar's index
+    blink = 3,      // drawn only every other 400 ms (a hazard border)
+};
+
 struct Widget {
     WidgetType type = WidgetType::text;
     std::int16_t x = 0, y = 0, w = 0, h = 0;  // text: y is the baseline; w clips (0: none)
@@ -78,10 +87,13 @@ struct Widget {
     std::vector<std::int16_t> points;  // line: x, y pairs; sparkline: values 0..1000
     std::shared_ptr<const std::vector<std::uint8_t>> pixels;  // image: RGB, pw x ph
     std::int16_t pw = 0, ph = 0;
+    Anim anim = Anim::none;
 };
 
-enum class HudLayer : std::uint8_t { home = 0, app = 1, toast = 2, alert = 3 };
-constexpr std::size_t kHudLayers = 4;
+// Bottom to top. caption: the scrolling answer / translation text (hud_caption.hpp).
+enum class HudLayer : std::uint8_t { home = 0, app = 1, caption = 2, toast = 3, alert = 4 };
+constexpr std::size_t kHudLayers = 5;
+
 
 struct HudCard {
     std::string name;       // "home", "nav", "menu", ...
@@ -99,10 +111,20 @@ class HudScreen {
 public:
     void set(HudLayer layer, HudCard card, SimTime now);
     void clear(HudLayer layer);
-    // Expires toasts / timed cards; true when the screen changed.
+    // Notifications queue: one toast at a time, the next when it ends (at
+    // most kMaxQueued waiting; the oldest waiting one is dropped).
+    static constexpr std::size_t kMaxQueued = 3;
+    void enqueue_toast(HudCard card, SimTime now);
+    std::size_t queued() const { return queue_.size(); }
+    // Expires timed cards (the next queued toast takes over) and steps the
+    // animations; true when the screen changed.
     bool tick(SimTime now);
-    // The cards on screen, bottom first (an alert hides app and home).
+    // The cards on screen, bottom first (a full-screen alert hides the rest).
     std::vector<const HudCard*> visible() const;
+    // The widgets as they look at now: countdown bars, level meters and
+    // blinking parts resolved, and a "还有 N 条" badge on a toast with more
+    // waiting.
+    std::vector<Widget> compose(SimTime now) const;
     const HudCard* card(HudLayer layer) const;
     std::uint32_t version() const { return version_; }
 
@@ -110,10 +132,13 @@ private:
     struct Slot {
         bool used = false;
         HudCard card;
-        SimTime until = 0;
+        SimTime since = 0, until = 0;
+        bool animated = false;
     };
     std::array<Slot, kHudLayers> slots_{};
+    std::deque<HudCard> queue_;
     std::uint32_t version_ = 0;
+    std::uint32_t anim_step_ = 0;
 };
 
 // ---------------------------------------------------------------- templates
@@ -135,8 +160,9 @@ struct HomeInfo {
 HudCard home_card(const HomeInfo& info);
 
 // A notification or a short message in the bottom band.
+// Gone after ttl_ms (5 s), with a bar counting it down.
 HudCard toast_card(const std::string& app, const std::string& title, const std::string& text, Rgb color,
-                   SimTime ttl_ms = 4000);
+                   SimTime ttl_ms = 5000);
 // Any line the old text-only API showed (a reply, a hint).
 HudCard line_card(const std::string& line, SimTime ttl_ms = 4000);
 Rgb app_color(const std::string& app_name);
@@ -144,6 +170,10 @@ Rgb app_color(const std::string& app_name);
 HudCard call_card(const std::string& caller, const std::string& via, bool silenced);
 // Every icon (page 1) and every component (page 2), for checking the renderer.
 HudCard gallery_card(int page);
+// Listening after the wake word: a mic and a moving level meter (bottom band).
+HudCard listening_card(SimTime ttl_ms = 4000);
+// A hazard: a blinking red border and the warning on top, over whatever is up.
+HudCard hazard_card(const std::string& text, SimTime ttl_ms = 3000);
 
 struct NavView {
     std::string dest;

@@ -46,6 +46,9 @@ SceneResult SimSceneModel::analyze(const Frame& frame) {
         case Label::text:
             result.text = detail;
             result.caption = "看到文字：" + detail;
+            result.text_at = frame.truth.at;
+            result.text_x = frame.truth.x;
+            result.text_y = frame.truth.y;
             break;
         case Label::hazard:
             result.caption = detail.empty() ? "前方有障碍物" : "前方危险：" + detail;

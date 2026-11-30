@@ -76,6 +76,8 @@ const char* action_name(GlassesAction action);
 struct ActionDecision {
     GlassesAction action = GlassesAction::none;
     std::string payload;  // QR text or OCR text
+    bool anchored = false;   // translate: where the text is in the image (0..1)
+    float anchor_x = 0.5f, anchor_y = 0.5f;
     std::string why;      // short reason for the log
     std::string missing;  // the user asked for something not in view
     // The scene taxonomy's path ("出行 › 近处车辆") and whether the VLM could

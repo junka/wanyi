@@ -372,6 +372,8 @@ void run_action(const ActionDecision& d, PendingAction& pending, SocContext& ctx
             ctx.speak("已打开" + pending.menu.view.shop + "的菜单，前后滑动选菜，轻触加一份，说下单");
             return;
         case GlassesAction::translate:
+            // The answer will follow the sign it translates.
+            if (d.anchored) ctx.anchor_next_ask(d.anchor_x, d.anchor_y);
             // Short text: the SoC's VLM translates with the frame and the OCR
             // text as a hint; long text or no real model: phone or cloud.
             if (ctx.local_vision_model() && d.payload.size() <= 90) {
@@ -500,6 +502,9 @@ public:
             d.action = GlassesAction::translate;
             d.payload = scene->text;
             d.why = "OCR：外文";
+            d.anchored = scene->text_at;  // the label follows the sign
+            d.anchor_x = scene->text_x;
+            d.anchor_y = scene->text_y;
             run_action(d, pending_, ctx);
             return;
         }

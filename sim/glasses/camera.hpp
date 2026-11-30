@@ -54,6 +54,12 @@ public:
 
     void set_nn_size(int size) { config_.nn_size = size; }
     void set_scene(SceneTruth truth) { truth_ = std::move(truth); }
+    // Where the annotated thing is in the image (0..1).
+    void set_scene_position(float x, float y) {
+        truth_.at = true;
+        truth_.x = x;
+        truth_.y = y;
+    }
     const SceneTruth& scene() const { return truth_; }
 
     // Emits every frame due by now.
