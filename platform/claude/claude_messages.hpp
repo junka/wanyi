@@ -38,6 +38,10 @@ struct ClaudeConfig {
     // invalidates Claude's prompt cache; for large catalogs prefer the
     // server-side tool search tool. Meant for selectors tuned for cost.
     bool per_request_tools = false;
+    // Appended to the agent system prompt: the surface's capability boundary
+    // (link::boundary_prompt, docs/agent-boundaries.md). Fixed per config, so
+    // the prompt cache holds.
+    std::string boundaries;
 };
 
 // One assistant turn that ended in a tool call, kept so the next request of
@@ -65,6 +69,8 @@ constexpr const char* kRefusalFallbackBeta = "server-side-fallback-2026-07-01";
 // Shared with the other model dialects (OpenAI-compatible), so every
 // backend gives the model the same instructions and context.
 const char* agent_system_prompt();
+// The system prompt with a boundary section after it (empty: the prompt alone).
+std::string agent_system_prompt(const std::string& boundaries);
 // The volatile per-turn context: task, summary, facts, recent turns,
 // archive hits and the user's message.
 std::string build_user_content(const InferenceRequest& request);

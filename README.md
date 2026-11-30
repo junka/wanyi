@@ -8,6 +8,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 ## Developer documentation
 
 - [Architecture and design principles](docs/architecture.md)
+- [Agent capability boundary: act / confirm / hand off / refuse, one list per surface](docs/agent-boundaries.md)
 - [Development, build, and test guide](docs/development.md)
 - [Test command handbook (host, device, glasses link)](docs/testing.md)
 - [Realtime multimodal API and wire protocol](docs/realtime-api.md)

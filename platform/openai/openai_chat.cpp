@@ -166,7 +166,7 @@ std::string build_chat_body(const ChatConfig& config, const InferenceRequest& re
         append_tools(body, tools);
     }
     body += ",\"messages\":[{\"role\":\"system\",\"content\":";
-    json::append_string(body, config.system_prompt.empty() ? std::string(claude::agent_system_prompt())
+    json::append_string(body, config.system_prompt.empty() ? claude::agent_system_prompt(config.boundaries)
                                                            : config.system_prompt);
     body += "},{\"role\":\"user\",\"content\":";
     std::string before;

@@ -98,9 +98,6 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel
             log_(now_, "SoC", "事件 " + std::to_string(event_id) + " 交给 " + where);
         }
     });
-    policy_.set("echo", ToolVerdict::allow);
-    policy_.set(kRememberFactTool, ToolVerdict::allow);
-    policy_.set(kInvalidateFactTool, ToolVerdict::allow);
     ContextBudget budget;
     budget.max_tokens = 2048;
     ITaskRouter& router = backends_.router != nullptr ? *backends_.router : local_router_;

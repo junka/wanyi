@@ -10,6 +10,7 @@
 //                 [--no-mdns] [--say TEXT]... [--exit-after SEC] [--trace]
 
 #include "agent/agent_core.hpp"
+#include "capabilities.hpp"
 #include "link_crypto.hpp"
 #include "link_discovery.hpp"
 #include "link_endpoint.hpp"
@@ -228,11 +229,8 @@ int main(int argc, char** argv) {
     GlassesOutput output(endpoint);
     LoopbackNetworkClient network;
     DemoToolExecutor tools;
-    StaticToolPolicy policy;
-    policy.set("echo", ToolVerdict::allow);
-    policy.set("sensor_alert", ToolVerdict::allow);
-    policy.set(kRememberFactTool, ToolVerdict::allow);
-    policy.set(kInvalidateFactTool, ToolVerdict::allow);
+    // Verdicts from the glasses' capability list (docs/agent-boundaries.md).
+    CapabilityPolicy policy(link::glasses_capabilities());
     ContextBudget budget;
     budget.max_tokens = 2048;
     AgentCore core(events, store, router, store, tokens, &compressor, rules, output, &inference,

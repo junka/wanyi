@@ -3,9 +3,11 @@
 #import "AGTPhoneSensors.h"
 
 #include "agent/agent_core.hpp"
+#include "agent/capability.hpp"
 #include "apple_claude_inference.hpp"
 #include "apple_model_router.hpp"
 #include "apple_openai_inference.hpp"
+#include "capabilities.hpp"
 #include "link_codec.hpp"
 #include "link_crypto.hpp"
 #include "link_discovery.hpp"
@@ -400,41 +402,10 @@ private:
 
 class IOSToolExecutor final : public ISystemToolExecutor {
 public:
+    // The phone's capability list (platform/link/capabilities.cpp) is the
+    // one place its tools, their policy and the model's boundary come from.
     bool describe(ToolCatalog& catalog) noexcept override {
-        catalog = ToolCatalog{};
-        struct Entry {
-            const char* name;
-            const char* description;
-            const char* hint;
-            bool user_only;
-        };
-        static const Entry kTools[] = {
-            {"current_time", "Read the device's current local date, time and time zone.",
-             "Unused; pass an empty string.", false},
-            // Read-only: calendar, reminders, contacts, device state (model,
-            // battery, storage, network). Replaces device_info.
-            {agent::link::kPhoneLookupTool, agent::link::kPhoneLookupDescription, agent::link::kPhoneLookupHint,
-             false},
-            {"copy_to_clipboard", "Copy text to the device clipboard so the user can paste it.",
-             "The exact text to copy.", false},
-            {"echo", "Echo the given text back on the device screen.",
-             "The exact text to echo.", false},
-            {"sensor_alert", "Raise a sensor alert on the device.", "The sensor reading.", true},
-            {agent::link::kPhoneSensorsTool,
-             "Read the phone's sensors: the user's place, motion (walk/cycle/drive, speed, heading), "
-             "altitude change, time.",
-             "place | motion | altitude | time | coords | all", false},
-        };
-        for (const Entry& entry : kTools) {
-            ToolDescriptor& tool = catalog.items[catalog.count];
-            if (!tool.name.assign(entry.name) || !tool.description.assign(entry.description) ||
-                !tool.arg_hint.assign(entry.hint)) {
-                return false;
-            }
-            tool.user_only = entry.user_only;
-            ++catalog.count;
-        }
-        return true;
+        return agent::build_tool_catalog(agent::link::phone_capabilities(), catalog);
     }
 
     bool submit(const ToolRequest& request, RequestId& id) noexcept override {
@@ -578,7 +549,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     std::unique_ptr<apple::AppleOpenAIInferenceEngine> openai_inference;
     linux_port::LoopbackNetworkClient network;
     IOSToolExecutor tools;
-    linux_port::StaticToolPolicy policy;
+    agent::CapabilityPolicy policy{agent::link::phone_capabilities()};
     std::unique_ptr<AgentCore> core;
 
     // Glasses link: the endpoint, mDNS browser, and the backends that answer
@@ -994,6 +965,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             config.model = model;
             config.vision = _configuration.supportsVision;
             config.per_request_tools = per_request_tools;
+            config.boundaries = agent::link::boundary_prompt(agent::link::phone_capabilities());
             auto engine_ptr = std::make_unique<agent::apple::AppleOpenAIInferenceEngine>(
                 config, [raw] { raw->signal(); });
             engine_ptr->set_image_lookup(
@@ -1005,6 +977,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         if (!model.empty()) config.model = model;
         if (!base_url.empty()) config.base_url = base_url;
         config.per_request_tools = per_request_tools;
+        config.boundaries = agent::link::boundary_prompt(agent::link::phone_capabilities());
         auto engine_ptr = std::make_unique<agent::apple::AppleClaudeInferenceEngine>(
             config, [raw] { raw->signal(); });
         engine_ptr->set_image_lookup(
@@ -1108,16 +1081,9 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
 
     engine->rules.configure(MakeSensorRuleConfig(_configuration.sensorRules));
 
-    using agent::ToolVerdict;
-    engine->policy.set("current_time", ToolVerdict::allow);
-    engine->policy.set(agent::link::kPhoneLookupTool, ToolVerdict::allow);  // read-only
-    engine->policy.set("copy_to_clipboard",
-                       _configuration.confirmClipboard ? ToolVerdict::ask : ToolVerdict::allow);
-    engine->policy.set("echo", ToolVerdict::allow);
-    engine->policy.set("sensor_alert", ToolVerdict::allow);
-    engine->policy.set(agent::link::kPhoneSensorsTool, ToolVerdict::allow);
-    engine->policy.set(agent::kRememberFactTool, ToolVerdict::allow);
-    engine->policy.set(agent::kInvalidateFactTool, ToolVerdict::allow);
+    // Verdicts come from the capability list; the one setting is whether
+    // copying to the clipboard waits for a yes.
+    engine->policy.set_confirm(agent::link::kClipboardTool, _configuration.confirmClipboard);
 
     agent::ContextBudget budget;
     budget.max_tokens = 2048;

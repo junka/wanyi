@@ -38,6 +38,9 @@ struct ChatConfig {
     double temperature = -1;
     // Replaces the shared agent system prompt when set.
     std::string system_prompt;
+    // Appended to the shared agent system prompt (not to system_prompt): the
+    // capability boundary, as in claude::ClaudeConfig::boundaries.
+    std::string boundaries;
     // Send only the event text, without memory or task context. Small
     // on-device models copy earlier answers from "Recent turns" instead of
     // looking at the image, so the SoC VLM tier runs without them.

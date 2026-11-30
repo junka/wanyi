@@ -22,6 +22,7 @@
 // /status, /report, /play FILE, /quit. The viewer page sends the same.
 
 #include "glasses_simulator.hpp"
+#include "capabilities.hpp"
 #include "link_crypto.hpp"
 #include "link_discovery.hpp"
 #include "link_endpoint.hpp"
@@ -401,6 +402,7 @@ int main(int argc, char** argv) {
         config.base_url = o.cloud_url.empty() ? "https://api.openai.com/v1" : o.cloud_url;
         config.model = o.cloud_model.empty() ? "gpt-5-mini" : o.cloud_model;
         config.per_request_tools = true;
+        config.boundaries = link::boundary_prompt(link::glasses_capabilities());
         cloud = std::make_unique<openai::CurlChatInferenceEngine>(config);
         log(0, "云端", "OpenAI 兼容：" + config.base_url + " " + config.model);
     } else if (o.cloud == "claude") {
@@ -414,6 +416,7 @@ int main(int argc, char** argv) {
         if (!o.cloud_model.empty()) config.model = o.cloud_model;
         if (!o.cloud_url.empty()) config.base_url = o.cloud_url;
         config.per_request_tools = true;
+        config.boundaries = link::boundary_prompt(link::glasses_capabilities());
         cloud = std::make_unique<claude::ClaudeInferenceEngine>(config);
         log(0, "云端", "Claude：" + config.model);
     } else if (!o.cloud.empty()) {

@@ -10,6 +10,7 @@
 //   idle for idle_timeout_ms --> sleep (CSI off, MCU notified)
 
 #include "agent/agent_core.hpp"
+#include "capabilities.hpp"
 #include "app_api.hpp"
 #include "camera.hpp"
 #include "devices.hpp"
@@ -250,7 +251,8 @@ private:
     linux_port::BoundedExtractiveCompressor compressor_;
     linux_port::DemoToolExecutor tools_;
     linux_port::LoopbackNetworkClient network_;
-    linux_port::StaticToolPolicy policy_;
+    // Verdicts from the glasses' capability list (docs/agent-boundaries.md).
+    CapabilityPolicy policy_{link::glasses_capabilities()};
     struct NoRules final : IRuleEngine {
         bool evaluate(const AgentEvent&, AgentDecision&) noexcept override { return false; }
     } rules_;

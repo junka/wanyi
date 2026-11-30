@@ -3,6 +3,7 @@
 // and inference run on a "phone" LinkService (tool round trip included).
 
 #include "agent/agent_core.hpp"
+#include "capabilities.hpp"
 #include "link_codec.hpp"
 #include "link_crypto.hpp"
 #include "link_endpoint.hpp"
@@ -900,9 +901,58 @@ bool test_nav_link() {
     return ok;
 }
 
+// Each surface's capability list holds the invariants, builds its catalog,
+// and gives the model a boundary section (docs/agent-boundaries.md).
+bool test_capability_lists() {
+    bool ok = true;
+    const struct {
+        const char* surface;
+        agent::CapabilitySet set;
+    } lists[] = {{"phone", link::phone_capabilities()}, {"glasses", link::glasses_capabilities()}};
+    for (const auto& l : lists) {
+        const agent::CapabilityCheck check = agent::check_capabilities(l.set);
+        ok = expect_s(check.ok(), std::string(l.surface) + " capability list: " +
+                                      agent::capability_error_text(check.error) + " at " +
+                                      (check.index < l.set.count ? l.set.items[check.index].name : "?")) && ok;
+        agent::ToolCatalog catalog;
+        ok = expect_s(agent::build_tool_catalog(l.set, catalog) && catalog.count > 0,
+                      std::string(l.surface) + " catalog builds") && ok;
+        std::size_t handoffs = 0, refusals = 0;
+        for (std::size_t i = 0; i < l.set.count; ++i) {
+            handoffs += l.set.items[i].bucket == agent::CapabilityBucket::handoff;
+            refusals += l.set.items[i].bucket == agent::CapabilityBucket::refuse;
+        }
+        ok = expect_s(handoffs > 0 && refusals > 0, std::string(l.surface) + " names handoffs and refusals") && ok;
+        const std::string prompt = link::boundary_prompt(l.set);
+        ok = expect_s(prompt.find("Capability boundary") == 0 && prompt.find("Never do these") != std::string::npos &&
+                          prompt.find("-> user") != std::string::npos &&
+                          prompt.find("sensor_alert") == std::string::npos,
+                      std::string(l.surface) + " boundary prompt: sections, owners, no user_only tools") && ok;
+    }
+    // The phone: the same six tools as before, and clipboard asks by default.
+    agent::ToolCatalog phone;
+    agent::build_tool_catalog(link::phone_capabilities(), phone);
+    ok = expect(phone.count == 6 && phone.items[0].name.equals(link::kCurrentTimeTool) &&
+                    phone.items[1].name.equals(link::kPhoneLookupTool) &&
+                    phone.items[5].name.equals(link::kPhoneSensorsTool),
+                "the phone catalog keeps its tools and order") && ok;
+    agent::CapabilityPolicy policy(link::phone_capabilities());
+    agent::ToolRequest clip;
+    clip.name.assign(link::kClipboardTool);
+    agent::ToolRequest pay;
+    pay.name.assign("pay");
+    ok = expect(policy.check(clip, agent::ToolOrigin::model) == agent::ToolVerdict::ask &&
+                    policy.check(pay, agent::ToolOrigin::model) == agent::ToolVerdict::deny,
+                "phone: the clipboard waits for a yes; paying is a handoff, never a tool") && ok;
+    ok = expect(link::boundary_prompt(link::phone_capabilities()).find("copy_to_clipboard.") != std::string::npos,
+                "phone boundary lists the tools that wait for a yes") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_crypto();
     ok = test_codec() && ok;
+    ok = test_capability_lists() && ok;
     ok = test_soc_input() && ok;
     ok = test_pairing() && ok;
     ok = test_remote_core() && ok;

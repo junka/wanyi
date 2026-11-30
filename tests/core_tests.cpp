@@ -1,5 +1,6 @@
 #include "agent/agent_core.hpp"
 #include "agent/basic_rules.hpp"
+#include "agent/capability.hpp"
 #include "agent/compressor_chain.hpp"
 #include "agent/realtime_bridge.hpp"
 #include "agent/tool_selector.hpp"
@@ -2643,6 +2644,91 @@ bool test_tracer() {
     return ok;
 }
 
+// The capability list: invariants, the catalog built from it, and the
+// policy's verdicts (docs/agent-boundaries.md).
+bool test_capabilities() {
+    using agent::Capability;
+    using B = agent::CapabilityBucket;
+    using E = agent::CapabilityEffect;
+    bool ok = true;
+    static constexpr Capability kList[] = {
+        {"clock", B::act, E::read, false, false, "Read the time.", "Unused.", "time stated", nullptr},
+        {"clip", B::confirm, E::local, false, false, "Copy text.", "Text.", "on the clipboard", nullptr},
+        {"pay", B::confirm, E::outward, false, false, "Pay.", "Amount.", "receipt shown", nullptr},
+        {"alarm", B::act, E::local, true, false, "Alarm.", "Reading.", "alarm shown", nullptr},
+        {"remember_fact", B::act, E::local, false, true, "Remember.", "Fact.", "fact listed", nullptr},
+        {"write_calendar", B::handoff, E::read, false, false, "adding events", nullptr, "user saves it", "user"},
+        {"diagnose", B::refuse, E::read, false, false, "diagnosis", nullptr, "suggest a doctor", nullptr},
+    };
+    const agent::CapabilitySet set = agent::capability_set(kList);
+    ok = expect(agent::check_capabilities(set).ok(), "a well-formed capability list passes") && ok;
+
+    agent::ToolCatalog catalog;
+    ok = expect(agent::build_tool_catalog(set, catalog) && catalog.count == 4 &&
+                    catalog.items[0].name.equals("clock") && catalog.items[3].name.equals("alarm") &&
+                    catalog.items[3].user_only && catalog.items[1].name.equals("clip") &&
+                    catalog.items[2].name.equals("pay"),
+                "the catalog holds the tools in order, without builtins, handoffs or refusals") && ok;
+
+    const auto bad = [](const Capability& c) {
+        const Capability one[] = {c};
+        return agent::check_capabilities(agent::capability_set(one)).error;
+    };
+    ok = expect(bad({"send", B::act, E::outward, false, false, "Send.", "Text.", "sent", nullptr}) ==
+                    agent::CapabilityError::outward_needs_confirm,
+                "an outward tool cannot run without a yes") && ok;
+    ok = expect(bad({"x", B::act, E::read, false, false, "X.", "Arg.", "", nullptr}) ==
+                    agent::CapabilityError::missing_text,
+                "every tool states when it is done") && ok;
+    ok = expect(bad({"x", B::handoff, E::read, false, false, "x", nullptr, "next", nullptr}) ==
+                    agent::CapabilityError::missing_text,
+                "a handoff names who takes it") && ok;
+    ok = expect(bad({"x", B::refuse, E::read, true, false, "x", nullptr, "no", nullptr}) ==
+                    agent::CapabilityError::not_a_tool,
+                "a refusal is not a tool") && ok;
+    const std::string long_text(200, 'a');
+    ok = expect(bad({"x", B::act, E::read, false, false, long_text.c_str(), "Arg.", "done", nullptr}) ==
+                    agent::CapabilityError::too_long,
+                "a description must fit the catalog") && ok;
+    static constexpr Capability kTwice[] = {
+        {"a", B::act, E::read, false, false, "A.", "Arg.", "done", nullptr},
+        {"a", B::refuse, E::read, false, false, "a", nullptr, "no", nullptr},
+    };
+    ok = expect(agent::check_capabilities(agent::capability_set(kTwice)).error ==
+                    agent::CapabilityError::duplicate_name && agent::check_capabilities(agent::capability_set(kTwice)).index == 1,
+                "names are unique and the check points at the entry") && ok;
+
+    agent::CapabilityPolicy policy(set);
+    const auto verdict = [&policy](const char* name, agent::ToolOrigin origin) {
+        agent::ToolRequest r;
+        r.name.assign(name);
+        return policy.check(r, origin);
+    };
+    using agent::ToolOrigin;
+    using agent::ToolVerdict;
+    ok = expect(verdict("clock", ToolOrigin::model) == ToolVerdict::allow &&
+                    verdict("clip", ToolOrigin::model) == ToolVerdict::ask &&
+                    verdict("pay", ToolOrigin::model) == ToolVerdict::ask &&
+                    verdict("pay", ToolOrigin::realtime) == ToolVerdict::ask &&
+                    verdict("remember_fact", ToolOrigin::model) == ToolVerdict::allow,
+                "act runs, confirm asks") && ok;
+    ok = expect(verdict("alarm", ToolOrigin::model) == ToolVerdict::deny &&
+                    verdict("alarm", ToolOrigin::rule) == ToolVerdict::allow &&
+                    verdict("clip", ToolOrigin::rule) == ToolVerdict::allow,
+                "user_only tools run for rules only; rules skip the yes") && ok;
+    ok = expect(verdict("write_calendar", ToolOrigin::model) == ToolVerdict::deny &&
+                    verdict("diagnose", ToolOrigin::rule) == ToolVerdict::deny &&
+                    verdict("made_up", ToolOrigin::model) == ToolVerdict::deny,
+                "handoffs, refusals and unlisted names are denied") && ok;
+    ok = expect(policy.set_confirm("clip", false) && verdict("clip", ToolOrigin::model) == ToolVerdict::allow &&
+                    policy.set_confirm("clock", true) && verdict("clock", ToolOrigin::model) == ToolVerdict::ask,
+                "a setting moves a local tool between act and confirm") && ok;
+    ok = expect(!policy.set_confirm("pay", false) && verdict("pay", ToolOrigin::model) == ToolVerdict::ask &&
+                    !policy.set_confirm("write_calendar", false),
+                "an outward tool always asks; a handoff cannot become a tool") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_fixed_text_bounds();
     ok = test_archive_opt_in_policy() && ok;
@@ -2672,6 +2758,7 @@ int main() {
     ok = test_tool_approval() && ok;
     ok = test_realtime_bridge_tool_policy() && ok;
     ok = test_tool_catalog() && ok;
+    ok = test_capabilities() && ok;
     ok = test_memory_tools() && ok;
     ok = test_fact_invalidation() && ok;
     ok = test_chained_compressor() && ok;

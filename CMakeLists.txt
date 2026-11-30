@@ -9,6 +9,7 @@ option(AGENT_WITH_SQLITE "Build the durable SQLite task store (needs SQLite >= 3
 add_library(agent_core
     src/agent_core.cpp
     src/basic_rules.cpp
+    src/capability.cpp
     src/compressor_chain.cpp
     src/realtime_bridge.cpp
     src/task_stack.cpp
@@ -67,6 +68,7 @@ add_library(agent_link
     platform/link/notify_filter.cpp
     platform/link/nav_link.cpp
     platform/link/workout_link.cpp
+    platform/link/capabilities.cpp
 )
 target_include_directories(agent_link PUBLIC platform/link)
 target_link_libraries(agent_link PUBLIC agent_llm Threads::Threads)

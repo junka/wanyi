@@ -50,6 +50,15 @@ std::size_t utf8_prefix(const std::string& text, std::size_t limit) {
 
 const char* agent_system_prompt() { return kAgentSystemPrompt; }
 
+std::string agent_system_prompt(const std::string& boundaries) {
+    std::string prompt = kAgentSystemPrompt;
+    if (!boundaries.empty()) {
+        prompt += "\n\n";
+        prompt += boundaries;
+    }
+    return prompt;
+}
+
 std::string build_user_content(const InferenceRequest& request) {
     std::string content;
     const TaskSnapshot& task = request.task;
@@ -113,7 +122,7 @@ std::string build_request_body(const ClaudeConfig& config,
         body += ",\"fallbacks\":\"default\"";
     }
     body += ",\"system\":";
-    json::append_string(body, kAgentSystemPrompt);
+    json::append_string(body, agent_system_prompt(config.boundaries));
 
     const std::vector<ToolSpec> tools =
         config.per_request_tools ? tools_from_catalog(request.tools) : config.tools;

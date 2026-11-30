@@ -125,6 +125,8 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 ### 工具审批
 
+手机和眼镜的工具目录、审批策略和给模型的边界说明都从同一张能力清单生成（`CapabilityPolicy`、`build_tool_catalog`），见 [agent-boundaries.md](agent-boundaries.md)。下面是核心的审批机制。
+
 每次工具调用执行前，核心先问可选的 `IToolPolicy::check(request, origin)`，得到 `allow`、`deny` 或 `ask`（未注入策略时全部允许）。策略必须同步且有界，例如本地规则表，不能是网络往返。Linux 的 `StaticToolPolicy` 按工具名查表，未列出的工具默认拒绝。
 
 - `deny`：工具不执行。模型发起的调用以失败步骤 `"tool denied by policy"` 交回模型；规则引擎发起的调用直接让本轮失败。
@@ -259,7 +261,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - Linux router 不做语义意图分类；Linux inference、network 和 tool 都是确定性桩。`platform/claude/` 提供真实的 Claude Messages API 推理 adapter（libcurl，可选构建），用于主机平台端到端验证；路由、计数与压缩仍为桩。
 - Linux store 不落盘、不加密、不跨进程保留；archive 只做精确子串搜索。持久化由 `platform/sqlite/` 的 SQLite store 提供（见 [storage.md](storage.md)），尚无语义检索与跨任务检索。
 - Linux tokenizer 是字节近似；压缩器是抽取式截断，不是模型摘要。
-- 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索、统一工具授权或自动 PII 识别。
+- 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索或自动 PII 识别；工具授权按设备各一张能力清单（见 agent-boundaries.md），尚无跨设备的统一授权。
 - 当前单活跃任务加暂停目录，不支持多个并行 Agent 执行，也无持久化事件队列和自动重试机制。核心是单轮在途状态机，支持按等待计时的超时与显式取消，但没有自动重试（见第 3 节）。
 - 多模态实时 API 已定义固定容量 session/turn/packet/event 契约并有 Linux loopback 验证；媒体字节不内嵌于公共事件类型。`RealtimeAgentBridge` 已实现实时 turn 到任务路由/记忆/本地工具的回传，但仍是验证级实现，且没有生产 WebSocket/WebRTC adapter。
 

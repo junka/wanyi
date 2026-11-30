@@ -29,6 +29,7 @@ set(CMAKE_OBJCXX_STANDARD 17)
 add_library(agent_ios STATIC
     ${AGENT_ROOT}/src/agent_core.cpp
     ${AGENT_ROOT}/src/basic_rules.cpp
+    ${AGENT_ROOT}/src/capability.cpp
     ${AGENT_ROOT}/src/compressor_chain.cpp
     ${AGENT_ROOT}/src/realtime_bridge.cpp
     ${AGENT_ROOT}/src/task_stack.cpp
@@ -52,6 +53,7 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/notify_filter.cpp
     ${AGENT_ROOT}/platform/link/nav_link.cpp
     ${AGENT_ROOT}/platform/link/workout_link.cpp
+    ${AGENT_ROOT}/platform/link/capabilities.cpp
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
     ${AGENT_ROOT}/platform/apple/apple_model_router.mm
     ${AGENT_ROOT}/platform/apple/apple_messages_client.mm
