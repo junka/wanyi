@@ -1,6 +1,6 @@
 # MCU 常开感知：STM32N6 与 TinyML 选型
 
-本文记录眼镜 MCU 侧常开视觉感知的选型结论、在模拟器里的落地方式，以及所依据的公开资料。模拟器的整体结构见 [glasses-sim.md](glasses-sim.md)。
+本文记录眼镜 MCU 侧常开视觉感知的选型结论、在模拟器里的落地方式，以及所依据的公开资料。模拟器的整体结构见 [glasses-sim.md](glasses-sim.md)，MCU 在整机物料中的位置见 [bom.md](bom.md)。
 
 ## 1. 结论
 

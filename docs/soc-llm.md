@@ -55,7 +55,7 @@
 
 ## 6. 待确认
 
-- 目标方案的内存容量和类型（2 GB 还是 4 GB，LPDDR4X 还是 LPDDR5，位宽），这直接决定上表落在哪一档。
+- 目标方案的内存容量和类型（2 GB 还是 4 GB，LPDDR4X 还是 LPDDR5，位宽），这直接决定上表落在哪一档。当前 BOM 取 2 GB LPDDR4X（[bom.md](bom.md)），所以第 3–5 节按 2 GB 的一档执行。
 - 在 AR1 上实测：用高通 QAIRT / Genie 跑 W4A16 模型，记录首字延迟、每秒 token 数、内存峰值和功耗。Qualcomm AI Hub 已有针对骁龙优化的 [Qwen3-1.7B](https://huggingface.co/qualcomm/Qwen3-1.7B)、[Qwen2.5-1.5B-Instruct](https://aihub.qualcomm.com/models/qwen2_5_1_5b_instruct)、[Llama-3.2-1B](https://aihub.qualcomm.com/models/llama_v3_2_1b_instruct) 等，但公开页面列出的是手机和 PC 芯片，没有 AR1；AR1 的 SDK 一般要通过高通合作渠道获取。
 - 许可：Qwen 系列为 Apache-2.0；Llama 3.2 和 Gemma 有各自的使用条款，商用前要核对。
 

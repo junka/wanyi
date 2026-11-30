@@ -361,8 +361,11 @@ bool test_jpeg() {
     std::FILE* p = ::popen(("ffprobe -v error -show_entries stream=width,height -of csv=p=0 " + path +
                             " 2>&1").c_str(), "r");
     char line[128] = {};
-    std::fgets(line, sizeof(line), p);
-    ::pclose(p);
+    if (p != nullptr) {
+        const char* got = std::fgets(line, sizeof(line), p);
+        (void)got;
+        ::pclose(p);
+    }
     const int rc = std::system(("ffmpeg -v error -i " + path + " -f null - 2>glasses_sim_test.err").c_str());
     std::FILE* err = std::fopen("glasses_sim_test.err", "r");
     char err_line[256] = {};

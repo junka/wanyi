@@ -21,6 +21,7 @@
 // Simplification: regions are axis-aligned boxes (connected components),
 // not the rotated rectangles of the reference; tilted text reads worse.
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
