@@ -1,0 +1,30 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "android",
+      "displayName": "Android (NDK, arm64-v8a)",
+      "description": "The portable agent core and host adapters as a static library for the Android app. Needs the NDK: set ANDROID_NDK_HOME (or pass -DANDROID_NDK_ROOT). libcurl and SQLite are port-supplied; see android/CMakeLists.txt for the switches.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-android",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-26",
+        "ANDROID_STL": "c++_shared",
+        "WANYI_WITH_HTTP": "ON",
+        "WANYI_WITH_SQLITE": "ON",
+        "WANYI_WITH_LINK": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "android", "configurePreset": "android", "jobs": 8 }
+  ]
+}

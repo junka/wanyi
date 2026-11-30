@@ -27,6 +27,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [Phone notifications to the glasses over ANCS, with filter rules set on the phone](docs/phone-notify.md)
 - [Full-color glasses display: home, notifications, navigation, menu ordering, payment](docs/hud-ui.md)
 - [iOS client](ios/README.md)
+- [Android port build wiring](android/README.md)
 - [Storage design (SQLite)](docs/storage.md)
 - [Cloud sync design (per-user drive backups; schema reservations done)](docs/cloud-sync.md)
 
@@ -200,7 +201,11 @@ token counting and compression remain the deterministic Linux adapters.
 ## Porting notes
 
 - **Android:** build `agent_core` with the NDK and implement the interfaces via
-  JNI/NDK adapters.
+  JNI/NDK adapters. `android/CMakeLists.txt` builds the shared port source list
+  (`cmake/port_library.cmake`) as one static library, including the libcurl
+  transport and model router in `platform/http/` (the host counterpart of
+  Apple's NSURLSession adapters). The same list is compiled and checked on the
+  host by `port_wiring_tests`; see [docs/porting.md](docs/porting.md).
 - **iOS:** build with an iOS CMake toolchain or Xcode and bridge Swift using
   Objective-C++.
 - **SoC Linux:** replace demo adapters with production inference, tokenizer,

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,14 @@ public:
     // tool list invalidates the prompt cache, so set it once at startup.
     void set_tools(std::vector<ToolSpec> tools) { config_.tools = std::move(tools); }
 
+    // Declare each request's own tools (serving the glasses over the link).
+    void set_per_request_tools(bool on) { config_.per_request_tools = on; }
+
+    // Images attached to an event, looked up on every submit for that event
+    // (each tool step resends them). Called on the core thread.
+    using ImageLookup = std::function<std::vector<ImageInput>(std::uint32_t event_id)>;
+    void set_image_lookup(ImageLookup lookup) { images_ = std::move(lookup); }
+
     // Diagnostic for the most recent failure (HTTP status, API error type,
     // refusal, parse error). Never contains the API key.
     const std::string& last_error() const noexcept { return last_error_; }
@@ -62,6 +71,7 @@ private:
     void drive() noexcept;
 
     ClaudeConfig config_;
+    ImageLookup images_;
     void* multi_ = nullptr;  // CURLM*
     std::array<Slot, kMaxInFlight> slots_{};
     RequestId next_id_ = 0;

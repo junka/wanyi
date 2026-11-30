@@ -83,7 +83,11 @@ bool ClaudeInferenceEngine::submit(const InferenceRequest& request,
     next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
     slot->id = next_id_;
     slot->easy = easy;
-    slot->body = build_request_body(config_, request, turns);
+    std::vector<ImageInput> images;
+    if (images_) {
+        images = images_(request.event.id);
+    }
+    slot->body = build_request_body(config_, request, turns, images);
 
     const std::string key_header = "x-api-key: " + config_.api_key;
     curl_slist* headers = nullptr;

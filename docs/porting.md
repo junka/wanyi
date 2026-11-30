@@ -54,12 +54,38 @@ Linux 是行为和算法验证基线。当前仓库只带有内存型验证 adap
 
 使用 Android NDK 将纯 C++ 核心编译进 `.so`。JNI/Kotlin 层负责生命周期、权限、网络与系统服务桥接；不要让 JNI 对象或 `JNIEnv*` 进入核心库。
 
-- 在 JNI 调用线程中将 Java 字符串和对象转换到固定容量 C++ 值类型，并检查编码、长度和转换失败。
+注册了 port 库（见下）后，可以直接复用的部分和 iOS 完全一致：
+
+| 层 | 来源 | 说明 |
+| --- | --- | --- |
+| 核心 + 可移植 adapter | `cmake/port_library.cmake` 的 core 源列表 | 与 iOS 同一份代码，含 `platform/linux` 的验证 adapter（它本身就是可移植主机代码） |
+| 模型协议映射 | `platform/claude`、`platform/openai` | 无传输，纯请求/响应映射 |
+| libcurl 传输 + 路由器 + 引擎 | `platform/http`、`platform/claude/claude_inference`、`platform/openai/openai_inference` | `http::HttpClient` 是 Apple `AppleMessagesClient` 的主机版；`http::CurlModelTaskRouter` 是 `AppleModelTaskRouter` 的对应实现 |
+| 眼镜链路 | `platform/link` | POSIX TCP、配对、RPC、通知过滤 |
+| SQLite 持久化 | `platform/sqlite` | 需自备 sqlite3（见下） |
+
+`android/CMakeLists.txt` 用 `wanyi_add_port_library()` 把这些编成一个静态库 `wanyi_agent`，供 JNI 门面链接进 `libwanyi_agent.so`。主机上由根 `ctest` 的 `port_wiring_tests` 和 `http_router_tests` 验证同一份源列表能编译、链接并工作：
+
+```sh
+cmake --preset strict -DAGENT_BUILD_PORT_LIBRARY=ON   # 构建 wanyi_port_check
+ctest --test-dir build-strict -R "port_wiring|http_router"
+```
+
+Android 特有的接入点：
+
+- **libcurl**：NDK 不提供。为目标 ABI 交叉编译 libcurl（或静态库）后设 `CMAKE_PREFIX_PATH`；没有时配置 `-DWANYI_WITH_HTTP=OFF`，App 退回离线 Stub 后端（与 iOS 未填 Key 时同一条路径，不静默降级——`backendDescription` 会写明）。
+- **SQLite**：NDK 导出 `sqlite3` 符号但**没有头文件**，也不能保证 FTS5。vendor SQLite amalgamation 为 `sqlite3.c`，配置 `-DSQLITE3_AMALGAMATION=<path>`（`android/CMakeLists.txt` 会加 `SQLITE_ENABLE_FTS5`，`docs/storage.md` 的 trigram 子串检索依赖它）。缺省时 `-DWANYI_WITH_SQLITE=OFF`，任务只留内存。
+- **mDNS 发现**：NDK 无 `dns_sd.h`，`platform/link/link_discovery.cpp` 自动走文档化的降级分支（`discovery_available()` 返回 `false`，只支持手填地址）。App 用 `NsdManager` 找眼镜后把 host 填进 `LinkConfig.host`，核心不改。
+- **JNI 门面**：照 `ios/AgentBridge/AGTAgent.h` 的公开 API 写 Kotlin/JNI 层，保留同样的“单核心线程 + 命令队列 + 主线程回调”模型（`AGTAgent.mm:527-877` 是可移植的参考实现）。Java 字符串在进入核心前转成固定容量的 C++ 值类型并检查长度/编码。
+- **传输不要各写一套**：用 `http::HttpClient`，别在 JNI 里另写 OkHttp 请求后手动拼 JSON——协议映射已经在 `platform/claude`/`platform/openai` 里，重写会和 iOS 漂移。
+
+其余建议：
+
 - 网络、数据库和推理调用放在平台 worker；`poll()` 从完成队列读取结果。
-- WebSocket v1 可先复用 Android TLS/WebSocket 能力；若采用 WebRTC，则音视频走媒体轨、控制/转写走 DataChannel，保持 `IRealtimeSession` 不变。
 - 传感器/音频回调向 `IEventQueue` 投递轻量事件，不从回调直接执行 Agent。
-- 用 CMake Android toolchain 单独构建核心目标；可在 host Linux 跑核心测试，在设备上补集成测试。
 - Vulkan、NNAPI 或厂商 NPU 后端应封装在 `IInferenceEngine` 或新增计算接口中；当前核心并没有通用 `ComputeTask` API。
+
+**本仓库尚未验证的部分**：`android/` 只有 CMake 接线，没有 JNI 门面、Gradle 工程或移动端 CI（缺 NDK 工具链与设备）。主机侧已验证的是 port 源列表与路由器；真机上的交叉编译、`libwanyi_agent.so` 打包、`NsdManager`、`NotificationListenerService` 等仍需在设备上补测。
 
 ## 5. iOS
 
@@ -71,7 +97,7 @@ Linux 是行为和算法验证基线。当前仓库只带有内存型验证 adap
 - 遵循 iOS 后台执行限制；异步请求必须允许挂起/恢复，并避免假设进程长期存活。
 - 通过 host 构建验证通用核心，再在 Xcode 做架构切片、签名和设备集成验证。
 
-iOS 已有可运行的参考客户端：[`ios/`](../ios/README.md)（SwiftUI + Objective-C++ 桥接 `AGTAgent`，NSURLSession 版 Claude 引擎 `platform/apple/`，桥接层在 macOS 主机上由 `apple_bridge_tests` 覆盖）。Android 仍没有 toolchain 文件、桥接层或移动端 CI，上述步骤是接入建议。
+iOS 已有可运行的参考客户端：[`ios/`](../ios/README.md)（SwiftUI + Objective-C++ 桥接 `AGTAgent`，NSURLSession 版 Claude 引擎 `platform/apple/`，桥接层在 macOS 主机上由 `apple_bridge_tests` 覆盖）。Android 已有 port 库接线（`android/`）和主机验证（`port_wiring_tests`），但还没有 JNI 门面或 Gradle 工程，见第 4 节。
 
 ## 6. SoC Linux / AI 眼镜
 

@@ -5,6 +5,11 @@ option(AGENT_BUILD_LINUX_DEMO "Build the Linux service-side demo" ON)
 option(AGENT_BUILD_TESTS "Build the core tests" ON)
 option(AGENT_WITH_CLAUDE "Build the Claude API inference adapter (needs libcurl)" ON)
 option(AGENT_WITH_SQLITE "Build the durable SQLite task store (needs SQLite >= 3.34)" ON)
+# Build the port source list (cmake/port_library.cmake) as one library on the
+# host, with every optional layer, plus a wiring check. This is what
+# android/CMakeLists.txt links; verifying it here means the port cannot drift
+# from the sources this build tests.
+option(AGENT_BUILD_PORT_LIBRARY "Build and check the shared port source list (cmake/port_library.cmake)" OFF)
 
 add_library(agent_core
     src/agent_core.cpp
@@ -102,6 +107,21 @@ if(AGENT_WITH_CLAUDE)
         target_compile_features(agent_claude PUBLIC cxx_std_17)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(agent_claude PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        # The shared libcurl transport and the model-backed task router on top
+        # of it (platform/http): the host counterpart of Apple's NSURLSession
+        # client. Android, Linux and SoC ports use this instead of the Apple
+        # adapters; see docs/porting.md.
+        add_library(agent_http
+            platform/http/http_client.cpp
+            platform/http/http_router.cpp
+        )
+        target_include_directories(agent_http PUBLIC platform/http)
+        target_link_libraries(agent_http PUBLIC agent_llm PRIVATE CURL::libcurl)
+        target_compile_features(agent_http PUBLIC cxx_std_17)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(agent_http PRIVATE -Wall -Wextra -Wpedantic)
         endif()
     else()
         message(STATUS "libcurl not found; Claude adapter disabled")
@@ -293,6 +313,11 @@ if(AGENT_BUILD_TESTS)
         target_link_libraries(claude_adapter_tests PRIVATE agent_claude)
         add_test(NAME claude_adapter_tests COMMAND claude_adapter_tests)
 
+        # The shared libcurl transport and the router built on it.
+        add_executable(http_router_tests tests/http_router_tests.cpp)
+        target_link_libraries(http_router_tests PRIVATE agent_http)
+        add_test(NAME http_router_tests COMMAND http_router_tests)
+
         # Live API test: skipped (exit 77) unless ANTHROPIC_API_KEY and
         # AGENT_E2E=1 are set. Run with: AGENT_E2E=1 ctest -L e2e
         add_executable(claude_e2e tests/claude_e2e.cpp)
@@ -300,6 +325,30 @@ if(AGENT_BUILD_TESTS)
         add_test(NAME claude_e2e COMMAND claude_e2e)
         set_tests_properties(claude_e2e PROPERTIES
             LABELS e2e SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+endif()
+
+# Host check of the shared port source list (cmake/port_library.cmake), which
+# android/CMakeLists.txt links: every optional layer compiled together.
+if(AGENT_BUILD_PORT_LIBRARY)
+    # One library from the source list android/CMakeLists.txt links, with every
+    # optional layer this build found, plus a check that each one is present.
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/port_library.cmake)
+    set(WANYI_PORT_CHECK_OPTIONS)
+    if(TARGET agent_sqlite)
+        list(APPEND WANYI_PORT_CHECK_OPTIONS WITH_SQLITE)
+    endif()
+    if(TARGET agent_http)
+        list(APPEND WANYI_PORT_CHECK_OPTIONS WITH_HTTP)
+    endif()
+    if(APPLE OR UNIX)
+        list(APPEND WANYI_PORT_CHECK_OPTIONS WITH_LINK)
+    endif()
+    wanyi_add_port_library(wanyi_port_check ${WANYI_PORT_CHECK_OPTIONS})
+    if(AGENT_BUILD_TESTS)
+        add_executable(port_wiring_tests tests/port_wiring_tests.cpp)
+        target_link_libraries(port_wiring_tests PRIVATE wanyi_port_check)
+        add_test(NAME port_wiring_tests COMMAND port_wiring_tests)
     endif()
 endif()
 
