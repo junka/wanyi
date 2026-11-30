@@ -363,7 +363,9 @@ bool test_jpeg() {
     char line[128] = {};
     if (p != nullptr) {
         const char* got = std::fgets(line, sizeof(line), p);
-        (void)got;
+        if (got == nullptr) {
+            line[0] = '\0';
+        }
         ::pclose(p);
     }
     const int rc = std::system(("ffmpeg -v error -i " + path + " -f null - 2>glasses_sim_test.err").c_str());
