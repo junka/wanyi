@@ -32,6 +32,17 @@
 	<string>语音输入、通话和唤醒词需要语音识别。优先在本机识别；若系统未开启“听写”，音频会发送给 Apple 识别。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>眼镜或你提问时，把所在地点（店名、街区）和移动速度提供给 Agent，让回答更贴合当下；坐标只在需要导航时使用。</string>
+	<key>NSHealthShareUsageDescription</key>
+	<string>跑步时读取 Apple Watch 的心率，显示在眼镜上并按心率区间提醒。</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>跑步结束后把这次跑步（距离、心率带的心率）保存到“健康”。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>连接心率带或打开了心率广播的手表，跑步时把心率显示在眼镜上。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+		<string>bluetooth-central</string>
+	</array>
 	<key>NSMotionUsageDescription</key>
 	<string>识别你在步行、骑行还是乘车，以及上下楼时的高度变化，帮助 Agent 和眼镜判断场景。</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>

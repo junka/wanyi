@@ -172,6 +172,10 @@ typedef NS_ENUM(NSInteger, AGTGlassesEventKind) {
     // ANCS (docs/phone-notify.md). text: a JSON array of
     // {"id","name","count","shown","filtered"}.
     AGTGlassesEventNotifyStats,
+    // Something the wearer asked the glasses to have the phone do
+    // (soc_action). actionKind: "pay", "open_link", "workout" (text: start,
+    // pause, resume or end), ...; text: its payload.
+    AGTGlassesEventAction,
 } NS_SWIFT_NAME(GlassesEventKind);
 
 NS_SWIFT_NAME(GlassesEvent)
@@ -185,6 +189,35 @@ NS_SWIFT_NAME(GlassesEvent)
 @property (nonatomic, readonly) uint32_t taskId;
 // Status only; -1 when unknown.
 @property (nonatomic, readonly) NSInteger battery;
+// Action only.
+@property (nonatomic, readonly, copy) NSString *actionKind;
+@end
+
+typedef NS_ENUM(NSInteger, AGTWorkoutState) {
+    AGTWorkoutStateStart,
+    AGTWorkoutStateRun,
+    AGTWorkoutStatePause,
+    AGTWorkoutStateEnd,
+} NS_SWIFT_NAME(WorkoutState);
+
+typedef NS_ENUM(NSInteger, AGTRunBackdrop) {
+    AGTRunBackdropData,  // the numbers alone
+    AGTRunBackdropNav,   // the next turn
+    AGTRunBackdropMap,   // the route map, dimmed behind the numbers
+} NS_SWIFT_NAME(RunBackdrop);
+
+// One workout update for the glasses' run screen (platform/link/workout_link.hpp).
+NS_SWIFT_NAME(WorkoutFrame)
+@interface AGTWorkoutFrame : NSObject
+@property (nonatomic) AGTWorkoutState state;
+@property (nonatomic) NSInteger seconds;       // moving time
+@property (nonatomic) double meters;
+@property (nonatomic) NSInteger paceSeconds;   // per km, 0 unknown
+@property (nonatomic) NSInteger averagePaceSeconds;
+@property (nonatomic) NSInteger heartRate;     // bpm, 0 no source
+@property (nonatomic) NSInteger heartRateAge;  // seconds since that sample
+@property (nonatomic) NSInteger maxHeartRate;  // default 190
+@property (nonatomic) AGTRunBackdrop backdrop; // default map
 @end
 
 @class AGTAgent;
@@ -275,6 +308,9 @@ NS_SWIFT_NAME(Agent)
 // "quiet","burst","im_calls","only_when_worn"}; missing fields keep their
 // defaults). NO when not connected or the JSON is malformed.
 - (BOOL)sendNotifyRulesToGlasses:(NSString *)rulesJSON NS_SWIFT_NAME(sendNotifyRules(_:));
+// A workout update for the run screen (every few seconds while running).
+// NO when not connected.
+- (BOOL)sendWorkoutToGlasses:(AGTWorkoutFrame *)frame NS_SWIFT_NAME(sendWorkout(_:));
 // Pair with the code the glasses show (reconnects at once).
 - (void)pairGlassesWithCode:(NSString *)code NS_SWIFT_NAME(pairGlasses(code:));
 // Drop the pairing with the connected (or last seen) glasses.

@@ -3,6 +3,7 @@
 // loopback HTTP server. Run with ctest on a Mac (target apple_bridge_tests).
 
 #import "AGTAgent.h"
+#include "workout_link.hpp"
 
 #include "apple_claude_inference.hpp"
 #include "apple_model_router.hpp"
@@ -593,6 +594,39 @@ static void TestGlassesLink() {
         }
         return got_input;
     }));
+
+    // "开始跑步" said to the glasses reaches the phone; the phone's workout
+    // updates reach the glasses.
+    soc.send(link::soc_action_frame("workout", "start"));
+    CHECK(RunUntil(^{
+        for (AGTGlassesEvent* e in recorder.glasses) {
+            if (e.kind == AGTGlassesEventAction && [e.actionKind isEqualToString:@"workout"] &&
+                [e.text isEqualToString:@"start"]) return true;
+        }
+        return false;
+    }));
+    AGTWorkoutFrame* run = [AGTWorkoutFrame new];
+    run.seconds = 312;
+    run.meters = 1004.6;
+    run.paceSeconds = 305;
+    run.heartRate = 152;
+    run.heartRateAge = 1;
+    run.backdrop = AGTRunBackdropNav;
+    CHECK([agent sendWorkoutToGlasses:run]);
+    __block link::WorkoutMsg got_run;
+    __block bool got_workout = false;
+    CHECK(RunUntil(^{
+        link::LinkMessage message;
+        while (soc_ptr->receive(message)) {
+            link::json::Value v;
+            std::string err;
+            got_workout = got_workout || (message.type == "workout" && link::json::parse(message.json, v, err) &&
+                                          link::read_workout(v, got_run));
+        }
+        return got_workout;
+    }));
+    CHECK(got_run.meters == 1005 && got_run.hr == 152 && got_run.pace_s == 305 &&
+          got_run.view == link::RunBackdrop::nav && got_run.state == link::WorkoutState::run);
     [agent stop];
     CHECK(RunUntil(^{ return soc_ptr->status().state == link::LinkState::listening; }));
     soc.stop();

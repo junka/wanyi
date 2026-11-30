@@ -66,7 +66,7 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     nav.active = [mcu] { return mcu->navigating(); };
     soc_->set_nav_hooks(std::move(nav));
     SocNode::WorkoutHooks run;
-    run.command = [this](const std::string& c) { return phone_workout(c); };
+    run.command = [this](const std::string& c) { return workout_remote_ ? workout_remote_(c) : phone_workout(c); };
     run.backdrop = [mcu](link::RunBackdrop b) { mcu->set_run_backdrop(b); };
     run.active = [mcu] { return mcu->working_out(); };
     soc_->set_workout_hooks(std::move(run));

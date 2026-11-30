@@ -13,6 +13,7 @@
 #include "link_rpc.hpp"
 #include "linux_adapters.hpp"
 #include "notify_filter.hpp"
+#include "workout_link.hpp"
 #include "pairing_store.hpp"
 #include "phone_context.hpp"
 #include "sqlite_store.hpp"
@@ -201,6 +202,7 @@ static std::uint64_t AGTWallClockMs() {
         _kind = kind;
         _text = [text copy];
         _battery = -1;
+        _actionKind = @"";
     }
     return self;
 }
@@ -214,6 +216,21 @@ static std::uint64_t AGTWallClockMs() {
 
 - (void)setBattery:(NSInteger)battery {
     _battery = battery;
+}
+
+- (void)setActionKind:(NSString*)kind {
+    _actionKind = [kind copy];
+}
+@end
+
+@implementation AGTWorkoutFrame
+- (instancetype)init {
+    if ((self = [super init])) {
+        _state = AGTWorkoutStateRun;
+        _maxHeartRate = 190;
+        _backdrop = AGTRunBackdropMap;
+    }
+    return self;
 }
 @end
 
@@ -780,6 +797,15 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             link::json::write(text, *apps);
             deliver_glasses([[AGTGlassesEvent alloc] initWithKind:AGTGlassesEventNotifyStats
                                                              text:AGTString(text.c_str())]);
+        } else if (message.type == "soc_action") {
+            const link::json::Value* kind = value.get("kind");
+            const link::json::Value* payload = value.get("payload");
+            if (kind == nullptr) return;
+            AGTGlassesEvent* object = [[AGTGlassesEvent alloc]
+                initWithKind:AGTGlassesEventAction
+                        text:AGTString(payload != nullptr ? payload->str().c_str() : "")];
+            [object setActionKind:AGTString(kind->str().c_str())];
+            deliver_glasses(object);
         } else if (message.type == "soc_status") {
             const link::json::Value* state = value.get("state");
             const link::json::Value* battery = value.get("battery");
@@ -1344,6 +1370,30 @@ static const char* AGTImageMediaType(NSData* data) {
         return NO;
     }
     return _engine->link->send(agent::link::notify_rules_frame(rules));
+}
+
+- (BOOL)sendWorkoutToGlasses:(AGTWorkoutFrame*)frame {
+    if (!_running || !_engine->link || frame == nil) return NO;
+    agent::link::WorkoutMsg m;
+    switch (frame.state) {
+        case AGTWorkoutStateStart: m.state = agent::link::WorkoutState::start; break;
+        case AGTWorkoutStateRun: m.state = agent::link::WorkoutState::run; break;
+        case AGTWorkoutStatePause: m.state = agent::link::WorkoutState::pause; break;
+        case AGTWorkoutStateEnd: m.state = agent::link::WorkoutState::end; break;
+    }
+    m.seconds = static_cast<int>(std::max<NSInteger>(0, frame.seconds));
+    m.meters = std::max(0.0, frame.meters);
+    m.pace_s = static_cast<int>(std::max<NSInteger>(0, frame.paceSeconds));
+    m.avg_pace_s = static_cast<int>(std::max<NSInteger>(0, frame.averagePaceSeconds));
+    m.hr = static_cast<int>(std::max<NSInteger>(0, frame.heartRate));
+    m.hr_age_s = static_cast<int>(std::max<NSInteger>(0, frame.heartRateAge));
+    m.max_hr = static_cast<int>(frame.maxHeartRate);
+    switch (frame.backdrop) {
+        case AGTRunBackdropData: m.view = agent::link::RunBackdrop::data; break;
+        case AGTRunBackdropNav: m.view = agent::link::RunBackdrop::nav; break;
+        case AGTRunBackdropMap: m.view = agent::link::RunBackdrop::map; break;
+    }
+    return _engine->link->send(agent::link::workout_frame(m));
 }
 
 - (BOOL)sendTextToGlasses:(NSString*)text {

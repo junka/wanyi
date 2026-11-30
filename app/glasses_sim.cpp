@@ -358,6 +358,17 @@ int main(int argc, char** argv) {
                     link::read_soc_input(message.json, event, input_error)) {
                     log(sim_ptr->now(), "手机→眼镜", event.text.c_str());
                     sim_ptr->remote_input(event);
+                } else if (message.type == "workout" && sim_ptr != nullptr) {
+                    // The phone's run (HealthKit / strap heart rate, GPS pace) for the run screen.
+                    claude::json::Value v;
+                    link::WorkoutMsg run;
+                    if (claude::json::parse(message.json, v, input_error) && link::read_workout(v, run)) {
+                        if (run.state == link::WorkoutState::start || run.state == link::WorkoutState::end) {
+                            log(sim_ptr->now(), "手机→眼镜",
+                                run.state == link::WorkoutState::start ? "跑步开始" : "跑步结束");
+                        }
+                        sim_ptr->remote_workout(run);
+                    }
                 } else if (message.type == "notify_rules" && sim_ptr != nullptr) {
                     // The phone's notification settings, applied on the MCU.
                     claude::json::Value v;
@@ -604,6 +615,16 @@ int main(int argc, char** argv) {
     config.font = o.font;
     GlassesSimulator sim(config, backends, log, std::move(tiny), std::move(scene));
     sim_ptr = &sim;
+    if (endpoint) {
+        // "开始跑步" said to the glasses: the connected phone records the run.
+        link::LinkEndpoint* e = endpoint.get();
+        link::LinkRemote* r = remote.get();
+        sim.set_workout_remote([e, r, log, &sim](const std::string& command) {
+            if (!r->connected() || !e->send(link::soc_action_frame("workout", command))) return false;
+            log(sim.now(), "眼镜→手机", "跑步命令：" + command);
+            return true;
+        });
+    }
     if (!o.notify_rules.empty()) {
         std::ifstream in(o.notify_rules);
         std::stringstream text;

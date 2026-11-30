@@ -1290,6 +1290,26 @@ bool test_run_hud() {
     rig.sim->run_until(326000);
     ok = expect(!rig.sim->mcu().working_out() && rig.logged("跑步结束"), "结束跑步: a summary") && ok;
 
+    // A real phone records the run: the command goes to it, its frames drive the screen.
+    SensorRig phone;
+    std::vector<std::string> sent;
+    phone.sim->set_workout_remote([&sent](const std::string& c) {
+        sent.push_back(c);
+        return true;
+    });
+    phone.play("1s say 开始跑步\n+5s end\n");
+    phone.sim->run_until(3000);
+    ok = expect(sent.size() == 1 && sent[0] == "start" && !phone.sim->mcu().working_out(),
+                "with a phone: 开始跑步 is sent to it, nothing faked") && ok;
+    link::WorkoutMsg from_phone;
+    from_phone.state = link::WorkoutState::start;
+    from_phone.hr = 128;
+    phone.sim->remote_workout(from_phone);
+    phone.sim->run_until(4500);
+    const HudCard* run_card_up = phone.sim->display().screen().card(HudLayer::app);
+    ok = expect(run_card_up != nullptr && run_card_up->name == "run" && phone.sim->mcu().run_view().hr == 128,
+                "the phone's frames bring up the run screen") && ok;
+
     // Heart rate in Z5 for 10 s warns; a lost strap greys it out.
     SensorRig hr;
     hr.play("1s motion run 10\n+1s workout start\n+3s workout hr 185\n+20s workout hr off\n+25s end\n");

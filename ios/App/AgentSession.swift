@@ -55,6 +55,8 @@ final class AgentSession: NSObject, ObservableObject {
     /// Which phone notifications the glasses show (sent on connect and on change).
     let notify = NotifyStore()
     private var notifySink: AnyCancellable?
+    /// A run recorded here and streamed to the glasses' run screen.
+    let workout = WorkoutStore()
     let wakeListener = WakeWordListener()
     private var sceneActive = false
     /// Dictation and calls hold the microphone; the wake word yields to them.
@@ -70,6 +72,10 @@ final class AgentSession: NSObject, ObservableObject {
         notifySink = notify.$rules.dropFirst()
             .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.sendNotifyRules() }
+        workout.send = { [weak self] frame in
+            guard let self, let agent = self.agent, self.link?.state == .connected else { return false }
+            return agent.sendWorkout(frame)
+        }
     }
 
     /// The notification rules to the glasses, if connected.
@@ -472,9 +478,25 @@ extension AgentSession: AgentDelegate {
                 if event.battery >= 0 { glassesBattery = event.battery }
             case .notifyStats:
                 notify.merge(statsJSON: event.text)
+            case .action:
+                // "开始跑步" and the like said to the glasses: the phone records the run.
+                if event.actionKind == "workout" {
+                    workout.handle(command: event.text)
+                    append(.init(role: .system, text: "眼镜：\(Self.workoutLabel(event.text))"))
+                }
             @unknown default:
                 break
             }
+        }
+    }
+
+    private static func workoutLabel(_ command: String) -> String {
+        switch command {
+        case "start": return "开始跑步"
+        case "pause": return "暂停跑步"
+        case "resume": return "继续跑步"
+        case "end": return "结束跑步"
+        default: return command
         }
     }
 

@@ -51,6 +51,7 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/ancs_session.cpp
     ${AGENT_ROOT}/platform/link/notify_filter.cpp
     ${AGENT_ROOT}/platform/link/nav_link.cpp
+    ${AGENT_ROOT}/platform/link/workout_link.cpp
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
     ${AGENT_ROOT}/platform/apple/apple_model_router.mm
     ${AGENT_ROOT}/platform/apple/apple_messages_client.mm
@@ -93,6 +94,8 @@ set(APP_SOURCES
     App/Voice.swift
     App/VoiceCallView.swift
     App/ImageAttachment.swift
+    App/Workout.swift
+    App/RunSettingsView.swift
 )
 set(APP_RESOURCES
     Resources/Assets.xcassets
@@ -115,6 +118,8 @@ target_link_libraries(WanyiAgent PRIVATE
     "-framework EventKit"
     "-framework Contacts"
     "-framework Network"
+    "-framework HealthKit"
+    "-framework CoreBluetooth"
 )
 set_target_properties(WanyiAgent PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist.in
@@ -131,6 +136,8 @@ set_target_properties(WanyiAgent PROPERTIES
     XCODE_ATTRIBUTE_SWIFT_OBJC_BRIDGING_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/App/Wanyi-Bridging-Header.h
     XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC YES
     XCODE_ATTRIBUTE_CODE_SIGN_STYLE Automatic
+    # HealthKit (heart rate, saving runs); automatic signing adds the capability to the App ID.
+    XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS ${CMAKE_CURRENT_SOURCE_DIR}/Resources/WanyiAgent.entitlements
     XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${AGENT_DEVELOPMENT_TEAM}"
     XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME AppIcon
     XCODE_ATTRIBUTE_SKIP_INSTALL NO

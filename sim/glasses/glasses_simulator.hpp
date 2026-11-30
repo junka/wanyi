@@ -238,7 +238,12 @@ private:
     // with speed), a workout frame to the glasses every 5 s.
 public:
     bool phone_workout(const std::string& command);
+    // A real phone records the run: commands go to it (soc_action
+    // "workout"), its workout frames come back through remote_workout.
+    void set_workout_remote(std::function<bool(const std::string&)> send) { workout_remote_ = std::move(send); }
+    void remote_workout(const link::WorkoutMsg& msg) { mcu_->workout(msg); }
 private:
+    std::function<bool(const std::string&)> workout_remote_;
     void phone_run();
     void send_workout(link::WorkoutState state);
     bool run_on_ = false, run_paused_ = false;

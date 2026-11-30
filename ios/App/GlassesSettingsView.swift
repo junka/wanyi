@@ -39,6 +39,16 @@ struct GlassesSettingsView: View {
                 Text("地址留空时通过局域网 mDNS（_wanyi._tcp）自动寻找眼镜。首次连接需要允许“本地网络”权限。")
             }
 
+            Section {
+                NavigationLink {
+                    RunSettingsView(store: session.workout)
+                } label: {
+                    Label("跑步", systemImage: "figure.run")
+                }
+            } footer: {
+                Text("跑步时眼镜显示配速、心率和距离；心率来自心率带或 Apple Watch。")
+            }
+
             if let link = session.link {
                 Section("状态") {
                     LabeledContent("连接", value: link.state.label)
