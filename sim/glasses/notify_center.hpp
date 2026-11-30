@@ -50,6 +50,20 @@ public:
     // The ANCS client feeds decisions here (it is AncsSession's listener).
     link::AncsClient::Listener& listener() { return *this; }
 
+    // A notification the phone pushed over the Wi-Fi link itself (Android's
+    // NotificationListenerService; docs/phone-notify.md). Runs the same
+    // filter and outputs as an ANCS notice; usable even without BLE/ANCS, so
+    // an Android phone needs no ANCS support on the glasses at all. A removal
+    // goes to on_removed, exactly like the ANCS "removed" event.
+    void on_phone_notice(const link::PhoneNotice& notice, link::AncsEvent event) {
+        if (event == link::AncsEvent::removed) {
+            on_removed(notice.uid);
+        } else {
+            on_notice(notice, event);
+        }
+    }
+    void on_phone_removed(std::uint32_t uid) { on_removed(uid); }
+
     void set_rules(const link::NotifyRules& rules) { filter_.set_rules(rules); }
     const link::NotifyFilter& filter() const { return filter_; }
     bool take_stats_changed() { return filter_.take_stats_changed(); }

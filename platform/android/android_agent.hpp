@@ -23,6 +23,7 @@
 // offline stub backend, exactly as the iOS app does without an API key.
 
 #include "agent/agent_core.hpp"
+#include "ancs.hpp"
 #include "link_endpoint.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
@@ -256,7 +257,13 @@ public:
     bool send_sensor_to_glasses(Sensor sensor, const std::string& value);
     // Notification rules as JSON ({"enabled","categories","apps",...}).
     bool send_notify_rules(const std::string& rules_json);
+    // A workout update for the run screen.
     bool send_workout(const link::WorkoutMsg& frame);
+    // A phone notification the app read itself (Android NotificationListenerService)
+    // for the glasses to show: the same frame ANCS would produce. The glasses
+    // filter it with the rules from send_notify_rules and report counts back
+    // as GlassesEventKind::notify_stats. event removed cancels a ring by uid.
+    bool send_notice(const link::PhoneNotice& notice, link::AncsEvent event);
     void pair_glasses(const std::string& code);
     void forget_glasses();
     // Android discovery: the app resolves the glasses with NsdManager and

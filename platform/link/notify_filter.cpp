@@ -391,6 +391,85 @@ std::string notify_rules_frame(const NotifyRules& rules) {
     return "{\"type\":\"notify_rules\",\"rules\":" + write_notify_rules(rules) + "}";
 }
 
+std::string notice_frame(const PhoneNotice& notice, AncsEvent event) {
+    std::string o = "{\"type\":\"notice\",\"event\":";
+    json::append_string(o, event == AncsEvent::removed   ? "removed"
+                          : event == AncsEvent::modified ? "modified"
+                                                         : "added");
+    o += ",\"uid\":" + std::to_string(notice.uid);
+    // The ANCS flags the filter reads (important promotes to alert, silent caps
+    // at show). Android has no ANCS, so its sender sets these from the
+    // notification's priority / silent state.
+    o += ",\"flags\":" + std::to_string(notice.flags);
+    o += ",\"category\":";
+    json::append_string(o, ancs_category_name(notice.category));
+    o += ",\"app\":";
+    json::append_string(o, notice.app_id.c_str(), notice.app_id.size());
+    o += ",\"name\":";
+    json::append_string(o, notice.app_name.c_str(), notice.app_name.size());
+    o += ",\"title\":";
+    json::append_string(o, notice.title.c_str(), notice.title.size());
+    o += ",\"subtitle\":";
+    json::append_string(o, notice.subtitle.c_str(), notice.subtitle.size());
+    o += ",\"message\":";
+    json::append_string(o, notice.message.c_str(), notice.message.size());
+    o += '}';
+    return o;
+}
+
+bool read_notice(const json::Value& frame, PhoneNotice& notice, AncsEvent& event) {
+    notice = PhoneNotice{};
+    const json::Value* event_value = frame.get("event");
+    if (event_value != nullptr && event_value->str() == "removed") {
+        event = AncsEvent::removed;
+    } else if (event_value != nullptr && event_value->str() == "modified") {
+        event = AncsEvent::modified;
+    } else {
+        event = AncsEvent::added;
+    }
+    const json::Value* uid = frame.get("uid");
+    if (uid == nullptr || uid->kind != json::Value::Kind::number || uid->number < 0 ||
+        uid->number > 4294967295.0) {
+        return false;
+    }
+    notice.uid = static_cast<std::uint32_t>(uid->number);
+    if (event == AncsEvent::removed) {
+        // The rest is irrelevant when the notification goes away (and may have
+        // been dropped by the sender to keep the frame small).
+        return true;
+    }
+    const json::Value* app = frame.get("app");
+    if (app == nullptr || app->str().empty() ||
+        !notice.app_id.assign(app->str().c_str(), app->str().size())) {
+        return false;
+    }
+    const json::Value* flags = frame.get("flags");
+    if (flags != nullptr) {
+        if (flags->kind != json::Value::Kind::number || flags->number < 0 ||
+            flags->number > 255) {
+            return false;
+        }
+        notice.flags = static_cast<std::uint8_t>(flags->number);
+    }
+    const json::Value* category = frame.get("category");
+    if (category != nullptr && !category->str().empty() &&
+        category->str() != "other" &&
+        !parse_ancs_category(category->str().c_str(), notice.category)) {
+        return false;  // An unknown category is a protocol error, not "other".
+    }
+    // Optional fields: absent reads as empty; present but not a string, or too
+    // long, fails, the same strictness as every other codec here.
+    const auto text = [&frame](const char* key, auto& out) {
+        const json::Value* v = frame.get(key);
+        if (v == nullptr) {
+            return true;
+        }
+        return v->kind == json::Value::Kind::string && out.assign(v->string.c_str(), v->string.size());
+    };
+    return text("name", notice.app_name) && text("title", notice.title) &&
+           text("subtitle", notice.subtitle) && text("message", notice.message);
+}
+
 std::string notify_stats_frame(const NotifyFilter& filter) {
     std::string o = "{\"type\":\"notify_stats\",\"apps\":[";
     for (std::size_t i = 0; i < filter.stat_count(); ++i) {

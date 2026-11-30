@@ -156,6 +156,25 @@ bool read_notify_rules(const claude::json::Value& value, NotifyRules& rules);
 
 std::string notify_rules_frame(const NotifyRules& rules);  // {"type":"notify_rules","rules":{...}}
 std::string notify_stats_frame(const NotifyFilter& filter);  // {"type":"notify_stats","apps":[...]}
+
+// Notifications a phone pushes to the glasses itself, for platforms that let
+// an app read other apps' notifications (Android's NotificationListenerService;
+// iOS cannot, which is why it uses ANCS instead, docs/phone-notify.md). The
+// glasses run the same NotifyFilter and NotifyCenter on these as on ANCS.
+//
+//   phone -> SoC   {"type":"notice","event":"added"|"removed","uid":N,
+//                   "flags":0,"category":"incoming_call","app":"com.tencent.mm",
+//                   "name":"微信","title":"张三","subtitle":"","message":"晚上吃什么"}
+//   SoC -> phone   {"type":"notify_stats","apps":[...]}   (unchanged, see above)
+//
+// flags are the ANCS Notification Source bits the filter reads (silent,
+// important); a phone without ANCS sets them from its own notification state.
+// Missing optional fields (flags, name, subtitle, message) read as empty/zero;
+// a missing app, category or uid fails. "removed" only needs uid (the rest is
+// ignored), so an ended call can cancel its ring.
+std::string notice_frame(const PhoneNotice& notice, AncsEvent event);
+bool read_notice(const claude::json::Value& frame, PhoneNotice& notice, AncsEvent& event);
+
 struct NotifyStatRow {
     std::string app_id, name;
     std::uint32_t count = 0, shown = 0, filtered = 0;

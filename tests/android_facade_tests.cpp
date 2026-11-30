@@ -8,8 +8,10 @@
 
 #include "android_agent.hpp"
 
+#include "link_codec.hpp"
 #include "link_endpoint.hpp"
 #include "link_rpc.hpp"
+#include "notify_filter.hpp"
 #include "pairing_store.hpp"
 
 #include <atomic>
@@ -25,6 +27,7 @@ namespace {
 
 namespace app = agent::android_app;
 namespace link = agent::link;
+namespace json = agent::claude::json;
 
 int g_failures = 0;
 
@@ -285,6 +288,41 @@ void test_glasses_link() {
 
     // A notification-rules frame is accepted and forwarded.
     CHECK(agent.send_notify_rules(R"({"enabled":true})"));
+
+    // A notification the app read itself is pushed as a notice frame the
+    // glasses can parse and filter like an ANCS one (docs/phone-notify.md).
+    link::PhoneNotice notice;
+    notice.uid = 42;
+    notice.category = link::AncsCategory::social;
+    notice.app_id.assign("com.tencent.mm");
+    notice.app_name.assign("微信");
+    notice.title.assign("张三");
+    notice.message.assign("晚上吃什么");
+    CHECK(agent.send_notice(notice, link::AncsEvent::added));
+    link::PhoneNotice seen_notice;
+    link::AncsEvent seen_event = link::AncsEvent::modified;
+    CHECK(wait_until([&] {
+        link::LinkMessage message;
+        while (soc.receive(message)) {
+            if (message.type != "notice") {
+                continue;
+            }
+            json::Value value;
+            std::string parse_error;
+            return json::parse(message.json, value, parse_error) &&
+                   link::read_notice(value, seen_notice, seen_event);
+        }
+        return false;
+    }));
+    CHECK(seen_event == link::AncsEvent::added);
+    CHECK(seen_notice.uid == 42 && seen_notice.title.equals("张三") &&
+          seen_notice.app_name.equals("微信") &&
+          seen_notice.message.equals("晚上吃什么"));
+
+    // "removed" cancels a ring by uid and needs nothing else.
+    link::PhoneNotice removed;
+    removed.uid = 42;
+    CHECK(agent.send_notice(removed, link::AncsEvent::removed));
 
     agent.stop();
     soc.stop();

@@ -949,6 +949,53 @@ bool test_phone_notices() {
     return ok;
 }
 
+// A phone that reads notifications itself (Android's NotificationListenerService)
+// pushes them over the Wi-Fi link instead of ANCS. The glasses must run the
+// same filter and outputs on them, with no BLE involved.
+bool test_phone_pushed_notices() {
+    SensorRig rig;
+    link::PhoneNotice message;
+    message.uid = 1;
+    message.category = link::AncsCategory::social;
+    message.app_id.assign("com.tencent.mm");
+    message.app_name.assign("微信");
+    message.title.assign("张三");
+    message.message.assign("晚上一起吃饭吗");
+    rig.sim->remote_notice(message, link::AncsEvent::added);
+
+    link::PhoneNotice call;
+    call.uid = 2;
+    call.category = link::AncsCategory::incoming_call;
+    call.app_id.assign("com.android.dialer");
+    call.app_name.assign("电话");
+    call.title.assign("妈妈");
+    rig.sim->remote_notice(call, link::AncsEvent::added);
+    rig.sim->run_until(1000);
+    bool ok = expect(rig.shown("微信 张三：晚上一起吃饭吗"), "a WeChat message pushed over Wi-Fi is shown") &&
+              expect(rig.shown("来电 妈妈") && rig.sim->notify().call_active(),
+                     "a pushed call rings, no ANCS needed") &&
+              expect(rig.sim->notify().received() == 2, "both count");
+
+    // The phone withdraws the call: the ring stops.
+    link::PhoneNotice removed;
+    removed.uid = 2;
+    rig.sim->remote_notice(removed, link::AncsEvent::removed);
+    ok = expect(!rig.sim->notify().call_active(), "a removal by uid ends the call") && ok;
+
+    // The same filter rules apply as over ANCS: a muted app stays off.
+    link::NotifyRules rules = link::NotifyRules::defaults();
+    rules.set_app("com.tencent.mm", link::NoticeLevel::off);
+    rig.sim->set_notify_rules(rules);
+    link::PhoneNotice muted = message;
+    muted.uid = 3;
+    muted.title.assign("李四");
+    muted.message.assign("到家了吗");
+    rig.sim->remote_notice(muted, link::AncsEvent::added);
+    ok = expect(!rig.shown("到家了吗") && rig.sim->notify().received() == 3,
+                "a muted app is counted but not shown, exactly as over ANCS") && ok;
+    return ok;
+}
+
 bool test_hud_apps() {
     SensorRig rig;
     const auto top = [&rig]() -> std::string {
@@ -1778,6 +1825,7 @@ int main() {
     ok = test_wear_detection() && ok;
     ok = test_sound_events() && ok;
     ok = test_phone_notices() && ok;
+    ok = test_phone_pushed_notices() && ok;
     ok = test_hud_apps() && ok;
     ok = test_microled_panel() && ok;
     ok = test_hud_components() && ok;

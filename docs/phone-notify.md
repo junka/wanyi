@@ -7,6 +7,7 @@
 - **连接生命周期**：`platform/link/ancs_session.{hpp,cpp}`，包括广播、配对、发现、订阅顺序、错误处理和重连，以及 GATT 层的 iPhone 模型；
 - **BlueZ 后端**：`platform/linux/bluez_ancs.{hpp,cpp}`（GDBus），守护进程为 `app/ancs_daemon.cpp`（`wanyi_ancs`）；
 - **过滤规则**：`platform/link/notify_filter.{hpp,cpp}`；
+- **手机自推通知（Android）**：`platform/link/notify_filter.{hpp,cpp}` 的 `notice_frame`/`read_notice`，发送侧 `agent::android_app::AndroidAgent::send_notice`；
 - **模拟器里 SoC 上的通知中心**：`sim/glasses/notify_center.{hpp,cpp}`；
 - **手机设置页**：`ios/App/NotifySettings.swift`，桥接接口为 `sendNotifyRulesToGlasses:`，统计通过 `AGTGlassesEventNotifyStats` 事件回传；
 - **Linux 容器测试**：`sim/tools/test_bluez_ancs.sh`，配合模拟 BlueZ 的 `sim/tools/mock_bluez.py`。
@@ -37,6 +38,16 @@ iPhone ──BLE ANCS──► 眼镜 SoC 的 Wi-Fi/蓝牙二合一芯片 ──
 - **显示和振动由 MCU 执行**：显示一行字和振动通过核间链路交给 MCU（`hud`、`haptic` 帧）；朗读由 SoC 直接做。
 - **来电的持续振动也在 MCU 上**：SoC 只发一次 `ring_start`（显示内容和最长时长），来电结束时再发 `ring_stop`。每 2 秒的振动、轻触静音、超时和摘下停止都由 MCU 自己处理，期间 SoC 照常休眠。这样 SoC 不必为整个响铃过程保持清醒，在演示场景里 SoC 能耗从 3.7 mWh 降到 0.54 mWh。
 - **系统闹钟不经过 ANCS**：时钟 App 的闹钟和计时器不是普通通知，眼镜收不到。日历和提醒事项的提醒会经过 ANCS（类别为“日程”）。
+
+### Android 手机：手机自己读通知，不需要 ANCS
+
+Android 提供 `NotificationListenerService`，App 在用户授权后可以读全部通知，所以 Android 版没有 ANCS 这一层：手机直接把通知经 Wi-Fi 链路推给眼镜（帧格式见第 4 节“手机自己读通知”），眼镜沿用同一套 `NotifyFilter` 和 `NotifyCenter`，显示、振动、来电提醒的行为与 iOS 完全一致。这省掉了蓝牙配对、iOS 的“共享系统通知”授权和 SoC 被 ANCS 唤醒的功耗；代价是手机 App 必须在运行（前台服务或常驻保活），且链路要在线。
+
+```text
+Android 手机（NotificationListenerService）
+   └─ notice 帧（Wi-Fi 链路）──► 眼镜 SoC ──► NotifyCenter（同一套过滤规则）
+                                              显示一行 / 振动 / 来电 / 朗读
+```
 
 ## 2. 协议（`ancs.hpp`）
 
@@ -171,6 +182,22 @@ sim/tools/test_bluez_ancs.sh          # 需要 Docker；在 Linux 上可以加 -
 - 规则在 SoC 上执行，SoC 用与 `wanyi_ancs --rules` 相同的格式读取。
 - 规则里缺的字段保持默认值。手机每次连上眼镜都发一遍规则，设置一改马上再发（防抖 0.4 秒）。
 - 级别取值：`off`、`quiet`、`show`、`alert`、`ring`；类别名称与 ANCS 一致。
+
+### 手机自己读通知（Android）
+
+iOS 读不到别的 App 的通知，只能让眼镜当 ANCS 配件。Android 有 `NotificationListenerService`，**手机 App 自己就能读**，所以 Android 手机直接把通知经 Wi-Fi 链路推给眼镜，眼镜完全不需要 ANCS/蓝牙：
+
+```text
+手机 → 眼镜  {"type":"notice","event":"added","uid":42,"flags":2,
+               "category":"incoming_call","app":"com.android.dialer","name":"电话",
+               "title":"妈妈","subtitle":"移动","message":""}
+手机 → 眼镜  {"type":"notice","event":"removed","uid":42}
+```
+
+- 眼镜侧的 `NotifyCenter` 用同一套过滤规则和同一套输出（显示一行 / 振动 / 来电持续提醒 / 朗读），`NotifyCenter::on_phone_notice` 的处理路径与 ANCS 完全一致。
+- `category` 用与 ANCS 相同的类别名；`flags` 与 ANCS 的 Notification Source 标志同义（bit0 silent、bit1 important），Android 发送侧按通知的静音/高优先级状态设置，过滤器照常据此提升或封顶级别。`uid` 由手机分配，`removed` 只带 `uid` 就能停掉来电提醒。
+- 发送接口：`agent::android_app::AndroidAgent::send_notice(notice, event)`（`platform/android`）。
+- 未知类别、缺少 `app`、字段超长会整帧拒绝，不猜测（与 `link_codec` 其它帧一致）。
 
 ## 5. 手机设置页
 

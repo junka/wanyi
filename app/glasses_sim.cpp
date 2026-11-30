@@ -379,6 +379,16 @@ int main(int argc, char** argv) {
                         sim_ptr->set_notify_rules(rules);
                         log(sim_ptr->now(), "手机→眼镜", "通知过滤规则已更新（经 SoC 下发到 MCU）");
                     }
+                } else if (message.type == "notice" && sim_ptr != nullptr) {
+                    // A notification the phone read itself (Android), pushed
+                    // over Wi-Fi instead of ANCS. Same filter on the SoC.
+                    claude::json::Value v;
+                    link::PhoneNotice notice;
+                    link::AncsEvent event = link::AncsEvent::added;
+                    if (claude::json::parse(message.json, v, input_error) &&
+                        link::read_notice(v, notice, event)) {
+                        sim_ptr->remote_notice(notice, event);
+                    }
                 }
             });
         };

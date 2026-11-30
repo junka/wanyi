@@ -42,9 +42,15 @@ cmake -S android -B build-android \
 | 剪贴板 | `ClipboardManager` | 看到 `copy_to_clipboard` 工具成功后复制 |
 | 语音识别、TTS | SpeechRecognizer / TextToSpeech | 转写文本走 `send(...)` |
 | mDNS 发现 | `NsdManager` | 结果交给 `set_glasses_target(host, port)` |
-| 通知转发 | `NotificationListenerService` | 见下 |
+| 通知转发 | `NotificationListenerService` | `send_notice(...)`（见下） |
 
-**通知转发和 iOS 不同**：iOS 靠眼镜当 ANCS 配件直接收通知；Android 有通知监听权限，手机 App 自己就能读通知，经 Wi-Fi 链路发给眼镜语义更可控。但这需要扩协议（手机侧现在只处理 `notify_rules`/`notify_stats`，没有通知帧）以及 SoC 侧接收——属于新功能，不是移植；`platform/android` 暂不包含。
+**通知转发和 iOS 不同**：iOS 靠眼镜当 ANCS 配件直接收通知；Android 有通知监听权限，手机 App 自己就能读通知，经 Wi-Fi 链路发给眼镜语义更可控。这条路已经打通：
+
+- 发送：`AndroidAgent::send_notice(link::PhoneNotice, link::AncsEvent)` → `notice` 帧（`notify_filter.cpp` 的 `notice_frame`/`read_notice`）；
+- 眼镜侧 `NotifyCenter::on_phone_notice` 复用同一套 `NotifyFilter`，显示/振动/来电提醒与 ANCS 完全一致，无需蓝牙；
+- `glasses_sim_tests::test_phone_pushed_notices` 覆盖了显示、来电、按 uid 撤回、按规则静音。
+
+JNI 侧只需在 `NotificationListenerService` 的回调里把 `StatusBarNotification` 映射成 `PhoneNotice`（`sbn.packageName` → `app`、`notification.category` → ANCS 类别、`extras` 的 title/text → 标题正文）并调用 `send_notice`。详见 [../docs/phone-notify.md](../docs/phone-notify.md)。
 
 ## 固件里的分层
 
@@ -83,10 +89,11 @@ ctest --test-dir build-strict -R "port_wiring|http_router|android_facade" --outp
 
 - `port_wiring_tests`：这一份源列表编成一个库后，每层都能构造（核心、能力表、两个 curl 引擎、路由器、链路端点、SQLite store）。
 - `http_router_tests`：`platform/http` 的传输和路由器对本地假服务器跑通，含失败退回。
-- `android_facade_tests`：`AndroidAgent` 用离线 Stub 跑完整对话（工具往返、传感器规则、任务切换与删除、输入/图片校验），并以手机身份和一个真实 `LinkEndpoint` 眼镜配对，验证 `soc_input` 下发与 `soc_action` 回调。
+- `android_facade_tests`：`AndroidAgent` 用离线 Stub 跑完整对话（工具往返、传感器规则、任务切换与删除、输入/图片校验），并以手机身份和一个真实 `LinkEndpoint` 眼镜配对，验证 `soc_input` 下发、`soc_action` 回调，以及 `notice` 通知帧到达眼镜。
 
 ## 还没做的
 
 - **JNI 门面和 Kotlin 侧的 `AgentSession`**：C++ 门面（`platform/android`）已完成并有主机测试；JNI 只是把 `Callbacks` 转成 Java 回调、把 `String`/`byte[]` 转成参数、`dispatch` 里 post 到主线程。
+- **`NotificationListenerService` 本身**：协议和眼镜侧已经完成（`send_notice` + `NotifyCenter::on_phone_notice`），但读取 `StatusBarNotification` 并映射成 `PhoneNotice` 的 Android 服务还没写。
 - Gradle 工程与 AAR 打包；`c++_shared` 需要随 APK 打包。
 - 设备上的集成测试：交叉编译、`.so` 加载、`NsdManager`、通知监听、后台定位/蓝牙。

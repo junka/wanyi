@@ -163,6 +163,11 @@ public:
     // <category> <title> | <text>", "call <name> [seconds] [answered]",
     // "clock HH:MM", "phone_ble off|on" (out of / back in range).
     std::uint32_t post_notice(const link::AncsPhoneModel::Post& post) { return phone_ancs_.post(post); }
+    // A notification the phone pushed over the Wi-Fi link instead of ANCS
+    // (Android's NotificationListenerService; notify_center.hpp).
+    void remote_notice(const link::PhoneNotice& notice, link::AncsEvent event) {
+        soc_->notify().on_phone_notice(notice, event);
+    }
     void set_notify_rules(const link::NotifyRules& rules) { soc_->notify().set_rules(rules); }
     const NotifyCenter& notify() const { return soc_->notify(); }
     bool take_notify_stats_changed() { return soc_->notify().take_stats_changed(); }

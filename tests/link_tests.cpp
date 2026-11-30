@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <string>
@@ -763,6 +764,46 @@ bool test_notify_filter() {
                       back.app("com.taobao.taobao4iphone")->level == NoticeLevel::off && back.ignore_count == 2 &&
                       back.category[1] == NoticeLevel::ring && link::write_notify_rules(back) == link::write_notify_rules(rules),
                   "rules frame round trip") && ok;
+
+    // A phone-pushed notice (Android NotificationListenerService) round trips
+    // bit for bit, and is strict about the fields it needs.
+    link::PhoneNotice notice;
+    notice.uid = 77;
+    notice.category = AncsCategory::incoming_call;
+    notice.flags = link::kAncsImportant;
+    notice.app_id.assign("com.android.dialer");
+    notice.app_name.assign("电话");
+    notice.title.assign("妈妈");
+    notice.subtitle.assign("移动");
+    notice.message.assign("");
+    const std::string notice_wire = link::notice_frame(notice, link::AncsEvent::added);
+    link::PhoneNotice notice_back;
+    link::AncsEvent event_back = link::AncsEvent::removed;
+    ok = expect_s(claude::json::parse(notice_wire, v, error) &&
+                      link::read_notice(v, notice_back, event_back) &&
+                      event_back == link::AncsEvent::added && notice_back.uid == 77 &&
+                      notice_back.category == AncsCategory::incoming_call &&
+                      notice_back.flags == link::kAncsImportant &&
+                      notice_back.app_id.equals("com.android.dialer") &&
+                      notice_back.app_name.equals("电话") && notice_back.title.equals("妈妈") &&
+                      notice_back.subtitle.equals("移动") &&
+                      link::notice_frame(notice_back, event_back) == notice_wire,
+                  "notice frame round trip") && ok;
+
+    // removed only needs the uid; an unknown category or a missing app fails.
+    link::PhoneNotice removed;
+    removed.uid = 9;
+    ok = expect_s(claude::json::parse(link::notice_frame(removed, link::AncsEvent::removed), v, error) &&
+                      link::read_notice(v, notice_back, event_back) &&
+                      event_back == link::AncsEvent::removed && notice_back.uid == 9,
+                  "a removal carries only the uid") && ok;
+    const char* bad_category =
+        R"({"event":"added","uid":1,"category":"hologram","app":"com.x","title":"t"})";
+    const char* no_app = R"({"event":"added","uid":1,"category":"other","title":"t"})";
+    ok = expect_s(claude::json::parse(bad_category, v, error) && !link::read_notice(v, notice_back, event_back),
+                  "an unknown category is rejected, not read as other") && ok;
+    ok = expect_s(claude::json::parse(no_app, v, error) && !link::read_notice(v, notice_back, event_back),
+                  "a notice without an app id is rejected") && ok;
     return ok;
 }
 
