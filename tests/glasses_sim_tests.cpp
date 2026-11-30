@@ -9,9 +9,11 @@
 #include "hud_caption.hpp"
 #include "hud_layout.hpp"
 #include "hud_map.hpp"
+#include "hud_run.hpp"
 #include "imu.hpp"
 #include "jpeg.hpp"
 #include "linux_adapters.hpp"
+#include "mini_json.hpp"
 #include "llama_server.hpp"
 #include "ocr.hpp"
 #include "person_detector.hpp"
@@ -1259,6 +1261,68 @@ bool test_hud_scenes() {
     return ok;
 }
 
+bool test_run_hud() {
+    // The frame: round trip, and pace text.
+    link::WorkoutMsg m;
+    m.seconds = 1834, m.meters = 4210, m.pace_s = 312, m.avg_pace_s = 318, m.hr = 156, m.view = link::RunBackdrop::nav;
+    claude::json::Value v;
+    std::string error;
+    link::WorkoutMsg back;
+    const std::string wire = link::workout_frame(m);
+    bool ok = expect(claude::json::parse(wire, v, error) && link::read_workout(v, back) && back.meters == 4210 &&
+                         back.hr == 156 && back.view == link::RunBackdrop::nav && wire.size() < 160,
+                     "workout frame round trip, a small frame");
+    ok = expect(link::pace_text(312) == "5'12\"" && link::pace_text(0) == "--'--\"" && hr_zone(156, 190) == 4 &&
+                    clock_text(3725) == "1:02:05",
+                "pace, zone and clock text") && ok;
+
+    // A run by voice: the run screen with pace from the phone and cadence from the IMU.
+    SensorRig rig;
+    rig.play("1s motion run 12\n+1s say 开始跑步\n+320s say 结束跑步\n+3s end\n");
+    rig.sim->run_until(15000);
+    const HudCard* app = rig.sim->display().screen().card(HudLayer::app);
+    const RunView& rv = rig.sim->mcu().run_view();
+    ok = expect(app != nullptr && app->name == "run" && rig.sim->mcu().working_out(), "开始跑步: the run screen") && ok;
+    ok = expect(std::abs(rv.pace_s - 300) <= 15 && rv.hr > 80 && !rv.hr_stale && rv.cadence >= 150,
+                "12 km/h: pace ~5'00\", a heart rate, cadence from the IMU") && ok;
+    rig.sim->run_until(310000);
+    ok = expect(rig.logged("第 1 公里") && rig.sim->mcu().haptics() >= 1, "a kilometer: a split notice and a pulse") && ok;
+    rig.sim->run_until(326000);
+    ok = expect(!rig.sim->mcu().working_out() && rig.logged("跑步结束"), "结束跑步: a summary") && ok;
+
+    // Heart rate in Z5 for 10 s warns; a lost strap greys it out.
+    SensorRig hr;
+    hr.play("1s motion run 10\n+1s workout start\n+3s workout hr 185\n+20s workout hr off\n+25s end\n");
+    hr.sim->run_until(22000);
+    ok = expect(hr.logged("心率过高 185"), "heart rate too high: a notice") && ok;
+    hr.sim->run_until(48000);
+    ok = expect(hr.sim->mcu().run_view().hr_stale, "the strap lost: heart rate marked stale") && ok;
+
+    // With a route: the map dimmed behind the numbers, the next turn, or the numbers alone.
+    SensorRig nav;
+    nav.play("1s motion run 10\n+1s workout start\n+1s say 导航到星巴克\n+6s say 跑步显示导航\n+5s say 只看数据\n+5s end\n");
+    const auto look = [&nav](bool& dim_line, bool& arrow) {
+        dim_line = arrow = false;
+        const HudCard* c = nav.sim->display().screen().card(HudLayer::app);
+        if (c == nullptr || c->name != "run") return false;
+        for (const Widget& w : c->widgets) {
+            const int peak = std::max({w.color.r, w.color.g, w.color.b});
+            dim_line = dim_line || (w.type == WidgetType::line && peak > 0 && peak <= 255 * kRunMapDim + 1);
+            arrow = arrow || w.type == WidgetType::arrow;
+        }
+        return true;
+    };
+    bool dim = false, arrow = false;
+    nav.sim->run_until(8000);
+    ok = expect(look(dim, arrow) && dim && arrow && nav.sim->mcu().navigating(),
+                "running with a route: the map dimmed behind, the turn on top") && ok;
+    nav.sim->run_until(14000);
+    ok = expect(look(dim, arrow) && !dim && arrow, "跑步显示导航: the turn, no map") && ok;
+    nav.sim->run_until(19000);
+    ok = expect(look(dim, arrow) && !dim && !arrow, "只看数据: the numbers alone") && ok;
+    return ok;
+}
+
 bool test_sound_events() {
     SensorRig rig;
     rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
@@ -1699,6 +1763,7 @@ int main() {
     ok = test_hud_components() && ok;
     ok = test_route_map() && ok;
     ok = test_hud_scenes() && ok;
+    ok = test_run_hud() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

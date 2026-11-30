@@ -22,6 +22,7 @@
 #include "ipc.hpp"
 #include "linux_adapters.hpp"
 #include "hud_caption.hpp"
+#include "hud_run.hpp"
 #include "models.hpp"
 #include "power.hpp"
 
@@ -98,6 +99,17 @@ public:
     const CaptionStream& answers() const { return answers_; }
     const CaptionStream& translation() const { return translation_; }
     const NavRoute& nav_route() const { return nav_route_; }
+    // Running (hud_run.hpp): the phone sends a workout frame every few
+    // seconds; the MCU draws the run screen every second, running the clock
+    // and the distance on at the last pace in between, with cadence from its
+    // IMU; km splits and a heart rate too high come up as notices.
+    void workout(const link::WorkoutMsg& msg);
+    bool working_out() const { return run_active_; }
+    // What runs behind the numbers while following a route (the phone's
+    // setting, or said: "跑步显示地图").
+    void set_run_backdrop(link::RunBackdrop backdrop);
+    link::RunBackdrop run_backdrop() const { return run_backdrop_; }
+    const RunView& run_view() const { return run_view_; }
 
 private:
     class Rules;
@@ -116,6 +128,7 @@ private:
     void run_imu();
     void run_ring();
     void run_nav();
+    void run_workout();
 
     ITinyModel& model_;
     IpcLink& ipc_;
@@ -148,6 +161,19 @@ private:
     std::string nav_alerted_;
     SimTime next_nav_ = 0, last_nav_ = 0;
     std::function<float()> speed_probe_;
+    NavView nav_view_;  // the last navigation state (the run screen shows it)
+    float nav_kmh_ = 0;
+    // Running.
+    bool run_active_ = false;
+    link::WorkoutMsg run_msg_;
+    SimTime run_msg_at_ = 0, next_run_ = 0, last_run_ = 0;
+    RunView run_view_;
+    link::RunBackdrop run_backdrop_ = link::RunBackdrop::map;
+    bool backdrop_said_ = false;  // a spoken choice wins over the phone's setting
+    int run_splits_ = 0, split_start_s_ = 0, split_hr_sum_ = 0, split_hr_n_ = 0;
+    SimTime hr_high_since_ = 0, hr_alarm_at_ = 0;
+    SimTime running_since_ = 0, last_running_ = 0;
+    bool run_suggested_ = false;
     // Captions and the head's yaw (gyro, integrated) for anchored labels.
     void run_ui();
     CaptionStream answers_, translation_;

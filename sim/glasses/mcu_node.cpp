@@ -2,6 +2,7 @@
 
 #include "hud_map.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -432,7 +433,8 @@ void McuNode::start_nav(const NavRoute& route) {
 void McuNode::stop_nav() {
     if (!nav_active_) return;
     nav_active_ = false;
-    display_.clear_card(HudLayer::app);
+    if (run_active_) next_run_ = now_;  // the run screen without the route
+    else display_.clear_card(HudLayer::app);
     if (log_) log_(now_, "MCU", "导航结束");
 }
 
@@ -441,6 +443,9 @@ void McuNode::run_nav() {
     // Dead reckoning between the phone's fixes: a pace for what the IMU says
     // the wearer is doing (a probe can override it).
     float kmh = speed_probe_ ? speed_probe_() : -1.0f;
+    if (kmh <= 0.5f && run_active_ && run_msg_.state == link::WorkoutState::run && run_msg_.pace_s > 0) {
+        kmh = 3600.0f / static_cast<float>(run_msg_.pace_s);  // the run's pace from the phone
+    }
     if (kmh <= 0.5f) {
         switch (motion_.state().activity) {
             case Activity::still: kmh = 0.0f; break;
@@ -455,9 +460,17 @@ void McuNode::run_nav() {
     next_nav_ = now_ + 1000;
     bool arrived = false;
     const NavView view = nav_view(nav_route_, nav_walked_m_, kmh, arrived);
+    nav_view_ = view;
+    nav_kmh_ = kmh;
     if (arrived) {
         nav_active_ = false;
-        display_.set_card(now_, HudLayer::app, arrived_card(nav_route_.dest));
+        if (run_active_) {
+            // The run screen stays; arriving is a notice over it.
+            display_.enqueue_toast(now_, toast_card("导航", "已到达", nav_route_.dest, palette::nav));
+            next_run_ = now_;
+        } else {
+            display_.set_card(now_, HudLayer::app, arrived_card(nav_route_.dest));
+        }
         haptic();
         if (log_) log_(now_, "MCU", "导航：已到达 " + nav_route_.dest);
         return;
@@ -470,6 +483,7 @@ void McuNode::run_nav() {
         if (log_) log_(now_, "MCU", "导航：" + std::to_string(view.step_meters) + " 米后" + turn_zh(view.turn) +
                                       (view.street.empty() ? "" : "进入" + view.street));
     }
+    if (run_active_) return;  // the run screen draws the route behind its numbers
     const HudCard* alert = display_.screen().card(HudLayer::alert);
     const bool call_up = alert != nullptr && alert->name == "call";  // over the top half
     if (call_up || nav_route_.line.size() < 2) {
@@ -483,6 +497,137 @@ void McuNode::run_nav() {
     map.pos = route_position(nav_route_, nav_walked_m_, &map.heading_deg);
     map.meters_per_px = map_scale_for(kmh);
     display_.set_card(now_, HudLayer::app, nav_map_card(view, map));
+}
+
+void McuNode::set_run_backdrop(link::RunBackdrop b) {
+    run_backdrop_ = b;
+    backdrop_said_ = true;
+    next_run_ = now_;
+    if (log_) {
+        static const char* const zh[] = {"只看数据", "导航", "地图"};
+        log_(now_, "MCU", std::string("跑步背景：") + zh[static_cast<int>(b)]);
+    }
+}
+
+void McuNode::workout(const link::WorkoutMsg& m) {
+    if (m.state == link::WorkoutState::end) {
+        if (!run_active_) return;
+        run_active_ = false;
+        if (const HudCard* c = display_.screen().card(HudLayer::app); c != nullptr && c->name == "run") {
+            display_.clear_card(HudLayer::app);
+        }
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "%.2f 公里 · %s · 均配 %s", m.meters / 1000.0, clock_text(m.seconds).c_str(),
+                      link::pace_text(m.avg_pace_s).c_str());
+        display_.enqueue_toast(now_, toast_card("跑步", "跑步结束", detail, palette::ok, 8000));
+        if (nav_active_) next_nav_ = now_;
+        if (log_) log_(now_, "MCU", std::string("跑步结束：") + detail);
+        return;
+    }
+    if (!run_active_) {
+        // A start, or a run already going when the glasses connected.
+        run_active_ = true;
+        run_splits_ = static_cast<int>(m.meters / 1000.0);
+        split_start_s_ = m.seconds;
+        split_hr_sum_ = split_hr_n_ = 0;
+        hr_high_since_ = 0;
+        run_view_ = RunView{};
+        run_view_.meters = m.meters;
+        last_run_ = now_;
+        if (log_) log_(now_, "MCU", "跑步开始：显示配速、心率、距离");
+    } else if (log_ && m.state == link::WorkoutState::run && std::abs(m.meters - run_view_.meters) >= 3) {
+        char line[96];
+        std::snprintf(line, sizeof(line), "跑步：手机距离校正 %+.1f m", m.meters - run_view_.meters);
+        log_(now_, "MCU", line);
+    }
+    if (!backdrop_said_) run_backdrop_ = m.view;
+    run_msg_ = m;
+    run_msg_at_ = now_;
+    run_view_.meters = m.meters;
+    if (m.hr > 0 && m.hr_age_s <= 15) {
+        split_hr_sum_ += m.hr;
+        ++split_hr_n_;
+    }
+    next_run_ = now_;
+}
+
+void McuNode::run_workout() {
+    const Activity act = motion_.state().activity;
+    if (!run_active_) {
+        // Running without a workout: suggest recording one, once.
+        if (act == Activity::running) {
+            if (running_since_ == 0) running_since_ = now_;
+            last_running_ = now_;
+            if (!run_suggested_ && now_ - running_since_ >= 30000) {
+                run_suggested_ = true;
+                display_.enqueue_toast(now_, toast_card("跑步", "检测到在跑步", "说“开始跑步”，显示配速和心率", palette::ok));
+                if (log_) log_(now_, "MCU", "检测到跑步，提示开始记录");
+            }
+        } else {
+            running_since_ = 0;
+            if (run_suggested_ && now_ - last_running_ >= 300000) run_suggested_ = false;
+        }
+        return;
+    }
+    if (now_ < next_run_) return;
+    next_run_ = now_ + 1000;
+    const bool moving = run_msg_.state == link::WorkoutState::run || run_msg_.state == link::WorkoutState::start;
+    const double dt = static_cast<double>(now_ - last_run_) / 1000.0;
+    last_run_ = now_;
+    RunView& v = run_view_;
+    v.paused = run_msg_.state == link::WorkoutState::pause;
+    // Between frames: the clock runs on, the distance grows at the last pace.
+    double mps = run_msg_.pace_s > 0 ? 1000.0 / run_msg_.pace_s : 0;
+    if (mps <= 0 && act == Activity::running) mps = 9.0 / 3.6;  // no pace yet (just started): a typical run
+    if (moving) v.meters += mps * dt;
+    const int since = static_cast<int>((now_ - run_msg_at_) / 1000);
+    v.seconds = run_msg_.seconds + (moving ? since : 0);
+    v.pace_s = moving ? run_msg_.pace_s : 0;
+    v.avg_pace_s = run_msg_.avg_pace_s;
+    v.hr = run_msg_.hr;
+    v.hr_stale = run_msg_.hr > 0 && run_msg_.hr_age_s + since > 15;
+    v.max_hr = run_msg_.max_hr;
+    const bool stepping = act == Activity::running || act == Activity::walking;
+    v.cadence = stepping ? static_cast<int>(std::lround(motion_.features().cadence_hz * 60.0f)) : 0;
+    // The autocorrelation can lock onto a stride (two steps): a runner's
+    // pace with a walker's cadence is that octave error.
+    if (v.cadence > 0 && v.cadence < 120 && v.pace_s > 0 && v.pace_s < 8 * 60) v.cadence *= 2;
+    // A kilometer done: its time and heart rate, one pulse.
+    const int km = static_cast<int>(v.meters / 1000.0);
+    if (km > run_splits_ && moving) {
+        run_splits_ = km;
+        const int split = v.seconds - split_start_s_;
+        split_start_s_ = v.seconds;
+        std::string detail = "用时 " + link::pace_text(split);
+        if (split_hr_n_ > 0) detail += " · 均心率 " + std::to_string(split_hr_sum_ / split_hr_n_);
+        split_hr_sum_ = split_hr_n_ = 0;
+        display_.enqueue_toast(now_, toast_card("跑步", "第 " + std::to_string(km) + " 公里", detail, palette::ok));
+        haptic();
+        if (log_) log_(now_, "MCU", "跑步：第 " + std::to_string(km) + " 公里，" + detail);
+    }
+    // Heart rate in zone 5 (>= 92 % of max) for 10 s: slow down, at most once a minute.
+    if (!v.hr_stale && v.hr > 0 && v.hr * 100 >= v.max_hr * 92 && moving) {
+        if (hr_high_since_ == 0) hr_high_since_ = now_;
+        if (now_ - hr_high_since_ >= 10000 && (hr_alarm_at_ == 0 || now_ - hr_alarm_at_ >= 60000)) {
+            hr_alarm_at_ = now_;
+            display_.enqueue_toast(now_, toast_card("心率", "心率过高 " + std::to_string(v.hr), "已到 Z5，放慢一点", palette::bad));
+            haptic();
+            if (log_) log_(now_, "MCU", "跑步：心率过高 " + std::to_string(v.hr) + "，提醒放慢");
+        }
+    } else {
+        hr_high_since_ = 0;
+    }
+    // The screen, with the route behind it when one is being followed.
+    if (nav_active_ && nav_route_.line.size() >= 2) {
+        MapView map;
+        map.route = &nav_route_;
+        map.walked_m = nav_walked_m_;
+        map.pos = route_position(nav_route_, nav_walked_m_, &map.heading_deg);
+        map.meters_per_px = map_scale_for(nav_kmh_);
+        display_.set_card(now_, HudLayer::app, run_card(v, run_backdrop_, &nav_view_, &map));
+    } else {
+        display_.set_card(now_, HudLayer::app, run_card(v, run_backdrop_, nullptr, nullptr));
+    }
 }
 
 double McuNode::nav_fix(const MapPoint& at) {
@@ -573,6 +718,7 @@ void McuNode::tick(SimTime now) {
     run_ipc();
     run_ring();
     run_nav();
+    run_workout();
     run_ui();
     run_imu();
     run_sensors();

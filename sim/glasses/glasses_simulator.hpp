@@ -233,6 +233,22 @@ private:
     bool phone_nav_on_ = false;
     double phone_walked_m_ = 0;
     SimTime next_fix_ = 0, phone_nav_at_ = 0;
+    // The phone during a run: distance and pace from its GPS (the IMU
+    // script's speed), heart rate from a strap or watch (a model that rises
+    // with speed), a workout frame to the glasses every 5 s.
+public:
+    bool phone_workout(const std::string& command);
+private:
+    void phone_run();
+    void send_workout(link::WorkoutState state);
+    bool run_on_ = false, run_paused_ = false;
+    double run_m_ = 0;
+    SimTime run_moving_ms_ = 0, run_at_ = 0, next_workout_ = 0;
+    std::deque<std::pair<SimTime, double>> run_trail_;  // (moving ms, meters), the last 30 s
+    double hr_ = 0;
+    int hr_fixed_ = 0;           // scenario override (bpm), 0: the model
+    SimTime hr_lost_at_ = 0;     // the strap's signal lost since (0: fine)
+    link::RunBackdrop run_view_pref_ = link::RunBackdrop::map;  // the phone's setting
     // The panel and the frame the MCU renders for it.
     void refresh_panel();
     HudRasterizer raster_;

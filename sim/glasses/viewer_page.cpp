@@ -163,6 +163,17 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
           <button onclick="cmd('/imu_fall')">IMU 跌倒</button>
         </div>
         <div class="row" style="margin-top:6px">
+          <button onclick="cmd('/workout start')">开始跑步</button>
+          <button onclick="cmd('/workout pause')">暂停</button>
+          <button onclick="cmd('/workout resume')">继续</button>
+          <button onclick="cmd('/workout end')">结束跑步</button>
+          <select onchange="if (this.value) cmd('/workout ' + this.value); this.value = ''">
+            <option value="">跑步时…</option><option value="view map">背景地图</option><option value="view nav">转向提示</option>
+            <option value="view data">只看数据</option><option value="hr 185">心率 185</option><option value="hr auto">心率恢复</option>
+            <option value="hr off">心率带断开</option><option value="hr on">心率带恢复</option>
+          </select>
+        </div>
+        <div class="row" style="margin-top:6px">
           <button onclick="toggleWear()" id="wearBtn">摘下</button>
           <button onclick="cmd('/sound horn left_back 85')">左后方喇叭</button>
           <button onclick="cmd('/sound siren front 90')">警笛</button>

@@ -22,6 +22,7 @@
 #include "agent/types.hpp"
 #include "hud_ui.hpp"
 #include "sim_types.hpp"
+#include "workout_link.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -139,6 +140,16 @@ public:
     virtual void start_navigation(const NavRoute& route) { (void)route; }
     virtual void stop_navigation() {}
     virtual bool navigating() const { return false; }
+    // A workout on the phone: "start", "pause", "resume", "end" (the phone
+    // records it and streams workout frames to the MCU). False when the
+    // phone is not connected.
+    virtual bool workout_command(const std::string& command) {
+        (void)command;
+        return false;
+    }
+    // What the run screen shows behind its numbers while following a route.
+    virtual void set_run_backdrop(link::RunBackdrop backdrop) { (void)backdrop; }
+    virtual bool working_out() const { return false; }
 };
 
 class SocApp {

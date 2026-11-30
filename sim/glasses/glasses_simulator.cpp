@@ -65,6 +65,11 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     nav.stop = [mcu] { mcu->stop_nav(); };
     nav.active = [mcu] { return mcu->navigating(); };
     soc_->set_nav_hooks(std::move(nav));
+    SocNode::WorkoutHooks run;
+    run.command = [this](const std::string& c) { return phone_workout(c); };
+    run.backdrop = [mcu](link::RunBackdrop b) { mcu->set_run_backdrop(b); };
+    run.active = [mcu] { return mcu->working_out(); };
+    soc_->set_workout_hooks(std::move(run));
     SocNode::CaptionHooks captions;
     captions.show = [mcu](const std::string& text, bool translation, const CaptionAnchor& anchor) {
         mcu->show_caption(text, translation ? McuNode::CaptionKind::translation : McuNode::CaptionKind::answer, anchor);
@@ -155,6 +160,76 @@ void GlassesSimulator::phone_nav() {
     next_fix_ = now_ + kFixMs;
     // Over the link this is a nav_fix frame (nav_link.hpp) the SoC passes on.
     mcu_->nav_fix(route_position(mcu_->nav_route(), phone_walked_m_));
+}
+
+bool GlassesSimulator::phone_workout(const std::string& command) {
+    if (command == "start") {
+        if (run_on_) return true;
+        run_on_ = true;
+        run_paused_ = false;
+        run_m_ = 0;
+        run_moving_ms_ = 0;
+        run_at_ = now_;
+        run_trail_.clear();
+        if (hr_ <= 0) hr_ = 72;
+        if (log_) log_(now_, "手机", "开始跑步记录（GPS 距离配速，心率带心率）");
+        send_workout(link::WorkoutState::start);
+    } else if (command == "pause" || command == "resume") {
+        if (!run_on_) return false;
+        run_paused_ = command == "pause";
+        send_workout(run_paused_ ? link::WorkoutState::pause : link::WorkoutState::run);
+    } else if (command == "end") {
+        if (!run_on_) return false;
+        run_on_ = false;
+        send_workout(link::WorkoutState::end);
+        if (log_) log_(now_, "手机", "跑步记录已保存");
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void GlassesSimulator::send_workout(link::WorkoutState state) {
+    link::WorkoutMsg m;
+    m.state = state;
+    m.seconds = static_cast<int>(run_moving_ms_ / 1000);
+    m.meters = run_m_;
+    // Current pace over the last 30 s of moving; average over the whole run.
+    if (run_trail_.size() >= 2) {
+        const double dm = run_trail_.back().second - run_trail_.front().second;
+        const double ds = static_cast<double>(run_trail_.back().first - run_trail_.front().first) / 1000.0;
+        if (dm > 1 && ds > 1) m.pace_s = static_cast<int>(std::lround(ds / dm * 1000.0));
+    }
+    if (run_m_ > 10) m.avg_pace_s = static_cast<int>(std::lround(static_cast<double>(run_moving_ms_) / run_m_));
+    m.hr = static_cast<int>(std::lround(hr_fixed_ > 0 ? hr_fixed_ : hr_));
+    m.hr_age_s = hr_lost_at_ != 0 ? static_cast<int>((now_ - hr_lost_at_) / 1000) + 1 : 1;
+    m.max_hr = 190;
+    m.view = run_view_pref_;
+    // Over the link as a workout frame (workout_link.hpp), passed on to the MCU.
+    claude::json::Value v;
+    std::string error;
+    link::WorkoutMsg back;
+    if (claude::json::parse(link::workout_frame(m), v, error) && link::read_workout(v, back)) mcu_->workout(back);
+    next_workout_ = now_ + 5000;
+}
+
+void GlassesSimulator::phone_run() {
+    if (!run_on_) return;
+    const double dt = static_cast<double>(now_ - run_at_) / 1000.0;
+    run_at_ = now_;
+    float kmh = imu_ ? imu_->gps_speed(now_) : -1.0f;
+    if (kmh < 0) kmh = 10.0f;  // no script: a steady 6'00" runner
+    if (!run_paused_) {
+        run_moving_ms_ += static_cast<SimTime>(dt * 1000.0);
+        run_m_ += kmh / 3.6 * dt;
+        run_trail_.emplace_back(run_moving_ms_, run_m_);
+        while (run_trail_.size() > 2 && run_moving_ms_ - run_trail_.front().first > 30000) run_trail_.pop_front();
+    }
+    // Heart rate follows the effort with a ~25 s lag: ~150 at 10 km/h.
+    const double target = run_paused_ || kmh < 1 ? 85.0 : std::clamp(62.0 + (kmh - 3.0) * 13.0, 90.0, 195.0);
+    // A lost strap: the phone keeps the last value, getting older.
+    if (hr_lost_at_ == 0) hr_ += (target - hr_) * std::min(1.0, dt / 25.0);
+    if (now_ >= next_workout_) send_workout(run_paused_ ? link::WorkoutState::pause : link::WorkoutState::run);
 }
 
 // The MCU renders the screen into a frame and sends what changed to the
@@ -389,6 +464,26 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         // Local time now = HH:MM: shift the base so minute_of_day(now) matches.
         const int now_min = static_cast<int>((now_ / 60000) % 1440);
         soc_->notify().set_local_time(((h * 60 + m - now_min) % 1440 + 1440) % 1440);
+    } else if (step.command == "workout") {
+        // workout start|pause|resume|end | view data|nav|map | hr <bpm>|auto|off|on
+        std::istringstream args(step.args);
+        std::string what, value;
+        args >> what >> value;
+        if (what == "view") {
+            if (!link::parse_backdrop(value, run_view_pref_)) {
+                error = "workout view takes data|nav|map";
+                return false;
+            }
+            if (run_on_) send_workout(run_paused_ ? link::WorkoutState::pause : link::WorkoutState::run);
+        } else if (what == "hr") {
+            if (value == "off") hr_lost_at_ = now_;
+            else if (value == "on") hr_lost_at_ = 0;
+            else if (value == "auto") hr_fixed_ = 0;
+            else hr_fixed_ = std::atoi(value.c_str());
+        } else if (!phone_workout(what)) {
+            error = "workout takes start|pause|resume|end, view data|nav|map, or hr <bpm>|auto|off|on";
+            return false;
+        }
     } else if (step.command != "end") {
         error = "unknown command " + step.command;
         return false;
@@ -448,6 +543,7 @@ void GlassesSimulator::step(SimTime t) {
         refresh_home();
     }
     phone_nav();
+    phone_run();
     refresh_panel();
     camera_.tick(now_);
     if (imu_) {

@@ -408,6 +408,42 @@ void confirm(PendingAction& pending, SocContext& ctx) {
     pending.clear();
 }
 
+// Running by voice: the workout itself runs on the phone; what shows behind
+// the numbers while following a route is the MCU's.
+bool run_voice(const std::string& said, SocContext& ctx) {
+    const auto has = [&said](const char* w) { return said.find(w) != std::string::npos; };
+    const char* command = nullptr;
+    const char* reply = nullptr;
+    if (has("开始跑步") || has("开始跑") || has("记录跑步")) command = "start", reply = "开始跑步，加油";
+    else if (has("暂停跑步")) command = "pause", reply = "已暂停";
+    else if (has("继续跑步")) command = "resume", reply = "继续";
+    else if (has("结束跑步") || has("停止跑步") || has("跑完了")) command = "end", reply = "跑步结束";
+    if (command != nullptr) {
+        if (ctx.workout_command(command)) ctx.speak(reply);
+        else ctx.speak("手机没有连接，无法记录跑步");
+        return true;
+    }
+    const bool show = has("显示") || has("只看") || has("切换");
+    const bool running = ctx.working_out() || has("跑步");
+    if (!running) return false;
+    if (has("只看数据") || has("只显示数据") || has("关掉地图") || has("不要地图") || has("关掉导航")) {
+        ctx.set_run_backdrop(link::RunBackdrop::data);
+        ctx.speak("只显示跑步数据");
+        return true;
+    }
+    if (show && has("地图")) {
+        ctx.set_run_backdrop(link::RunBackdrop::map);
+        ctx.speak("跑步时在背景显示地图");
+        return true;
+    }
+    if (show && has("导航")) {
+        ctx.set_run_backdrop(link::RunBackdrop::nav);
+        ctx.speak("跑步时显示转向提示");
+        return true;
+    }
+    return false;
+}
+
 class VoiceAssistant final : public SocApp {
 public:
     explicit VoiceAssistant(PendingAction& pending) : pending_(pending) {}
@@ -436,6 +472,7 @@ public:
             ctx.speak("已结束导航");
             return;
         }
+        if (run_voice(said, ctx)) return;
         const std::string dest = nav_destination(said);
         if (!dest.empty()) {
             // On a product the phone's maps app computes the walking route.

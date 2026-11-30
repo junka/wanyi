@@ -103,6 +103,13 @@ public:
         std::function<bool()> active;
     };
     void set_nav_hooks(NavHooks hooks) { nav_ = std::move(hooks); }
+    // Running: commands go to the phone's workout; the backdrop to the MCU.
+    struct WorkoutHooks {
+        std::function<bool(const std::string&)> command;
+        std::function<void(link::RunBackdrop)> backdrop;
+        std::function<bool()> active;
+    };
+    void set_workout_hooks(WorkoutHooks hooks) { workout_ = std::move(hooks); }
     // The MCU's captions: answers scroll, translations follow their text
     // (on hardware a caption frame with the text, sent once).
     struct CaptionHooks {
@@ -168,6 +175,13 @@ private:
     void start_navigation(const NavRoute& route) override;
     void stop_navigation() override;
     bool navigating() const override;
+    bool workout_command(const std::string& command) override {
+        return workout_.command && phone_connected() && workout_.command(command);
+    }
+    void set_run_backdrop(link::RunBackdrop backdrop) override {
+        if (workout_.backdrop) workout_.backdrop(backdrop);
+    }
+    bool working_out() const override { return workout_.active && workout_.active(); }
     void anchor_next_ask(float x, float y) override;
 
     void wake(SimTime now, const char* why);
@@ -246,6 +260,7 @@ private:
     std::function<bool()> notify_worn_;
     Display* display_ = nullptr;
     NavHooks nav_;
+    WorkoutHooks workout_;
     CaptionHooks captions_;
     CaptionAnchor pending_anchor_;
     std::map<std::uint32_t, CaptionAnchor> anchors_;  // by event
