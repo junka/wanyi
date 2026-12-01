@@ -21,6 +21,7 @@
 
 #include "agent/types.hpp"
 #include "hud_ui.hpp"
+#include "sensors.hpp"
 #include "sim_types.hpp"
 #include "workout_link.hpp"
 
@@ -39,6 +40,13 @@ public:
     virtual void show(const char* text) = 0;
     virtual void haptic() = 0;
     virtual bool soc_awake() const = 0;
+    // The latest reading of an MCU sensor by id (sensors.hpp), e.g.
+    // "temperature"; null when no such sensor is attached or it has not
+    // published yet.
+    virtual const SensorReading* sensor(const std::string& id) const {
+        (void)id;
+        return nullptr;
+    }
 };
 
 class McuSkill {
@@ -150,6 +158,13 @@ public:
     // What the run screen shows behind its numbers while following a route.
     virtual void set_run_backdrop(link::RunBackdrop backdrop) { (void)backdrop; }
     virtual bool working_out() const { return false; }
+    // The latest reading of an SoC sensor by id (sensors.hpp), e.g.
+    // "soc_temperature"; null when none is attached or it has not published.
+    // SoC sensors are read only while the SoC is awake.
+    virtual const SensorReading* sensor(const std::string& id) const {
+        (void)id;
+        return nullptr;
+    }
 };
 
 class SocApp {

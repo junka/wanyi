@@ -100,6 +100,10 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
     return true;
 }
 
+std::unique_ptr<IIpcLink> make_ipc_link(const IpcConfig& config) {
+    return std::make_unique<IpcLink>(config);
+}
+
 bool IpcLink::send(Core from, const IpcMessage& message, SimTime now) {
     const Core to = from == Core::mcu ? Core::soc : Core::mcu;
     std::deque<InFlight>& q = queue(to);

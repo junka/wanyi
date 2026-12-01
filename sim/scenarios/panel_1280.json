@@ -1,0 +1,11 @@
+{
+  "panel": {
+    "name": "720p-class LCOS（示例：换一颗光机，分辨率与功耗不同）",
+    "width": 1280,
+    "height": 720,
+    "dsi_lanes": 4,
+    "lane_mbps": 800,
+    "static_mw": 20,
+    "full_white_mw": 340
+  }
+}

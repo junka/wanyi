@@ -139,6 +139,7 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
           <span class="chip">环境声 <b id="ambient">–</b></span>
           <span class="chip" id="soundChip">声音 <b id="sound">–</b></span>
         </div>
+        <div class="row" id="pluginSensors"></div>
         <div class="feat">
           <div><span>头部角速度</span><b id="hRate">–</b></div><div><span>头部静止</span><b id="hStill">–</b></div>
           <div><span>俯仰（低头为正）</span><b id="hPitch">–</b></div><div><span>模糊帧 / 注视</span><b id="hCount">–</b></div>
@@ -460,6 +461,24 @@ function imu(m) {
   if (rg) $('gyroRange').textContent = '角速度 ' + rg[0].toFixed(2) + '…' + rg[1].toFixed(2) + ' rad/s';
 }
 
+// The other sensor plug-ins (sensors.hpp), a chip each: a thermometer, the
+// SoC's die temperature, whatever the run was configured with.
+function pluginSensors(list) {
+  const box = $('pluginSensors');
+  if (!box) return;
+  box.innerHTML = '';
+  (list || []).forEach(s => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    const name = document.createElement('span');
+    name.textContent = s.name + ' ';
+    const value = document.createElement('b');
+    value.textContent = s.display;
+    chip.appendChild(name); chip.appendChild(value);
+    box.appendChild(chip);
+  });
+}
+
 const ancsNames = { stopped: '关闭', advertising: '广播中，等手机连接', connected: '已连接，查找 ANCS', pairing: '配对中',
   waiting: '等待用户允许共享通知', subscribing: '订阅中', ready: '已就绪' };
 let inRange = true;
@@ -662,6 +681,7 @@ function status(s) {
   $('statsPower').textContent = '整机平均 ' + s.avg_mw.toFixed(0) + ' mW · 按此续航 ' +
     (s.battery_h > 0 ? s.battery_h.toFixed(1) + ' h' : '–');
   imu(s.imu);
+  pluginSensors(s.sensors);
   notify(s.notify);
   panel(s.panel, s.ui);
 }

@@ -13,10 +13,12 @@
 // Simulation input is JSON (parse_imu_json): motion segments the simulator
 // synthesizes signals for, recorded raw samples, GPS speed, falls.
 
+#include "sensors.hpp"
 #include "sim_types.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -105,7 +107,13 @@ bool is_warning_sound(SoundType type);
 
 // The IMU chip: samples at rate_hz from the script, synthesized for
 // segments (deterministic for a seed), with live overrides from scenarios.
-class ImuSimulator {
+//
+// This is the first sensor plug-in (sensors.hpp): attached to the MCU's
+// SensorBus it publishes its reading under id "imu" (the classified
+// activity as text, its confidence as the number, once a second). Its typed
+// callbacks stay for what a single reading cannot carry: every raw sample
+// (the MCU's classifier), sounds, ambient and wear.
+class ImuSimulator final : public SensorSource {
 public:
     explicit ImuSimulator(ImuScript script, std::uint32_t seed = 1);
     // From now on, this mode (and GPS speed, < 0 to keep), until changed.
@@ -127,6 +135,19 @@ public:
     float gps_speed(SimTime now) const;
     int rate_hz() const { return script_.rate_hz; }
 
+    // The plug-in interface: id "imu", on the MCU, a reading once a second
+    // (the classifier's rate) if a classifier has been attached.
+    const char* id() const override { return "imu"; }
+    SensorDomain domain() const override { return SensorDomain::mcu; }
+    void tick(SimTime now, SensorBus& bus) override;
+    bool command(SimTime now, const std::string& verb, const std::string& args,
+                 std::string& error) override;
+
+    // The MCU's classifier, to publish its verdict as the reading. The MCU
+    // node owns it; null until it is attached (no reading is published).
+    using Verdict = std::function<MotionState()>;
+    void set_verdict(Verdict verdict) { verdict_ = std::move(verdict); }
+
 private:
     Activity mode_at(SimTime t) const;
     ImuSample synthesize(SimTime t, Activity mode);
@@ -143,6 +164,9 @@ private:
     bool overridden_ = false;
     Activity override_mode_ = Activity::still;
     SimTime override_from_ = 0;
+    Verdict verdict_;
+    SimTime next_reading_ = 0;
+    bool reading_started_ = false;
 };
 
 // The SoC's refinement with the phone's GPS speed (the MCU has no GPS): a

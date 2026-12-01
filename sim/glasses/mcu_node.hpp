@@ -47,10 +47,14 @@ struct McuStats {
 
 class McuNode : private McuContext {
 public:
-    McuNode(ITinyModel& model, IpcLink& ipc, Display& display, PowerMeter& power, LogSink log);
+    McuNode(ITinyModel& model, IIpcLink& ipc, Display& display, PowerMeter& power, LogSink log);
     ~McuNode() override;
 
     void add_skill(McuSkill* skill);
+    // The MCU's sensors (sensors.hpp): read every tick while the glasses are
+    // worn; skills read the latest reading through McuContext::sensor().
+    SensorBus& sensors() { return sensors_; }
+    const SensorBus& sensors() const { return sensors_; }
     // Camera ISR / DMA completion (MCU tap of the MIPI splitter).
     void on_frame(const FramePtr& frame);
     void on_sensor(SensorKind kind, SimTime now);
@@ -120,6 +124,9 @@ private:
     SimTime now() const override { return now_; }
     void show(const char* text) override;
     void haptic() override;
+    const SensorReading* sensor(const std::string& id) const override {
+        return sensors_.latest(id);
+    }
 
     void send_trigger(const Trigger& trigger, const char* skill_name);
     void run_perception();
@@ -131,7 +138,7 @@ private:
     void run_workout();
 
     ITinyModel& model_;
-    IpcLink& ipc_;
+    IIpcLink& ipc_;
     Display& display_;
     PowerMeter& power_;
     LogSink log_;
@@ -141,7 +148,8 @@ private:
 
     // Fixed-depth queues, as FreeRTOS queues would be.
     std::deque<FramePtr> frames_;
-    std::deque<SensorEvent> sensors_;
+    std::deque<SensorEvent> sensor_events_;
+    SensorBus sensors_;  // the attached sensor plug-ins and their readings
     MotionClassifier motion_;
     bool worn_ = true;
     Ambient ambient_ = Ambient::unknown;

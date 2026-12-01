@@ -9,13 +9,14 @@
 //                     [--ocr-ignore X0,Y0,X1,Y1]...
 //                     [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]
 //                     [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N]
-//                     [--soc-vlm-watch] [--imu FILE.json] [--phone-sim FILE.json] [--notify-rules FILE.json]
+//                     [--soc-vlm-watch] [--soc-vlm-max-tokens N] [--imu FILE.json]
+//                     [--phone-sim FILE.json] [--notify-rules FILE.json]
 //                     [--scenario FILE] [--fast] [--speed N] [--until SEC]
 //                     [--view [PORT]] [--open] [--window] [--font FILE] [--shot SEC:FILE]...
 //                     [--phone] [--port N] [--pair-code CODE] [--no-mdns]
 //                     [--name NAME] [--state DIR]
 //                     [--cloud claude|openai] [--cloud-model M] [--cloud-url URL]
-//                     [--prefer phone|cloud] [--seed N] [--no-apps]
+//                     [--cloud-max-tokens N] [--prefer phone|cloud] [--seed N] [--no-apps]
 //
 // Interactive (default when no --fast): type to talk to the glasses
 // (wake word + words), or /scene <label> [detail], /wake, /tap, /swipe f|b, /fall,
@@ -95,7 +96,15 @@ struct Options {
     double soc_vlm_prefill_tps = 700;
     double soc_vlm_tps = 20;
     bool soc_vlm_watch = false;
+    // Output caps are per model family, not global (see ChatConfig::max_tokens).
+    // The SoC model answers directly in a few tokens, so a small cap only
+    // bounds a runaway response. A cloud reasoning model spends the cap on its
+    // reasoning first, so 0 (omit) is the safe default there.
+    std::uint32_t soc_vlm_max_tokens = 64;
+    std::uint32_t cloud_max_tokens = 0;
     std::string imu;  // 6-axis IMU simulation (JSON, docs/imu.md)
+    std::string sensors;  // other sensor plug-ins (JSON, docs/sensors.md)
+    std::string panel;    // the micro-display part (JSON, docs/hud-ui.md)
     std::string phone_sim;  // an in-process phone with JSON sensors (docs/phone-context.md)
     std::string notify_rules;  // ANCS notification filter rules (docs/phone-notify.md)
     std::string scenario;
@@ -144,7 +153,11 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--soc-vlm-vit-ms" && v) o.soc_vlm_vit_ms = std::atoi(argv[++i]);
         else if (a == "--soc-vlm-prefill-tps" && v) o.soc_vlm_prefill_tps = std::atof(argv[++i]);
         else if (a == "--soc-vlm-watch") o.soc_vlm_watch = true;
+        else if (a == "--soc-vlm-max-tokens" && v) o.soc_vlm_max_tokens = static_cast<std::uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--cloud-max-tokens" && v) o.cloud_max_tokens = static_cast<std::uint32_t>(std::atoi(argv[++i]));
         else if (a == "--imu" && v) o.imu = argv[++i];
+        else if (a == "--sensors" && v) o.sensors = argv[++i];
+        else if (a == "--panel" && v) o.panel = argv[++i];
         else if (a == "--phone-sim" && v) o.phone_sim = argv[++i];
         else if (a == "--notify-rules" && v) o.notify_rules = argv[++i];
         else if (a == "--soc-vlm-tps" && v) o.soc_vlm_tps = std::atof(argv[++i]);
@@ -262,11 +275,12 @@ int main(int argc, char** argv) {
                      " [--mcu generic|n6] [--mcu-model FILE.onnx] [--mcu-model-ms N] [--mcu-threshold F]"
                      " [--soc-model FILE.onnx] [--ocr-dir DIR] [--ocr-ignore X0,Y0,X1,Y1]..."
                      " [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]"
-                     " [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N] [--soc-vlm-watch] [--imu FILE.json]"
+                     " [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N] [--soc-vlm-watch]"
+                     " [--soc-vlm-max-tokens N] [--imu FILE.json] [--sensors FILE.json]"
                      " [--phone-sim FILE.json] [--notify-rules FILE.json]"
                      " [--scenario FILE] [--fast] [--speed N] [--until SEC] [--view [PORT]] [--open]"
                      " [--phone] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
-                     " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL]"
+                     " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL] [--cloud-max-tokens N]"
                      " [--prefer phone|cloud] [--seed N] [--no-apps]\n"
                      " [--window] [--font FILE]\n(--fast cannot be combined with --view or --window)\n";
         return 2;
@@ -411,6 +425,9 @@ int main(int argc, char** argv) {
         config.api_key = key != nullptr ? key : "";
         config.base_url = o.cloud_url.empty() ? "https://api.openai.com/v1" : o.cloud_url;
         config.model = o.cloud_model.empty() ? "gpt-5-mini" : o.cloud_model;
+        // A cloud reasoning model spends its cap on reasoning first, so 0
+        // (omit) unless the run asks for a bound explicitly.
+        config.max_tokens = o.cloud_max_tokens;
         config.per_request_tools = true;
         config.boundaries = link::boundary_prompt(link::glasses_capabilities());
         cloud = std::make_unique<openai::CurlChatInferenceEngine>(config);
@@ -507,8 +524,16 @@ int main(int argc, char** argv) {
         config.base_url = vlm_url;
         config.model = "internvl3.5-1b";
         config.vision = true;
-        config.max_tokens = 64;
+        // The cap bounds a runaway, it does not shape the answer: the model
+        // stops on its own at 2-12 tokens (measured at caps from 32 to 512).
+        config.max_tokens = o.soc_vlm_max_tokens;
         config.temperature = 0;
+        // Exact repetition is the failure this model shows (a repeated
+        // question, an over-long OCR line): measured, "这是汽车？" x12 loops
+        // for 14 passes without a stop, and answers in 3 tokens with one.
+        // The sentence terminator and the newline end the turn before the
+        // loop starts; a reply that ends without punctuation is fine here.
+        config.stop = {"。", "\n"};
         config.http_timeout_ms = 60000;
         // Fixed prompts in prefix-cache order (vlm_prompts.hpp): the shared
         // system prompt, the frames, then the task text and the question.
@@ -626,6 +651,12 @@ int main(int argc, char** argv) {
         scene = std::move(vision);
     }
     config.font = o.font;
+    if (!o.panel.empty()) {
+        if (!load_panel_json(o.panel, config.panel, error)) {
+            std::cerr << "--panel: " << error << '\n';
+            return 2;
+        }
+    }
     GlassesSimulator sim(config, backends, log, std::move(tiny), std::move(scene));
     sim_ptr = &sim;
     if (endpoint) {
@@ -661,6 +692,21 @@ int main(int argc, char** argv) {
                          std::to_string(imu.segments.size()) + " 段，" + std::to_string(imu.samples.size()) +
                          " 个录制采样）");
         sim.set_imu(std::move(imu));
+    }
+    if (!o.sensors.empty()) {
+        std::vector<SensorSpec> specs;
+        if (!load_sensors_json(o.sensors, specs, error)) {
+            std::cerr << error << '\n';
+            return 2;
+        }
+        for (const SensorSpec& spec : specs) {
+            if (sim.add_sensor(spec, error) == nullptr) {
+                std::cerr << "--sensors: " << error << '\n';
+                return 2;
+            }
+            log(0, "传感器", std::string(sensor_domain_zh(spec.domain)) + " 传感器：" + spec.id + "（" + spec.name +
+                             "，" + std::to_string(spec.period_ms) + " ms）");
+        }
     }
 
     // Camera input: a video file, or the synthetic picture.
@@ -760,7 +806,7 @@ int main(int argc, char** argv) {
 
     Scenario scenario;
     if (!o.scenario.empty()) {
-        if (!load_scenario(o.scenario, scenario, error)) {
+        if (!sim.load_scenario(o.scenario, scenario, error)) {
             std::cerr << error << '\n';
             return 2;
         }
@@ -802,7 +848,7 @@ int main(int argc, char** argv) {
             if (view != nullptr) view->publish_event(event_json("log", sim.now(), "tag", "报告", "text", sim.report()));
         } else if (line.compare(0, 6, "/play ") == 0) {
             Scenario s;
-            if (load_scenario(line.substr(6), s, error)) {
+            if (sim.load_scenario(line.substr(6), s, error)) {
                 sim.play(s);
             } else {
                 log(sim.now(), "场景", error);
@@ -963,13 +1009,35 @@ int main(int argc, char** argv) {
             // The notification panel (ANCS on the SoC, docs/phone-notify.md).
             status.pop_back();
             status += ",\"notify\":" + sim.notify_json() + ",\"ui\":" + sim.display().screen_json();
+            // Every sensor plug-in's latest reading (sensors.hpp): the
+            // non-IMU ones; the IMU panel above already has its details.
+            status += ",\"sensors\":[";
+            bool first_sensor = true;
+            for (const SensorReading& r : snap.sensors) {
+                if (r.id == "imu") continue;
+                status += first_sensor ? "{\"id\":" : ",{\"id\":";
+                first_sensor = false;
+                json::append_string(status, r.id);
+                status += ",\"name\":";
+                json::append_string(status, r.name);
+                status += ",\"display\":";
+                json::append_string(status, r.display());
+                status += ",\"text\":";
+                json::append_string(status, r.text);
+                char nums[160];
+                std::snprintf(nums, sizeof(nums), ",\"value\":%.2f,\"count\":%u,\"t\":%llu}",
+                              static_cast<double>(r.first()), static_cast<unsigned>(r.count),
+                              static_cast<unsigned long long>(r.t));
+                status += nums;
+            }
+            status += "]";
             // The micro-display: its pixels as the "oled" stream when they change, and the driver.
-            const MicroLedPanel& panel = sim.panel();
+            const IPanel& panel = sim.panel();
             if (enc != nullptr && panel.stats().version != published_panel && sim.panel_frame()) {
                 published_panel = panel.stats().version;
                 enc->submit("oled", sim.panel_frame(), false);
             }
-            const MicroLedPanel::Stats& ps = panel.stats();
+            const IPanel::Stats& ps = panel.stats();
             char pnum[400];
             std::snprintf(pnum, sizeof(pnum),
                           ",\"panel\":{\"on\":%s,\"apl\":%.4f,\"mw\":%.1f,\"presents\":%u,\"windows\":%u,"

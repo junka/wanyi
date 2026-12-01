@@ -1,11 +1,17 @@
 #include "microled_panel.hpp"
 
+#include "mini_json.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 
 namespace agent::glasses {
 namespace {
+
+namespace json = claude::json;
 
 constexpr std::size_t kTraceDepth = 12;
 // DSI packet overhead per long packet (header + checksum) and the
@@ -125,6 +131,70 @@ void MicroLedPanel::present(const Framebuffer& f, SimTime now) {
 double MicroLedPanel::power_mw() const {
     if (!on_) return spec_.off_mw;
     return spec_.static_mw + spec_.full_white_mw * apl_ * (brightness_ / 255.0);
+}
+
+std::unique_ptr<IPanel> make_panel(MicroLedSpec spec) {
+    return std::make_unique<MicroLedPanel>(std::move(spec));
+}
+
+bool parse_panel_json(const std::string& text, MicroLedSpec& spec, std::string& error) {
+    json::Value root;
+    if (!json::parse(text, root, error)) {
+        error = "显示屏 JSON：" + error;
+        return false;
+    }
+    const json::Value* panel = root.kind == json::Value::Kind::object ? root.get("panel") : &root;
+    if (panel == nullptr) return true;  // no "panel": keep the default part
+    if (panel->kind != json::Value::Kind::object) {
+        error = "显示屏 JSON：panel 必须是对象";
+        return false;
+    }
+    const auto number = [panel](const char* key, double& out) {
+        if (const json::Value* v = panel->get(key)) {
+            if (v->kind != json::Value::Kind::number) return false;
+            out = v->number;
+            return true;
+        }
+        return true;
+    };
+    const auto integer = [panel](const char* key, int& out) {
+        if (const json::Value* v = panel->get(key)) {
+            if (v->kind != json::Value::Kind::number || v->number < 1) return false;
+            out = static_cast<int>(v->number);
+            return true;
+        }
+        return true;
+    };
+    if (const json::Value* name = panel->get("name")) spec.name = name->str();
+    bool ok = integer("width", spec.width) && integer("height", spec.height) &&
+              integer("bits_per_color", spec.bits_per_color) && integer("dsi_lanes", spec.dsi_lanes);
+    double lane = spec.lane_mbps, stat = spec.static_mw, white = spec.full_white_mw, off = spec.off_mw;
+    ok = ok && number("lane_mbps", lane) && number("static_mw", stat) && number("full_white_mw", white) &&
+         number("off_mw", off);
+    if (!ok) {
+        error = "显示屏 JSON：width/height/dsi_lanes 为正整数，功耗为数字（" + spec.name + "）";
+        return false;
+    }
+    if (spec.width > 4096 || spec.height > 4096) {
+        error = "显示屏 JSON：分辨率过大（" + std::to_string(spec.width) + "×" + std::to_string(spec.height) + "）";
+        return false;
+    }
+    spec.lane_mbps = lane;
+    spec.static_mw = stat;
+    spec.full_white_mw = white;
+    spec.off_mw = off;
+    return true;
+}
+
+bool load_panel_json(const std::string& path, MicroLedSpec& spec, std::string& error) {
+    std::ifstream in(path);
+    if (!in) {
+        error = "cannot open " + path;
+        return false;
+    }
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    return parse_panel_json(buffer.str(), spec, error);
 }
 
 }  // namespace agent::glasses

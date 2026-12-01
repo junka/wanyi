@@ -22,6 +22,7 @@
 #include "models.hpp"
 #include "power.hpp"
 #include "scenario.hpp"
+#include "sensors.hpp"
 #include "soc_node.hpp"
 
 #include <deque>
@@ -45,6 +46,9 @@ struct GlassesConfig {
     IpcConfig ipc;
     SocConfig soc;
     PowerProfile power;
+    // The micro-display part (microled_panel.hpp); --panel sets it. The MCU
+    // renders the UI into this spec's frame memory.
+    MicroLedSpec panel;
     // Hold virtual time while the SoC waits for a host model (fast replays),
     // so the host's speed never leaks into the target's timing.
     bool lockstep = false;
@@ -96,6 +100,8 @@ struct SimSnapshot {
     // The panel's pixels (shared, replaced when they change).
     FramePtr panel;
     std::uint32_t panel_version = 0;
+    // Every sensor plug-in's latest reading (MCU and SoC), by id order.
+    std::vector<SensorReading> sensors;
 };
 
 constexpr SimTime kImuHistoryMs = 4000;
@@ -128,6 +134,10 @@ public:
     // Scenario steps are applied as the clock passes them.
     void play(const Scenario& scenario);
     bool scenario_done() const { return next_step_ >= scenario_.steps.size(); }
+    // Loads/parses a script that may use attached sensors' own commands
+    // ("temperature set 36"): a line whose command names a sensor is taken.
+    bool parse_scenario(const std::string& text, Scenario& scenario, std::string& error) const;
+    bool load_scenario(const std::string& path, Scenario& scenario, std::string& error) const;
 
     // Advances the clock one millisecond at a time up to t.
     void run_until(SimTime t);
@@ -142,19 +152,37 @@ public:
     const Speaker& speaker() const { return speaker_; }
     const McuNode& mcu() const { return *mcu_; }
     const SocNode& soc() const { return *soc_; }
-    const IpcLink& ipc() const { return ipc_; }
+    const IIpcLink& ipc() const { return ipc_port_; }
     const MipiCamera& camera() const { return camera_; }
     const PowerMeter& power() const { return power_; }
-    IpcLink& ipc_mut() { return ipc_; }
+    IIpcLink& ipc_mut() { return ipc_port_; }
+    // Replace the MCU <-> SoC link (ipc.hpp): a real UART/SPI driver on a
+    // hardware port, or another simulated transport. Must be called before
+    // the nodes start using it (right after construction).
+    void set_ipc_link(std::unique_ptr<IIpcLink> link);
     // For viewers: camera source and taps, display and speaker observers.
     MipiCamera& camera_mut() { return camera_; }
     Display& display_mut() { return display_; }
     Speaker& speaker_mut() { return speaker_; }
+    SensorBus& mcu_sensors() { return mcu_->sensors(); }
+    SensorBus& soc_sensors() { return soc_->sensors(); }
 
     // A 6-axis IMU for the MCU (imu.hpp), from JSON segments / recorded
     // samples; scenarios can switch modes ("motion ride 18", "imu_fall").
     void set_imu(ImuScript script);
     const MotionState& mcu_motion() const;
+
+    // Any other sensor (sensors.hpp): attached to the MCU or the SoC by its
+    // domain. The IMU is one too, attached the same way by set_imu(). A
+    // sensor whose command() accepts the verb gets scenario lines first
+    // ("temperature set 36.5"), so a new kind needs no change here.
+    SensorSource* add_sensor(std::unique_ptr<SensorSource> source);
+    SensorSource* add_sensor(const SensorSpec& spec, std::string& error);
+    bool remove_sensor(const std::string& id);
+    SensorSource* find_sensor(const std::string& id) const;
+    const SensorReading* latest_sensor(const std::string& id) const;
+    // Every sensor's latest reading, MCU and SoC.
+    std::vector<SensorReading> sensors() const;
 
     // Phone notifications over ANCS (docs/phone-notify.md): the simulated
     // iPhone (AncsGattPhone) is bonded and connects to the SoC's BlueZ side
@@ -175,7 +203,10 @@ public:
     // The micro-display panel (microled_panel.hpp): what it shows, its link
     // traffic and power. The MCU redraws and sends a frame when the screen
     // changes.
-    const MicroLedPanel& panel() const { return panel_; }
+    const IPanel& panel() const { return *panel_; }
+    // Replace the projector's driver (microled_panel.hpp), e.g. another
+    // part from --panel FILE.json; the MCU renders to the new spec's size.
+    void set_panel(std::unique_ptr<IPanel> panel);
     const HudRasterizer& rasterizer() const { return raster_; }
     // The panel's pixels as a frame (shared; a new one after each change).
     const FramePtr& panel_frame() const { return panel_shot_; }
@@ -185,6 +216,8 @@ public:
     std::string notify_json() const;
     std::string notify_report() const;
     std::string panel_report() const;
+    // "  传感器：MCU 温度 31.0 °C；..." for the report (empty when none).
+    std::string sensor_line() const;
 
 private:
     void step(SimTime t);
@@ -196,7 +229,7 @@ private:
     Speaker speaker_;
     PowerMeter power_;
     MipiCamera camera_;
-    IpcLink ipc_;
+    IpcLinkPort ipc_port_;
     SimTinyModel tiny_model_;
     std::unique_ptr<ITinyModel> custom_tiny_;
     std::unique_ptr<ISceneModel> custom_scene_;
@@ -204,7 +237,14 @@ private:
     SimLocalLlm local_llm_;
     std::unique_ptr<McuNode> mcu_;
     std::unique_ptr<SocNode> soc_;
-    std::unique_ptr<ImuSimulator> imu_;
+    // Commands for a sensor line ("temperature set 36") are routed to the
+    // sensor whose id matches the first word, on either domain.
+    bool apply_sensor_command(const ScenarioStep& step, std::string& error);
+    // The IMU, while one is attached: looked up by id in the MCU's bus, so
+    // its typed accessors (gps speed, head) cannot outlive a replacement.
+    ImuSimulator* imu() const;
+    // Attaches a default IMU if none is attached (scenario commands do).
+    void ensure_imu();
     std::vector<ImuSample> imu_buf_;
     std::deque<ImuSample> imu_history_;
     std::vector<SoundSpec> sound_buf_;
@@ -262,7 +302,7 @@ private:
     // The panel and the frame the MCU renders for it.
     void refresh_panel();
     HudRasterizer raster_;
-    MicroLedPanel panel_;
+    std::unique_ptr<IPanel> panel_;
     Framebuffer frame_{640, 480};
     std::uint32_t drawn_version_ = ~0u;
     FramePtr panel_shot_;  // a copy of the panel's pixels for viewers

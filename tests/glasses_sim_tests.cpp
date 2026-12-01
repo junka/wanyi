@@ -19,6 +19,7 @@
 #include "person_detector.hpp"
 #include "sample_apps.hpp"
 #include "scene_taxonomy.hpp"
+#include "sensors.hpp"
 #include "viewer.hpp"
 #include "vlm_prompts.hpp"
 
@@ -1070,10 +1071,32 @@ bool test_hud_apps() {
 }
 
 bool test_microled_panel() {
+    // The part is config: a JSON that names a different projector.
+    MicroLedSpec spec;
+    std::string json_error;
+    bool ok = expect(parse_panel_json(R"({"panel":{"name":"test","width":1280,"height":720,
+        "dsi_lanes":4,"lane_mbps":800,"static_mw":20,"full_white_mw":340}})", spec, json_error) &&
+                    spec.width == 1280 && spec.height == 720 && spec.dsi_lanes == 4 &&
+                    spec.static_mw == 20.0 && spec.full_white_mw == 340.0,
+                "a panel spec parses from JSON");
+    MicroLedSpec partial;
+    ok = expect(parse_panel_json(R"({"panel":{"width":320}})", partial, json_error) &&
+                    partial.width == 320 && partial.height == 480 && partial.lane_mbps == 500.0,
+                "an absent field keeps the default part's value") && ok;
+    ok = expect(!parse_panel_json(R"({"panel":{"width":-4}})", partial, json_error) &&
+                    !json_error.empty(),
+                "a bad dimension is an error") && ok;
+    // make_panel() builds the driver, and it drives the configured size.
+    std::unique_ptr<IPanel> custom = make_panel(spec);
+    Framebuffer wide(1280, 720);
+    custom->present(wide, 0);
+    ok = expect(!custom->on() && custom->pixels().width == 1280 && custom->pixels().height == 720,
+                "make_panel builds the named part at its resolution") && ok;
+
     MicroLedPanel panel;
     Framebuffer f(640, 480);
     panel.present(f, 0);
-    bool ok = expect(!panel.on() && panel.power_mw() < 1.0, "an all-black frame keeps the emissive panel off");
+    ok = expect(!panel.on() && panel.power_mw() < 1.0, "an all-black frame keeps the emissive panel off") && ok;
     for (int y = 100; y < 120; ++y) {
         for (int x = 200; x < 260; ++x) {
             std::uint8_t* p = &f.rgb[(static_cast<std::size_t>(y) * 640 + x) * 3];
@@ -1402,6 +1425,124 @@ bool test_run_hud() {
     ok = expect(look(dim, arrow) && !dim && arrow, "跑步显示导航: the turn, no map") && ok;
     nav.sim->run_until(19000);
     ok = expect(look(dim, arrow) && !dim && !arrow, "只看数据: the numbers alone") && ok;
+    return ok;
+}
+
+// The sensor plug-ins: a thermometer on the MCU and one on the SoC, from
+// JSON, with a timeline, a scenario command, and readings that only flow
+// while the domain is powered.
+bool test_sensor_plugins() {
+    bool ok = true;
+    std::vector<SensorSpec> specs;
+    std::string error;
+    ok = expect(parse_sensors_json(R"({"sensors":[
+        {"kind":"temperature","id":"temperature","name":"镜腿温度","value":24,
+         "timeline":[{"t":10,"value":36.5}]},
+        {"kind":"temperature","id":"soc_temperature","domain":"soc","value":42}]})",
+                                   specs, error) &&
+                    specs.size() == 2 && specs[0].domain == SensorDomain::mcu &&
+                    specs[0].timeline.size() == 1 && specs[1].domain == SensorDomain::soc,
+                "sensor JSON: kinds, ids, domains, timelines") && ok;
+    ok = expect(!parse_sensors_json(R"({"sensors":[{"kind":"laser"}]})", specs, error) &&
+                    error.find("laser") != std::string::npos,
+                "an unknown sensor kind is an error") && ok;
+
+    SensorRig rig;
+    std::vector<SensorSpec> list;
+    parse_sensors_json(R"({"sensors":[
+        {"kind":"temperature","id":"temperature","name":"镜腿温度","value":24,
+         "timeline":[{"t":10,"value":36.5}]},
+        {"kind":"temperature","id":"soc_temperature","name":"SoC 温度","domain":"soc","value":42}]})",
+                       list, error);
+    for (const SensorSpec& spec : list) {
+        ok = expect(rig.sim->add_sensor(spec, error) != nullptr, "a sensor can be added") && ok;
+    }
+    // A listener sees the MCU thermometer's first reading.
+    float first = -1;
+    rig.sim->mcu_sensors().subscribe("temperature", [&first](const SensorReading& r) { first = r.first(); });
+    rig.play("1s end\n");
+    rig.sim->run_until(2000);
+    const SensorReading* warm = rig.sim->latest_sensor("temperature");
+    ok = expect(first == 24.0f && warm != nullptr && warm->first() == 24.0f &&
+                    warm->id == "temperature" && warm->name == "镜腿温度" &&
+                    warm->display() == "24.0 °C",
+                "the MCU thermometer publishes its reading and the listener sees it") && ok;
+    // The timeline takes over at 10 s.
+    rig.sim->run_until(11000);
+    ok = expect(rig.sim->latest_sensor("temperature")->first() == 36.5f,
+                "the timeline moves the reading") && ok;
+    // A scenario command goes to the sensor by id, without the simulator
+    // knowing what kind it is.
+    Scenario s;
+    rig.sim->parse_scenario("+1s temperature set 38\n+2s end\n", s, error);  // from 11 s
+    rig.sim->play(s);
+    rig.sim->run_until(13000);
+    ok = expect(rig.sim->latest_sensor("temperature")->first() == 38.0f,
+                "a sensor command from the scenario sets its value") && ok;
+    // A bad command is reported, not silently dropped.
+    ScenarioStep bad;
+    bad.command = "temperature";
+    bad.args = "boil";    std::string why;
+    ok = expect(!rig.sim->apply(bad, why) && why.find("temperature") != std::string::npos,
+                "a sensor rejects a command it does not take") && ok;
+
+    // The SoC's thermometer is read only while the SoC is awake: it has no
+    // reading before the first wake, and one after.
+    ok = expect(rig.sim->soc_sensors().find("soc_temperature") != nullptr &&
+                    rig.sim->latest_sensor("soc_temperature") == nullptr,
+                "a sleeping SoC has not read its sensor") && ok;
+    rig.play("+1s tap\n+5s end\n");  // wake the SoC for a moment
+    rig.sim->run_until(20000);
+    ok = expect(rig.sim->latest_sensor("soc_temperature") != nullptr &&
+                    rig.sim->latest_sensor("soc_temperature")->first() == 42.0f,
+                "once awake, the SoC reads its own sensor") && ok;
+    return ok;
+}
+
+// A recording transport: proves the nodes go through whatever IIpcLink is
+// installed, so a real UART driver replaces the simulated one unchanged.
+class CountingLink final : public IIpcLink {
+public:
+    bool send(Core from, const IpcMessage& message, SimTime now) override {
+        ++sent;
+        (void)from;
+        (void)now;
+        queue_.push_back(message);
+        return true;
+    }
+    bool receive(Core to, SimTime now, IpcMessage& message) override {
+        (void)to;
+        (void)now;
+        if (queue_.empty()) return false;
+        message = queue_.front();
+        queue_.pop_front();
+        return true;
+    }
+    std::uint32_t frames() const override { return sent; }
+    std::uint32_t bytes() const override { return 0; }
+    std::uint32_t dropped() const override { return 0; }
+    std::uint32_t crc_errors() const override { return 0; }
+    std::uint32_t sent = 0;
+
+private:
+    std::deque<IpcMessage> queue_;
+};
+
+bool test_ipc_link_is_pluggable() {
+    bool ok = true;
+    // Directly: the interface is what the nodes take.
+    CountingLink link;
+    IpcMessage m;
+    m.type = IpcType::haptic;
+    ok = expect(link.send(Core::soc, m, 0) && link.frames() == 1, "a custom IIpcLink accepts a frame") && ok;
+    // Installed in the simulator, the link carries the MCU -> SoC traffic.
+    SensorRig rig;
+    auto counting = std::make_unique<CountingLink>();
+    CountingLink* raw = counting.get();
+    rig.sim->set_ipc_link(std::move(counting));
+    rig.play("1s tap\n+4s end\n");
+    rig.sim->run_until(6000);
+    ok = expect(raw->sent > 0, "the scenario's MCU -> SoC traffic goes through the installed link") && ok;
     return ok;
 }
 
@@ -1792,6 +1933,47 @@ bool test_local_model_tier() {
     return ok;
 }
 
+bool test_local_model_failure_is_counted() {
+    // A local engine that always fails: the simulated answer stands in, and
+    // the count says so. The count is the only trace (nothing is shown live),
+    // so the run report has to carry it.
+    class FailingEngine final : public IInferenceEngine {
+    public:
+        bool submit(const InferenceRequest&, RequestId& id) noexcept override {
+            id = ++next_;
+            return true;
+        }
+        PollStatus poll(RequestId, AgentDecision&) noexcept override {
+            return PollStatus::failed;
+        }
+        RequestId next_ = 0;
+    };
+    FailingEngine engine;
+    SocBackends backends;
+    backends.local_model = &engine;
+    backends.local_timing.target = {0, 1000, 1000, 10};
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    sim.say("前面有人吗");  // A general question goes to the local engine.
+    sim.run_until(6000);
+    const TieredInferenceEngine::LocalHealth& health = sim.soc().inference().local_health();
+    bool ok = expect(health.requests == 1 && health.failed == 1 && health.fell_back == 1 &&
+                         health.degraded(),
+                     "a failed local request is counted, and the reply is marked degraded");
+    const std::string report = sim.report();
+    ok = expect(report.find("SoC 本地模型：请求 1，失败 1（其中 1 次由模拟回答代替）") !=
+                    std::string::npos,
+                "the run report carries the local model's failures") && ok;
+    return ok;
+}
+
 bool test_scenario_and_determinism() {
     Scenario s;
     std::string error;
@@ -1838,6 +2020,8 @@ int main() {
     ok = test_imu() && ok;
     ok = test_imu_in_simulator() && ok;
     ok = test_wear_detection() && ok;
+    ok = test_sensor_plugins() && ok;
+    ok = test_ipc_link_is_pluggable() && ok;
     ok = test_sound_events() && ok;
     ok = test_phone_notices() && ok;
     ok = test_phone_pushed_notices() && ok;
@@ -1853,6 +2037,7 @@ int main() {
     ok = test_pay_flow() && ok;
     ok = test_vlm_prompts_and_cache() && ok;
     ok = test_local_model_tier() && ok;
+    ok = test_local_model_failure_is_counted() && ok;
     ok = test_llama_server_failures() && ok;
     ok = test_scenario_and_determinism() && ok;
     if (!ok) {

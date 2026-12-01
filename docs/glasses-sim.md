@@ -138,6 +138,17 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 
 说明见 [sensors.md](sensors.md)，示例在 `sim/scenarios/sensors_day.json`。
 
+### 其他传感器（插件）
+
+传感器是可插拔组件（`sim/glasses/sensors.hpp`）：`--sensors FILE.json` 按 `kind` 建出传感器，按 `domain`（`mcu` 常开 / `soc` 仅清醒时读）挂到对应核心的总线。每条读数固定形状（至多 4 个数值、单位、可选文本），应用用 `McuContext::sensor(id)` / `SocContext::sensor(id)` 读最新值。传感器自己的场景命令以它的 id 开头（`temperature set 36.5`），由模拟器按 id 派发——核心不认识它的类型，加一种新传感器只动 `sensors.cpp`。示例（MCU 镜腿温度 + SoC 片内温度）：
+
+```bash
+./build-strict/wanyi_glasses_sim --sensors sim/scenarios/sensors_plugins.json \
+    --scenario sim/scenarios/sensor_commands.txt --fast
+```
+
+报告、网页查看器和 SDL 窗口都会显示插件传感器的读数；SoC 的传感器在休眠时不读，读数停在最后一次。说明见 [sensors.md](sensors.md) 第 0 节。
+
 ### 仿真手机（手机传感器）
 
 `--phone-sim FILE.json` 在进程内放一部手机，不用真 iPhone。
@@ -258,7 +269,7 @@ ANTHROPIC_API_KEY=… ./build/wanyi_glasses_sim --cloud claude
 OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://api.deepseek.com/v1 --cloud-model deepseek-chat
 ```
 
-视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`、`--imu FILE.json`、`--phone-sim FILE.json`、`--notify-rules FILE.json`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
+视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`、`--imu FILE.json`、`--sensors FILE.json`（其他传感器插件，见 [sensors.md](sensors.md)）、`--panel FILE.json`（微显示光机，见 [hud-ui.md](hud-ui.md)）、`--phone-sim FILE.json`、`--notify-rules FILE.json`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
 
 ## 7. 走向真机
 
@@ -266,8 +277,9 @@ OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://
 | --- | --- |
 | `SimTinyModel` / `VisionTinyModel` | STM32N6 上由 ST Edge AI Core 编译的同一个 int8 模型（Neural-ART NPU），输入是 ISP 的 NN 通路 |
 | `SimSceneModel`、`SimLocalLlm`（或 `--soc-vlm` 的 llama.cpp） | SoC 上的中等视觉模型和 InternVL3.5-1B（QAIRT 编译，只在 NPU 上运行） |
+| `IPanel`（`MicroLedPanel` 是参考光机驱动） | 另一颗光机的驱动：`--panel` 给出尺寸和功耗，或用 `set_panel()` 换一个 `IPanel` 实现 |
 | `MipiCamera` + `VideoFileSource` | 真实传感器：SoC 侧 V4L2，MCU 侧 DCMI/CSI 驱动；分路由硬件完成，MCU 侧缩略图由 ISP 或硬件缩放产生 |
-| `IpcLink` | UART/SPI 驱动；帧格式（`encode_ipc` / `decode_ipc`）不变，MCU 侧没有 JSON、没有堆分配 |
+| `IIpcLink`（`IpcLink` 是模拟 UART） | UART/SPI 驱动：实现 `IIpcLink` 的五个方法，用 `set_ipc_link()` 换掉模拟链路；帧格式（`encode_ipc` / `decode_ipc`）不变，MCU 侧没有 JSON、没有堆分配 |
 | `McuNode` 的各个“任务” | FreeRTOS 任务和队列（帧队列深度 2、传感器队列深度 8），`McuSkill` 原样编译 |
 | SoC 电源状态 | 真实的挂起/恢复（suspend-to-RAM）与 GPIO 唤醒线 |
 | 手机、云端 | 已有的 `platform/link`（局域网链路）与 curl 版 Claude / OpenAI 兼容引擎 |

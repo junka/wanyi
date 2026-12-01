@@ -1,0 +1,25 @@
+{
+  "sensors": [
+    {
+      "kind": "temperature",
+      "id": "temperature",
+      "name": "镜腿温度",
+      "domain": "mcu",
+      "period_ms": 1000,
+      "value": 24,
+      "timeline": [
+        {"t": 0, "value": 24},
+        {"t": 10, "value": 31.5},
+        {"t": 30, "value": 36.5}
+      ]
+    },
+    {
+      "kind": "temperature",
+      "id": "soc_temperature",
+      "name": "SoC 温度",
+      "domain": "soc",
+      "period_ms": 1000,
+      "value": 42
+    }
+  ]
+}

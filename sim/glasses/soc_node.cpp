@@ -33,7 +33,7 @@ private:
     SocNode& soc_;
 };
 
-SocNode::SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel& scene_model,
+SocNode::SocNode(SocConfig config, MipiCamera& camera, IIpcLink& ipc, ISceneModel& scene_model,
                  SimLocalLlm& local_llm, Speaker& speaker, PowerMeter& power, SocBackends backends,
                  LogSink log)
     : config_(config),
@@ -596,6 +596,7 @@ void SocNode::tick(SimTime now) {
         return;
     }
     ++stats_.awake_ms;
+    sensors_.tick(now_);  // the SoC's own sensors, on only while awake
     if (config_.vlm_watch && backends_.local_model != nullptr && last_frame_ &&
         now_ - last_watch_ >= config_.vlm_watch_period_ms) {
         tiered_->watch_encode(last_frame_->seq);

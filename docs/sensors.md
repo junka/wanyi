@@ -1,12 +1,34 @@
-# 眼镜上的其他传感器：佩戴检测、声音、陀螺仪
+# 眼镜上的传感器
 
-除了相机和 IMU 的加速度计（[imu.md](imu.md)），模拟器还接了三类传感器。它们都由 MCU 常开读取，结果带在 trigger 里传给 SoC，并且都能用同一个 JSON 时间线仿真。这些传感器以及功放、扬声器、振动马达在整机物料中的位置见 [bom.md](bom.md)。
+模拟器里的传感器是**可插拔组件**（`sim/glasses/sensors.hpp`）：核心不知道什么是 IMU、温度计或麦克风，每个传感器有 id、域（常开的 MCU / 只在清醒时读的 SoC）和一个 `tick()`，把读数发布到 `SensorBus`。场景命令、查看器和运行报告都从总线读；应用通过 `McuContext::sensor(id)` / `SocContext::sensor(id)` 读取最新读数。IMU 也是一个这样的插件（`imu.hpp`），只是它另外保留了类型化回调（原始采样、声音、佩戴），因为每秒一条读数装不下 50 Hz 的采样。
+
+表里列出的四类传感器（佩戴检测、麦克风声事件、陀螺仪，以及 IMU 的加速度计，见 [imu.md](imu.md)）都由 MCU 常开读取，结果带在 trigger 里传给 SoC，并且都能用同一个 JSON 时间线仿真。这些传感器以及功放、扬声器、振动马达在整机物料中的位置见 [bom.md](bom.md)。
 
 | 传感器 | 硬件假设 | MCU 得出 | 用在哪里 |
 | --- | --- | --- | --- |
 | 佩戴检测 | 鼻托上的红外接近或电容传感器 | 戴着 / 摘下 | 摘下时关相机电源、停感知、停跌倒检测 |
 | 麦克风（声音事件） | 2–4 个麦克风，MCU 上跑小型声音分类器 | 声音事件（类型、方向、响度）和环境声类型 | 喇叭、警笛、车铃立即提醒；环境声作为场景大类证据 |
 | 陀螺仪 | IMU 的三轴陀螺仪，与相机同步（EIS 用的同一路数据） | 头部角速度、静止时长、俯仰角 | 跳过转头时的模糊帧；判断“低头盯着看” |
+| 温度（示例插件） | 镜腿热敏电阻 / SoC 片内温度 | 温度 | 演示插件总线；也可以接电池温度、环境光、气压 |
+
+## 0. 传感器插件
+
+任何传感器都可以不碰核心代码地加进来：
+
+- **挂载**：`--sensors FILE.json`，或在代码里 `sim.add_sensor(spec)`（按 `domain` 自动挂到 MCU 或 SoC 的总线）。
+- **读数**：`SensorReading` 固定形状——至多 4 个数值、一个单位、一个可选文本标签。温度计是一个值；气压计可以是“气压 + 温度”；IMU 的活动判别是文本加置信度。
+- **命令**：以传感器 id 开头的场景行（`temperature set 36.5`）由 `GlassesSimulator` 按 id 派发给该传感器的 `command()`，核心不需要知道它的类型。
+- **生命周期**：MCU 域在佩戴时每毫秒 tick；SoC 域只在 SoC 清醒时 tick（休眠时不读，读数会停在最后一次）。
+- **新增一种类型**：在 `sensors.cpp` 的 `kKinds` 加一行、实现一个 `SensorSource`、在 `make_sensor()` 加一个分支；模拟器其余部分不用改。
+
+配置和示例见 `sim/scenarios/sensors_plugins.json`（MCU 镜腿温度、SoC 片内温度）与 `sim/scenarios/sensor_commands.txt`：
+
+```bash
+./build-strict/wanyi_glasses_sim --sensors sim/scenarios/sensors_plugins.json \
+    --scenario sim/scenarios/sensor_commands.txt --fast
+```
+
+报告里多一行 `传感器：MCU 镜腿温度 38.0 °C；SoC SoC 温度 55.0 °C`，网页查看器与 SDL 窗口各有一行插件传感器读数。
 
 ## 1. 佩戴检测
 

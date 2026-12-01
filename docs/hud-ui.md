@@ -78,7 +78,14 @@ layout(box(row({stack({ring(100, 84, 4, palette::ok), icon(Icon::phone, 44, pale
 - **规格**：每色 8 位，MIPI 接口；
 - **功耗**：产品页写典型 150 mW，发布稿写 0.26 W，两处不一致，以实测为准。
 
-BOM 里的光机是单片全彩（省去三片合光），波导是 PVG（见 [bom.md](bom.md)）。本文的界面尺寸和 DCS 驱动假定面板是 640×480；单片全彩光机若分辨率或接口不同，只需改 `MicroLedPanel` 的尺寸常量和初始化序列，布局代码不用动。功耗也要按新光机重测。
+BOM 里的光机是单片全彩（省去三片合光），波导是 PVG（见 [bom.md](bom.md)）。本文的界面尺寸和 DCS 驱动假定面板是 640×480。面板是一个插件（`IPanel` + `MicroLedSpec`）：换一颗分辨率或功耗不同的光机，用 `--panel FILE.json` 给出尺寸、通道数和功耗即可，布局代码不用动，MCU 会把界面渲染到新面板的尺寸上：
+
+```json
+{"panel":{"name":"720p-class LCOS","width":1280,"height":720,"dsi_lanes":4,
+          "static_mw":20,"full_white_mw":340}}
+```
+
+未写的字段沿用参考件的默认值。示例见 `sim/scenarios/panel_1280.json`。初始化序列如果和标准 DCS 不同，实现一个新的 `IPanel` 并让 `make_panel()` 返回它，不用改模拟器。功耗同样要按新光机重测。
 
 JBD 的初始化序列和寄存器表不公开（要签保密协议），网上没有现成的驱动例子。所以模拟器里的驱动只用标准的 MIPI DCS 命令集，按 MCU 驱动命令模式面板的方式写：
 

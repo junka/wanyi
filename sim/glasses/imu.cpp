@@ -410,6 +410,83 @@ void ImuSimulator::samples_until(SimTime now, std::vector<ImuSample>& out) {
     started_ = true;
 }
 
+// --- Sensor plug-in ----------------------------------------------------------
+
+void ImuSimulator::tick(SimTime now, SensorBus& bus) {
+    // The reading is the classifier's verdict, published once a second (its
+    // own evaluation rate) so the bus does not churn at the sample rate.
+    if (verdict_ == nullptr) return;
+    if (reading_started_ && now < next_reading_) return;
+    reading_started_ = true;
+    next_reading_ = now + 1000;
+    const MotionState motion = verdict_();
+    SensorReading r;
+    r.id = id();
+    r.name = "IMU";
+    r.text = activity_zh(motion.activity);
+    r.value[0] = static_cast<float>(motion.confidence);
+    r.count = 1;
+    r.unit = "%";
+    r.t = now;
+    r.valid = true;
+    last_reading_ = r;
+    bus.publish(std::move(r));
+}
+
+bool ImuSimulator::command(SimTime now, const std::string& verb, const std::string& args,
+                           std::string& error) {
+    std::istringstream in(args);
+    if (verb == "mode" || verb == "motion") {
+        std::string name;
+        float speed = -1;
+        in >> name >> speed;
+        Activity activity = Activity::still;
+        if (!parse_activity(name, activity)) {
+            error = "motion 接受 still|walk|run|ride|vehicle [km/h]";
+            return false;
+        }
+        set_mode(activity, speed, now);
+        return true;
+    }
+    if (verb == "fall") {
+        add_fall(now);
+        return true;
+    }
+    if (verb == "wear") {
+        if (args == "on") set_worn(true, now);
+        else if (args == "off") set_worn(false, now);
+        else {
+            error = "wear 接受 on|off";
+            return false;
+        }
+        return true;
+    }
+    if (verb == "head") {
+        std::string what;
+        float a = 0, b = -1;
+        in >> what >> a >> b;
+        HeadAction h;
+        h.from = now;
+        if (what == "turn") {
+            std::string dir;
+            in >> dir;
+            h.kind = dir == "right" ? HeadAction::Kind::turn_right : HeadAction::Kind::turn_left;
+            h.until = now + 600;
+        } else if (what == "dwell") {
+            h.kind = HeadAction::Kind::dwell;
+            h.pitch_deg = a > 0 ? a : 25.0f;
+            h.until = now + static_cast<SimTime>((b > 0 ? b : 3.0f) * 1000.0f);
+        } else {
+            error = "head 接受 turn left|right 或 dwell <度数> <秒>";
+            return false;
+        }
+        add_head(h);
+        return true;
+    }
+    error = "imu 接受 mode|fall|wear|head";
+    return false;
+}
+
 Activity refine_activity(Activity mcu, float gps) {
     if (gps < 0) return mcu;
     if (mcu == Activity::riding && gps > 35) return Activity::in_vehicle;

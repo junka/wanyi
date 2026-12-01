@@ -212,6 +212,19 @@ struct SdlDisplay::Impl {
         return y + 22;
     }
 
+    // The other sensor plug-ins (sensors.hpp), one chip each on a line.
+    float draw_sensors(float x, float y) {
+        std::string line;
+        for (const SensorReading& r : status.sensors) {
+            if (r.id == "imu") continue;
+            if (!line.empty()) line += " · ";
+            line += r.name + " " + r.display();
+        }
+        if (line.empty()) return y;
+        draw_text(line, x, y, small, kText);
+        return y + 18;
+    }
+
     const TextTexture* text_texture(const std::string& text, Size size, Color c, int wrap) {
         if (text.empty()) {
             return nullptr;
@@ -528,6 +541,7 @@ struct SdlDisplay::Impl {
         y += 8;
         y = draw_notify(x, y);
         y = draw_imu(x, y, w);
+        y = draw_sensors(x, y);
 
         // Input / help.
         if (typing) {

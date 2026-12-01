@@ -219,6 +219,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/power.cpp
         sim/glasses/sample_apps.cpp
         sim/glasses/scenario.cpp
+        sim/glasses/sensors.cpp
         sim/glasses/scene_taxonomy.cpp
         sim/glasses/sim_types.cpp
         sim/glasses/soc_node.cpp

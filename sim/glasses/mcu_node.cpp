@@ -85,7 +85,7 @@ private:
     McuNode& mcu_;
 };
 
-McuNode::McuNode(ITinyModel& model, IpcLink& ipc, Display& display, PowerMeter& power, LogSink log)
+McuNode::McuNode(ITinyModel& model, IIpcLink& ipc, Display& display, PowerMeter& power, LogSink log)
     : model_(model), ipc_(ipc), display_(display), power_(power), log_(std::move(log)) {
     rules_ = std::make_unique<Rules>();
     tools_ = std::make_unique<Tools>(*this);
@@ -139,10 +139,10 @@ void McuNode::on_sensor_event(const SensorEvent& event) {
         if (log_) log_(now_, "MCU", "轻触：来电提醒已静音");
         return;
     }
-    if (sensors_.size() >= 8) {
-        sensors_.pop_front();
+    if (sensor_events_.size() >= 8) {
+        sensor_events_.pop_front();
     }
-    sensors_.push_back(event);
+    sensor_events_.push_back(event);
 }
 
 void McuNode::on_wear(bool worn) {
@@ -329,9 +329,9 @@ void McuNode::run_perception() {
 }
 
 void McuNode::run_sensors() {
-    while (!sensors_.empty()) {
-        const SensorEvent event = sensors_.front();
-        sensors_.pop_front();
+    while (!sensor_events_.empty()) {
+        const SensorEvent event = sensor_events_.front();
+        sensor_events_.pop_front();
         AgentEvent rule_event;
         rule_event.kind = EventKind::sensor;
         rule_event.id = next_event_++;
@@ -715,6 +715,9 @@ void McuNode::run_imu() {
 
 void McuNode::tick(SimTime now) {
     now_ = now;
+    // The sensor plug-ins, read while the glasses are worn (a taken-off pair
+    // reads nothing, as the camera is off). They publish their readings.
+    if (worn_) sensors_.tick(now);
     run_ipc();
     run_ring();
     run_nav();

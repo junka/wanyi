@@ -44,22 +44,34 @@ struct MicroLedSpec {
     double off_mw = 0.3;          // display off, sleep
 };
 
-class MicroLedPanel {
+// Parses the panel config (docs/hud-ui.md):
+//
+//   {"panel":{"name":"...","width":1280,"height":960,"static_mw":20}}
+//
+// Every field is optional; one that is absent keeps MicroLedSpec's default,
+// so a file can name just the part it changes. An empty/absent "panel" is
+// not an error (the caller keeps the default part).
+bool parse_panel_json(const std::string& text, MicroLedSpec& spec, std::string& error);
+bool load_panel_json(const std::string& path, MicroLedSpec& spec, std::string& error);
+// The display's interface: the simulator talks to this, so the projector's
+// driver is a plug-in (a different DCS sequence, an LCOS or OLED part, a
+// panel without partial updates). MicroLedPanel is the reference driver; a
+// new part implements the same methods and make_panel() returns it.
+class IPanel {
 public:
-    explicit MicroLedPanel(MicroLedSpec spec = {});
-
-    const MicroLedSpec& spec() const { return spec_; }
+    virtual ~IPanel() = default;
+    virtual const MicroLedSpec& spec() const = 0;
     // Power-on sequence: exit sleep, brightness, display on.
-    void init(SimTime now);
-    void set_brightness(std::uint8_t level, SimTime now);  // 0x51
+    virtual void init(SimTime now) = 0;
+    virtual void set_brightness(std::uint8_t level, SimTime now) = 0;
     // Sends what changed since the last frame.
-    void present(const Framebuffer& frame, SimTime now);
+    virtual void present(const Framebuffer& frame, SimTime now) = 0;
 
     // What the panel shows now (its frame memory, off = black).
-    const Framebuffer& pixels() const { return gram_; }
-    bool on() const { return on_; }
-    double power_mw() const;
-    double apl() const { return apl_; }  // average pixel level 0..1
+    virtual const Framebuffer& pixels() const = 0;
+    virtual bool on() const = 0;
+    virtual double power_mw() const = 0;
+    virtual double apl() const = 0;  // average pixel level 0..1
 
     struct Stats {
         std::uint32_t presents = 0;   // frames that changed something
@@ -70,9 +82,32 @@ public:
         int last_x = 0, last_y = 0, last_w = 0, last_h = 0;  // the last window
         std::uint32_t version = 0;    // bumps with every change of pixels()
     };
-    const Stats& stats() const { return stats_; }
+    virtual const Stats& stats() const = 0;
     // The last DCS commands, newest last ("0x2A 0000 027F", ...).
-    const std::deque<std::string>& trace() const { return trace_; }
+    virtual const std::deque<std::string>& trace() const = 0;
+};
+
+// Builds the panel named by spec (the driver the simulator runs).
+std::unique_ptr<IPanel> make_panel(MicroLedSpec spec);
+
+// The reference driver: the standard MIPI DCS sequence above.
+class MicroLedPanel final : public IPanel {
+public:
+    explicit MicroLedPanel(MicroLedSpec spec = {});
+
+    const MicroLedSpec& spec() const override { return spec_; }
+    void init(SimTime now) override;
+    void set_brightness(std::uint8_t level, SimTime now) override;
+    void present(const Framebuffer& frame, SimTime now) override;
+
+    const Framebuffer& pixels() const override { return gram_; }
+    bool on() const override { return on_; }
+    double power_mw() const override;
+    double apl() const override { return apl_; }
+
+    using Stats = IPanel::Stats;
+    const Stats& stats() const override { return stats_; }
+    const std::deque<std::string>& trace() const override { return trace_; }
 
 private:
     void dcs(std::uint8_t cmd, const std::string& args, std::size_t bytes);

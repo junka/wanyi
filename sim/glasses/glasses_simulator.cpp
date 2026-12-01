@@ -37,25 +37,32 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
       speaker_(log_),
       power_(config_.power),
       camera_(config_.camera),
-      ipc_(config_.ipc),
+      ipc_port_(make_ipc_link(config_.ipc)),
       tiny_model_(config_.seed, config_.tiny_model),
       scene_model_(config_.scene_model_ms),
-      local_llm_(config_.local_llm_ms) {
+      local_llm_(config_.local_llm_ms),
+      panel_(make_panel(config_.panel)) {
     custom_tiny_ = std::move(tiny);
     ITinyModel& model = custom_tiny_ ? *custom_tiny_ : static_cast<ITinyModel&>(tiny_model_);
-    mcu_ = std::make_unique<McuNode>(model, ipc_, display_, power_, log_);
+    mcu_ = std::make_unique<McuNode>(model, ipc_port_, display_, power_, log_);
     custom_scene_ = std::move(scene);
     ISceneModel& scene_model =
         custom_scene_ ? *custom_scene_ : static_cast<ISceneModel&>(scene_model_);
     if (!backends.phone_speed) {
-        backends.phone_speed = [this] { return imu_ ? imu_->gps_speed(now_) : -1.0f; };
+        backends.phone_speed = [this] {
+            const ImuSimulator* imu = this->imu();
+            return imu != nullptr ? imu->gps_speed(now_) : -1.0f;
+        };
     }
-    soc_ = std::make_unique<SocNode>(config_.soc, camera_, ipc_, scene_model, local_llm_, speaker_,
+    soc_ = std::make_unique<SocNode>(config_.soc, camera_, ipc_port_, scene_model, local_llm_, speaker_,
                                      power_, std::move(backends), log_);
     McuNode* mcu = mcu_.get();
     SocNode* soc = soc_.get();
     camera_.set_mcu_sink([mcu](const FramePtr& frame) { mcu->on_frame(frame); });
-    camera_.set_gyro_probe([this] { return imu_ ? imu_->gyro_rate() : 0.0f; });
+    camera_.set_gyro_probe([this] {
+        const ImuSimulator* imu = this->imu();
+        return imu != nullptr ? imu->gyro_rate() : 0.0f;
+    });
     camera_.set_soc_sink([soc](const FramePtr& frame) { soc->on_frame(frame); });
     power_.set(Rail::camera, config_.power.camera_low_mw, 0);
     // The color display: SoC cards land on the MCU's panel; navigation runs on the MCU.
@@ -79,8 +86,8 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     // The micro-display: fonts for the MCU's renderer, and the panel's power-on.
     std::string font_error;
     if (!raster_.load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
-    panel_.init(0);
-    power_.set(Rail::display, panel_.power_mw(), 0);
+    panel_->init(0);
+    power_.set(Rail::display, panel_->power_mw(), 0);
     // The SoC's BlueZ side of ANCS, and an iPhone in range that connects.
     ancs_ = std::make_unique<link::AncsSession>(phone_gatt_, soc_->notify().listener());
     soc_->set_notify_worn([mcu] { return mcu->worn(); });
@@ -88,9 +95,88 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     phone_gatt_.connect();
 }
 
+void GlassesSimulator::set_panel(std::unique_ptr<IPanel> panel) {
+    if (!panel) return;
+    panel_ = std::move(panel);
+    frame_ = Framebuffer(panel_->spec().width, panel_->spec().height);
+    // Power-on at the current time so the display rail starts from its draw.
+    panel_->init(now_);
+    power_.set(Rail::display, panel_->power_mw(), now_);
+    drawn_version_ = ~0u;  // redraw into the new frame memory
+}
+
+void GlassesSimulator::set_ipc_link(std::unique_ptr<IIpcLink> link) {
+    if (link) ipc_port_ = IpcLinkPort(std::move(link));
+}
+
 void GlassesSimulator::set_imu(ImuScript script) {
     mcu_->set_imu_rate(script.rate_hz);
-    imu_ = std::make_unique<ImuSimulator>(std::move(script), config_.seed);
+    auto source = std::make_unique<ImuSimulator>(std::move(script), config_.seed);
+    // The MCU's classifier verdict becomes the bus reading; the node owns the
+    // classifier, so this is read back through the node each second.
+    McuNode* mcu = mcu_.get();
+    source->set_verdict([mcu] { return mcu->motion(); });
+    mcu_->sensors().add(std::move(source));
+}
+
+ImuSimulator* GlassesSimulator::imu() const {
+    auto* source = mcu_->sensors().find("imu");
+    auto* imu = dynamic_cast<ImuSimulator*>(source);  // the id belongs to the IMU
+    return imu;
+}
+
+void GlassesSimulator::ensure_imu() {
+    if (imu() == nullptr) set_imu(ImuScript{});
+}
+
+SensorSource* GlassesSimulator::add_sensor(std::unique_ptr<SensorSource> source) {
+    if (!source) return nullptr;
+    SensorBus& bus = source->domain() == SensorDomain::soc ? soc_->sensors() : mcu_->sensors();
+    return bus.add(std::move(source));
+}
+
+SensorSource* GlassesSimulator::add_sensor(const SensorSpec& spec, std::string& error) {
+    std::unique_ptr<SensorSource> source = make_sensor(spec, error);
+    if (!source) return nullptr;
+    return add_sensor(std::move(source));
+}
+
+bool GlassesSimulator::remove_sensor(const std::string& id) {
+    return mcu_->sensors().remove(id) || soc_->sensors().remove(id);
+}
+
+SensorSource* GlassesSimulator::find_sensor(const std::string& id) const {
+    SensorSource* source = mcu_->sensors().find(id);
+    return source != nullptr ? source : soc_->sensors().find(id);
+}
+
+const SensorReading* GlassesSimulator::latest_sensor(const std::string& id) const {
+    if (const SensorReading* r = mcu_->sensors().latest(id)) return r;
+    return soc_->sensors().latest(id);
+}
+
+std::vector<SensorReading> GlassesSimulator::sensors() const {
+    std::vector<SensorReading> out = mcu_->sensors().snapshot();
+    const std::vector<SensorReading> soc = soc_->sensors().snapshot();
+    out.insert(out.end(), soc.begin(), soc.end());
+    return out;
+}
+
+bool GlassesSimulator::apply_sensor_command(const ScenarioStep& step, std::string& error) {
+    // The line is "<sensor id> <verb> <args>": the id names the step command.
+    std::istringstream line(step.args);
+    std::string verb;
+    line >> verb;
+    std::string rest;
+    std::getline(line, rest);
+    const std::size_t begin = rest.find_first_not_of(' ');
+    rest = begin == std::string::npos ? std::string() : rest.substr(begin);
+    SensorSource* source = find_sensor(step.command);
+    if (source == nullptr) return false;
+    if (!source->command(now_, verb, rest, error)) {
+        if (error.empty()) error = "传感器 " + step.command + " 不接受命令 " + verb;
+    }
+    return true;
 }
 
 const MotionState& GlassesSimulator::mcu_motion() const { return mcu_->motion(); }
@@ -152,7 +238,8 @@ void GlassesSimulator::phone_nav() {
     }
     phone_nav_on_ = on;
     if (!on) return;
-    float kmh = imu_ ? imu_->gps_speed(now_) : -1.0f;
+    const ImuSimulator* imu = this->imu();
+    float kmh = imu != nullptr ? imu->gps_speed(now_) : -1.0f;
     if (kmh < 0) kmh = 4.0f;
     phone_walked_m_ += kmh / 3.6 * static_cast<double>(now_ - phone_nav_at_) / 1000.0;
     phone_nav_at_ = now_;
@@ -217,7 +304,8 @@ void GlassesSimulator::phone_run() {
     if (!run_on_) return;
     const double dt = static_cast<double>(now_ - run_at_) / 1000.0;
     run_at_ = now_;
-    float kmh = imu_ ? imu_->gps_speed(now_) : -1.0f;
+    const ImuSimulator* imu = this->imu();
+    float kmh = imu != nullptr ? imu->gps_speed(now_) : -1.0f;
     if (kmh < 0) kmh = 10.0f;  // no script: a steady 6'00" runner
     if (!run_paused_) {
         run_moving_ms_ += static_cast<SimTime>(dt * 1000.0);
@@ -240,17 +328,22 @@ void GlassesSimulator::refresh_panel() {
     drawn_version_ = version;
     // As the screen looks now: countdowns, meters and blinking resolved.
     const std::vector<Widget> widgets = display_.screen().compose(now_);
-    // The 640x400 UI area centered on the 640x480 panel.
+    // The 640x400 UI area, centered on the panel (a different-size part
+    // still renders; the UI is laid out at kHudWidth x kHudHeight).
+    const MicroLedSpec& spec = panel_->spec();
+    if (frame_.width != spec.width || frame_.height != spec.height) {
+        frame_ = Framebuffer(spec.width, spec.height);
+    }
     raster_.render(widgets, frame_, (frame_.width - kHudWidth) / 2, (frame_.height - kHudHeight) / 2);
-    panel_.present(frame_, now_);
-    power_.set(Rail::display, panel_.power_mw(), now_);
-    if (panel_.stats().version != shot_version_) {
-        shot_version_ = panel_.stats().version;
+    panel_->present(frame_, now_);
+    power_.set(Rail::display, panel_->power_mw(), now_);
+    if (panel_->stats().version != shot_version_) {
+        shot_version_ = panel_->stats().version;
         auto shot = std::make_shared<Frame>();
         shot->t = now_;
-        shot->width = panel_.pixels().width;
-        shot->height = panel_.pixels().height;
-        shot->rgb = panel_.pixels().rgb;
+        shot->width = panel_->pixels().width;
+        shot->height = panel_->pixels().height;
+        shot->rgb = panel_->pixels().rgb;
         panel_shot_ = std::move(shot);
     }
 }
@@ -278,7 +371,7 @@ void GlassesSimulator::refresh_home() {
     info.ble = ancs_->state() == link::AncsSession::State::ready;
     const std::uint32_t shown = soc_->notify().shown();
     info.unread = shown > seen_notices_ ? shown - seen_notices_ : 0;
-    if (imu_) info.activity = activity_zh(mcu_->motion().activity);
+    if (imu() != nullptr) info.activity = activity_zh(mcu_->motion().activity);
     const std::string key = std::to_string(info.minute_of_day) + "|" + std::to_string(info.battery_percent) + "|" +
                             (info.phone ? "p" : "") + (info.ble ? "b" : "") + "|" + std::to_string(info.unread) +
                             "|" + info.activity;
@@ -331,7 +424,9 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         fall();
     } else if (step.command == "wear" || step.command == "sound" || step.command == "ambient" ||
                step.command == "head") {
-        if (!imu_) set_imu(ImuScript{});
+        // The IMU's timeline (docs/sensors.md): the IMU is attached on first use.
+        ensure_imu();
+        ImuSimulator* imu = this->imu();
         std::istringstream args(step.args);
         std::string a, b;
         float c = -1, d = -1;
@@ -341,7 +436,7 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
                 error = "wear takes on|off";
                 return false;
             }
-            imu_->set_worn(a == "on", now_);
+            imu->set_worn(a == "on", now_);
         } else if (step.command == "sound") {
             SoundSpec sound;
             sound.t = now_;
@@ -350,14 +445,14 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
                 return false;
             }
             if (c > 0) sound.level = static_cast<std::uint8_t>(c);
-            imu_->add_sound(sound);
+            imu->add_sound(sound);
         } else if (step.command == "ambient") {
             Ambient ambient = Ambient::unknown;
             if (!parse_ambient(a, ambient)) {
                 error = "ambient takes quiet_indoor|street|restaurant|vehicle_cabin|nature";
                 return false;
             }
-            imu_->set_ambient(ambient, now_);
+            imu->set_ambient(ambient, now_);
         } else {
             HeadAction h;
             h.from = now_;
@@ -372,12 +467,13 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
                 error = "head takes turn left|right, or dwell <pitch degrees> <seconds>";
                 return false;
             }
-            imu_->add_head(h);
+            imu->add_head(h);
         }
     } else if (step.command == "motion" || step.command == "imu_fall") {
-        if (!imu_) set_imu(ImuScript{});
+        ensure_imu();
+        ImuSimulator* imu = this->imu();
         if (step.command == "imu_fall") {
-            imu_->add_fall(now_);
+            imu->add_fall(now_);
         } else {
             std::istringstream args(step.args);
             std::string mode;
@@ -388,7 +484,7 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
                 error = "motion takes still|walk|run|ride|vehicle [km/h]";
                 return false;
             }
-            imu_->set_mode(activity, speed, now_);
+            imu->set_mode(activity, speed, now_);
             if (log_) log_(now_, "IMU", "仿真运动：" + std::string(activity_zh(activity)));
         }
     } else if (step.command == "notify") {
@@ -485,14 +581,33 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
             return false;
         }
     } else if (step.command != "end") {
-        error = "unknown command " + step.command;
-        return false;
+        // Anything else is a sensor's own command ("temperature set 36.5",
+        // "imu mode ride 18"): it goes to the sensor whose id names it.
+        std::string sensor_error;
+        if (!apply_sensor_command(step, sensor_error)) {
+            error = "unknown command " + step.command;
+            return false;
+        }
+        if (!sensor_error.empty()) {
+            error = sensor_error;
+            return false;
+        }
     }
     return true;
 }
 
-void GlassesSimulator::play(const Scenario& scenario) {
-    scenario_ = scenario;
+bool GlassesSimulator::parse_scenario(const std::string& text, Scenario& scenario, std::string& error) const {
+    // A sensor's id is a command the parser accepts: the simulator routes it
+    // to the sensor at run time (apply_sensor_command).
+    return agent::glasses::parse_scenario(
+        text, scenario, error, [this](const std::string& command) { return find_sensor(command) != nullptr; });
+}
+bool GlassesSimulator::load_scenario(const std::string& path, Scenario& scenario, std::string& error) const {
+    const auto filter = [this](const std::string& command) { return find_sensor(command) != nullptr; };
+    return agent::glasses::load_scenario(path, scenario, error, filter);
+}
+
+void GlassesSimulator::play(const Scenario& scenario) {    scenario_ = scenario;
     for (ScenarioStep& step : scenario_.steps) {
         step.t += now_;  // Scenario time starts now.
     }
@@ -546,20 +661,20 @@ void GlassesSimulator::step(SimTime t) {
     phone_run();
     refresh_panel();
     camera_.tick(now_);
-    if (imu_) {
+    if (ImuSimulator* imu = this->imu()) {
         // Proximity, audio and IMU front ends of the MCU.
-        const bool worn = imu_->worn(now_);
+        const bool worn = imu->worn(now_);
         mcu_->on_wear(worn);
         camera_.set_powered(worn);
-        mcu_->set_ambient(imu_->ambient(now_));
+        mcu_->set_ambient(imu->ambient(now_));
         sound_buf_.clear();
-        imu_->sounds_until(now_, sound_buf_);
+        imu->sounds_until(now_, sound_buf_);
         for (const SoundSpec& s : sound_buf_) {
             mcu_->on_sound(s.type, s.dir, s.level);
             last_sound_ = s;
         }
         imu_buf_.clear();
-        imu_->samples_until(now_, imu_buf_);
+        imu->samples_until(now_, imu_buf_);
         for (const ImuSample& s : imu_buf_) {
             mcu_->on_imu(s);
             imu_history_.push_back(s);
@@ -599,7 +714,7 @@ std::string GlassesSimulator::status() const {
                   "t=%llu ms  SoC=%s  Agent=%s  相机帧=%u（给 SoC %u）  MCU 推理=%u 触发=%u  核间帧=%u",
                   static_cast<unsigned long long>(now_), soc_power_name(soc_->power()),
                   to_string(soc_->agent_state()), camera_.frames(), camera_.soc_frames(),
-                  mcu_->stats().inferences, mcu_->stats().triggers, ipc_.frames());
+                  mcu_->stats().inferences, mcu_->stats().triggers, ipc_port_.frames());
     return line;
 }
 
@@ -634,12 +749,12 @@ SimSnapshot GlassesSimulator::snapshot() const {
     for (std::size_t i = 0; i < kRailCount; ++i) {
         s.rails_mwh[i] = power_.energy_mwh(static_cast<Rail>(i));
     }
-    if (imu_) {
+    if (const ImuSimulator* imu = this->imu()) {
         s.imu = true;
-        s.imu_rate_hz = imu_->rate_hz();
+        s.imu_rate_hz = imu->rate_hz();
         s.motion = mcu_->motion();
         s.motion_features = mcu_->motion_features();
-        s.gps_kmh = imu_->gps_speed(now_);
+        s.gps_kmh = imu->gps_speed(now_);
         s.imu_recent.assign(imu_history_.begin(), imu_history_.end());
         s.worn = mcu_->worn();
         s.ambient = mcu_->ambient();
@@ -650,6 +765,7 @@ SimSnapshot GlassesSimulator::snapshot() const {
     }
     s.soc_npu_ms = soc_->inference().npu_ms();
     s.soc_cpu_ms = soc_->inference().cpu_ms();
+    s.sensors = sensors();
     const NotifyCenter& n = soc_->notify();
     s.ancs = link::AncsSession::state_name(ancs_->state());
     s.notices = n.received();
@@ -667,13 +783,13 @@ SimSnapshot GlassesSimulator::snapshot() const {
 }
 
 std::string GlassesSimulator::panel_report() const {
-    const MicroLedPanel::Stats& st = panel_.stats();
+    const IPanel::Stats& st = panel_->stats();
     char line[320];
     std::snprintf(line, sizeof(line),
-                  "  显示屏（%dx%d MicroLED，MIPI DSI 命令模式）：刷新 %u 次，写窗口 %u 个（整屏 %u），"
+                  "  显示屏（%dx%d，MIPI DSI 命令模式）：刷新 %u 次，写窗口 %u 个（整屏 %u），"
                   "链路 %.1f KB / %.1f ms；当前 %s，平均亮度 %.1f%%\n",
-                  panel_.spec().width, panel_.spec().height, st.presents, st.windows, st.full,
-                  static_cast<double>(st.bytes) / 1024.0, st.link_ms, panel_.on() ? "点亮" : "关闭", panel_.apl() * 100.0);
+                  panel_->spec().width, panel_->spec().height, st.presents, st.windows, st.full,
+                  static_cast<double>(st.bytes) / 1024.0, st.link_ms, panel_->on() ? "点亮" : "关闭", panel_->apl() * 100.0);
     return line;
 }
 
@@ -761,6 +877,16 @@ std::string GlassesSimulator::report() const {
     const McuStats& m = mcu_->stats();
     const SocStats& s = soc_->stats();
     const TieredInferenceEngine& tiers = soc_->inference();
+    const TieredInferenceEngine::LocalHealth& local = tiers.local_health();
+    char local_line[160];
+    // Only when a local engine was configured: otherwise there is nothing to
+    // degrade, and the line would be noise.
+    local_line[0] = '\0';
+    if (local.requests != 0) {
+        std::snprintf(local_line, sizeof(local_line),
+                      "  SoC 本地模型：请求 %u，失败 %u（其中 %u 次由模拟回答代替）\n",
+                      local.requests, local.failed, local.fell_back);
+    }
     char text[2048];
     std::snprintf(
         text, sizeof(text),
@@ -768,6 +894,8 @@ std::string GlassesSimulator::report() const {
         "  MCU：收到 %u 帧，丢弃 %u，小模型推理 %u 次（CPU 占用 %.1f%%），触发 SoC %u 次，振动 %u 次\n"
         "  SoC：冷启动 %u 次，恢复 %u 次，清醒 %.1f s（%.0f%%），处理触发 %u 个，中模型分析 %u 次\n"
         "  Agent：SoC 中模型 %u，手机 %u，云端 %u，离线 %u（SoC 模型 NPU %.1f s，CPU %.2f s）\n"
+        "%s"
+        "%s"
         "  核间：%u 帧 / %u 字节，CRC 错误 %u，丢弃 %u\n"
         "%s"
         "%s"
@@ -779,9 +907,22 @@ std::string GlassesSimulator::report() const {
         s.triggers, s.scenes, tiers.count(Escalation::local), tiers.count(Escalation::phone),
         tiers.count(Escalation::cloud), tiers.count(Escalation::automatic),
         static_cast<double>(tiers.npu_ms()) / 1000.0, static_cast<double>(tiers.cpu_ms()) / 1000.0,
-        ipc_.frames(),
-        ipc_.bytes(), ipc_.crc_errors(), ipc_.dropped(), notify_report().c_str(), panel_report().c_str(), power_.report(now_).c_str());
+        local_line, sensor_line().c_str(),
+        ipc_port_.frames(), ipc_port_.bytes(), ipc_port_.crc_errors(), ipc_port_.dropped(),
+        notify_report().c_str(), panel_report().c_str(), power_.report(now_).c_str());
     return text;
+}
+
+// "  传感器：MCU 温度 31.0 °C；SoC soc_temperature 42.0 °C" (empty when none).
+std::string GlassesSimulator::sensor_line() const {
+    std::string out;
+    for (const SensorReading& r : sensors()) {
+        if (r.id == "imu") continue;
+        const SensorDomain domain = soc_->sensors().find(r.id) != nullptr ? SensorDomain::soc : SensorDomain::mcu;
+        out += (out.empty() ? "  传感器：" : "；") + std::string(sensor_domain_zh(domain)) + " " + r.name + " " +
+               r.display();
+    }
+    return out.empty() ? out : out + "\n";
 }
 
 }  // namespace agent::glasses

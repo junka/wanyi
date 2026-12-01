@@ -20,6 +20,7 @@
 #include "models.hpp"
 #include "notify_center.hpp"
 #include "power.hpp"
+#include "sensors.hpp"
 #include "tiered_inference.hpp"
 
 #include <deque>
@@ -80,12 +81,16 @@ struct SocStats {
 
 class SocNode : private SocContext {
 public:
-    SocNode(SocConfig config, MipiCamera& camera, IpcLink& ipc, ISceneModel& scene_model,
+    SocNode(SocConfig config, MipiCamera& camera, IIpcLink& ipc, ISceneModel& scene_model,
             SimLocalLlm& local_llm, Speaker& speaker, PowerMeter& power, SocBackends backends,
             LogSink log);
     ~SocNode() override;
 
     void add_app(SocApp* app);
+    // The SoC's own sensors (sensors.hpp): read only while awake, as the
+    // camera is. Apps read the latest reading through SocContext::sensor().
+    SensorBus& sensors() { return sensors_; }
+    const SensorBus& sensors() const { return sensors_; }
     // Phone notifications over ANCS (BlueZ on the SoC; notify_center.hpp).
     NotifyCenter& notify() { return *notify_; }
     const NotifyCenter& notify() const { return *notify_; }
@@ -184,6 +189,9 @@ private:
     }
     bool working_out() const override { return workout_.active && workout_.active(); }
     void anchor_next_ask(float x, float y) override;
+    const SensorReading* sensor(const std::string& id) const override {
+        return sensors_.latest(id);
+    }
 
     void wake(SimTime now, const char* why);
     void set_power(SocPower state);
@@ -194,7 +202,7 @@ private:
 
     SocConfig config_;
     MipiCamera& camera_;
-    IpcLink& ipc_;
+    IIpcLink& ipc_;
     ISceneModel& scene_model_;
     SimLocalLlm& local_llm_;
     Speaker& speaker_;
@@ -241,6 +249,7 @@ private:
     bool blur_waiting_ = false;
     SimTime last_watch_ = 0;
     SocStats stats_;
+    SensorBus sensors_;  // the SoC's sensor plug-ins, read while active
 
     std::unique_ptr<Output> output_;
     std::unique_ptr<TieredInferenceEngine> tiered_;

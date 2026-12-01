@@ -46,7 +46,8 @@ bool parse_duration(const std::string& text, SimTime& ms) {
     return true;
 }
 
-bool parse_scenario(const std::string& text, Scenario& scenario, std::string& error) {
+bool parse_scenario(const std::string& text, Scenario& scenario, std::string& error,
+                    const ScenarioCommandFilter& accept) {
     scenario = Scenario{};
     std::istringstream in(text);
     std::string raw;
@@ -77,7 +78,7 @@ bool parse_scenario(const std::string& text, Scenario& scenario, std::string& er
             error = "line " + std::to_string(line_no) + ": time goes backwards";
             return false;
         }
-        if (!known_command(step.command)) {
+        if (!known_command(step.command) && !(accept && accept(step.command))) {
             error = "line " + std::to_string(line_no) + ": unknown command '" + step.command + "'";
             return false;
         }
@@ -105,7 +106,8 @@ bool parse_scenario(const std::string& text, Scenario& scenario, std::string& er
     return true;
 }
 
-bool load_scenario(const std::string& path, Scenario& scenario, std::string& error) {
+bool load_scenario(const std::string& path, Scenario& scenario, std::string& error,
+                   const ScenarioCommandFilter& accept) {
     std::ifstream in(path);
     if (!in) {
         error = "cannot open " + path;
@@ -113,7 +115,7 @@ bool load_scenario(const std::string& path, Scenario& scenario, std::string& err
     }
     std::stringstream buffer;
     buffer << in.rdbuf();
-    return parse_scenario(buffer.str(), scenario, error);
+    return parse_scenario(buffer.str(), scenario, error, accept);
 }
 
 }  // namespace agent::glasses
