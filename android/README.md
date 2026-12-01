@@ -42,15 +42,17 @@ cmake -S android -B build-android \
 | 剪贴板 | `ClipboardManager` | 看到 `copy_to_clipboard` 工具成功后复制 |
 | 语音识别、TTS | SpeechRecognizer / TextToSpeech | 转写文本走 `send(...)` |
 | mDNS 发现 | `NsdManager` | 结果交给 `set_glasses_target(host, port)` |
-| 通知转发 | `NotificationListenerService` | `send_notice(...)`（见下） |
+| 通知转发 | `NotificationListenerService` | `post_notice(draft, key)` / `remove_notice(key)`（见下） |
 
 **通知转发和 iOS 不同**：iOS 靠眼镜当 ANCS 配件直接收通知；Android 有通知监听权限，手机 App 自己就能读通知，经 Wi-Fi 链路发给眼镜语义更可控。这条路已经打通：
 
-- 发送：`AndroidAgent::send_notice(link::PhoneNotice, link::AncsEvent)` → `notice` 帧（`notify_filter.cpp` 的 `notice_frame`/`read_notice`）；
+- 发送：`AndroidAgent::post_notice(draft, key)` 从 Android 报告的通知构造 `notice` 帧（`notify_filter.cpp` 的 `notice_frame`/`read_notice`）；`remove_notice(key)` 发撤回；
+- 映射在 C++ 里（`platform/link/phone_notice.{hpp,cpp}`）：Android 的 `call`/`msg`/`email`/`event` 等类别 → ANCS 类别（微信/QQ 语音视频通话按 ANCS 同一规则判为来电）；字段按 UTF-8 边界截断，超长正文仍显示；`silent`/`high_importance` → ANCS flags；缺包名整条拒绝；
+- uid 稳定：同一 key（Android 的包名+id+tag）始终得到同一 uid（`NoticeUidAllocator`，有界表），所以撤回能停掉正确的来电；
 - 眼镜侧 `NotifyCenter::on_phone_notice` 复用同一套 `NotifyFilter`，显示/振动/来电提醒与 ANCS 完全一致，无需蓝牙；
-- `glasses_sim_tests::test_phone_pushed_notices` 覆盖了显示、来电、按 uid 撤回、按规则静音。
+- 主机测试：`link_tests` 覆盖映射与 uid 稳定性，`android_facade_tests` 覆盖 `post_notice` → 链路 → 眼镜解析 → `remove_notice` 撤回，`glasses_sim_tests::test_phone_pushed_notices` 覆盖显示、来电、撤回、静音。
 
-JNI 侧只需在 `NotificationListenerService` 的回调里把 `StatusBarNotification` 映射成 `PhoneNotice`（`sbn.packageName` → `app`、`notification.category` → ANCS 类别、`extras` 的 title/text → 标题正文）并调用 `send_notice`。详见 [../docs/phone-notify.md](../docs/phone-notify.md)。
+JNI 侧只需在 `NotificationListenerService` 的回调里把 `StatusBarNotification` 填进 `PhoneNoticeDraft`（`packageName`、`notification.category`、`extras` 的 title/text、`silent`/`high_importance`）并调用上述方法。详见 [../docs/phone-notify.md](../docs/phone-notify.md)。
 
 ## 固件里的分层
 
@@ -94,6 +96,6 @@ ctest --test-dir build-strict -R "port_wiring|http_router|android_facade" --outp
 ## 还没做的
 
 - **JNI 门面和 Kotlin 侧的 `AgentSession`**：C++ 门面（`platform/android`）已完成并有主机测试；JNI 只是把 `Callbacks` 转成 Java 回调、把 `String`/`byte[]` 转成参数、`dispatch` 里 post 到主线程。
-- **`NotificationListenerService` 本身**：协议和眼镜侧已经完成（`send_notice` + `NotifyCenter::on_phone_notice`），但读取 `StatusBarNotification` 并映射成 `PhoneNotice` 的 Android 服务还没写。
+- **`NotificationListenerService` 的 Android 外壳**：协议、映射（`platform/link/phone_notice`）和眼镜侧都已完成并有主机测试；还差 Android 的 `Service` 子类本身——在 `onNotificationPosted`/`onNotificationRemoved` 里读 `StatusBarNotification`，填 `PhoneNoticeDraft` 并调用 `post_notice`/`remove_notice`。这段是纯 SDK 代码，没有 SDK 无法在此验证。
 - Gradle 工程与 AAR 打包；`c++_shared` 需要随 APK 打包。
 - 设备上的集成测试：交叉编译、`.so` 加载、`NsdManager`、通知监听、后台定位/蓝牙。

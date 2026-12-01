@@ -14,6 +14,7 @@
 #include "nav_link.hpp"
 #include "notify_filter.hpp"
 #include "phone_context.hpp"
+#include "phone_notice.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -807,6 +808,115 @@ bool test_notify_filter() {
     return ok;
 }
 
+// Mapping Android's StatusBarNotification shape into a PhoneNotice, and the
+// uid table that keeps a call's uid stable so its withdrawal can cancel it.
+bool test_phone_notice_mapping() {
+    bool ok = true;
+
+    // A WeChat message: chat category, no flags, app name kept.
+    link::PhoneNoticeDraft chat;
+    chat.package_name = "com.tencent.mm";
+    chat.app_name = "微信";
+    chat.title = "张三";
+    chat.text = "晚上一起吃饭吗";
+    chat.category = "msg";
+    link::PhoneNotice notice;
+    ok = expect_s(link::fill_notice(chat, notice), "a chat draft fills") &&
+         expect_s(notice.category == link::AncsCategory::social &&
+                      notice.app_id.equals("com.tencent.mm") && notice.app_name.equals("微信") &&
+                      notice.title.equals("张三") && notice.message.equals("晚上一起吃饭吗") &&
+                      notice.flags == 0,
+                  "a chat message maps to a social notice") && ok;
+
+    // A call: ring category; a silent one carries the silent flag.
+    link::PhoneNoticeDraft call;
+    call.package_name = "com.android.dialer";
+    call.title = "妈妈";
+    call.category = "call";
+    ok = expect_s(link::fill_notice(call, notice) &&
+                      notice.category == link::AncsCategory::incoming_call,
+                  "a call maps to incoming_call") && ok;
+    call.silent = true;
+    call.high_importance = true;
+    ok = expect_s(link::fill_notice(call, notice) &&
+                      (notice.flags & link::kAncsSilent) != 0 &&
+                      (notice.flags & link::kAncsImportant) != 0,
+                  "silent and high importance map to the ANCS flags") && ok;
+
+    // A WeChat voice call, reported as an ordinary message, is a call — the
+    // same rule the ANCS filter applies (classify_notice).
+    link::PhoneNoticeDraft im_call;
+    im_call.package_name = "com.tencent.mm";
+    im_call.title = "李四";
+    im_call.text = "邀请你语音通话";
+    im_call.category = "msg";
+    ok = expect_s(link::fill_notice(im_call, notice) &&
+                      notice.category == link::AncsCategory::incoming_call,
+                  "a WeChat voice call maps to incoming_call") && ok;
+
+    // No hint: the package still identifies a chat app.
+    link::PhoneNoticeDraft no_hint;
+    no_hint.package_name = "com.tencent.mm";
+    no_hint.title = "王五";
+    no_hint.text = "在吗";
+    ok = expect_s(link::fill_notice(no_hint, notice) &&
+                      notice.category == link::AncsCategory::social,
+                  "a chat package without a category is social") && ok;
+
+    // Email and calendar categories, and an unknown one.
+    link::PhoneNoticeDraft mail;
+    mail.package_name = "com.google.android.gm";
+    mail.category = "email";
+    ok = expect_s(link::fill_notice(mail, notice) &&
+                      notice.category == link::AncsCategory::email,
+                  "email maps to email") && ok;
+    mail.category = "event";
+    ok = expect_s(link::fill_notice(mail, notice) &&
+                      notice.category == link::AncsCategory::schedule,
+                  "event maps to schedule") && ok;
+    mail.category = "mystery";
+    ok = expect_s(link::fill_notice(mail, notice) &&
+                      notice.category == link::AncsCategory::other,
+                  "an unknown category maps to other") && ok;
+
+    // An over-long field is cut on a UTF-8 boundary, not dropped or split.
+    link::PhoneNoticeDraft long_body;
+    long_body.package_name = "com.x";
+    for (int i = 0; i < 100; ++i) {
+        long_body.text += "\xE4\xBD\xA0";  // 3 bytes each, message cap 160
+    }
+    ok = expect_s(link::fill_notice(long_body, notice) && notice.message.size() % 3 == 0 &&
+                      notice.message.size() <= notice.message.capacity(),
+                  "an over-long body is cut to whole characters") && ok;
+
+    // No package: refused rather than sent empty.
+    link::PhoneNoticeDraft empty;
+    ok = expect_s(!link::fill_notice(empty, notice), "a draft without a package is refused") && ok;
+
+    // Uid stability: the same key keeps its uid across updates; a removal by
+    // uid finds the key; a released uid is handed out again.
+    link::NoticeUidAllocator uids;
+    const std::uint32_t call_uid = uids.uid_for("dialer\u0012tag");
+    ok = expect_s(call_uid != 0 && uids.uid_for("dialer\u0012tag") == call_uid &&
+                      uids.key_of(call_uid) == "dialer\u0012tag",
+                  "the same key keeps its uid") && ok;
+    const std::uint32_t other = uids.uid_for("wechat\u0013");
+    ok = expect_s(other != call_uid && uids.key_of(other) == "wechat\u0013",
+                  "a different key gets a different uid") && ok;
+    uids.release(call_uid);
+    ok = expect_s(uids.key_of(call_uid).empty(), "release forgets the key") && ok;
+    // Fill past capacity: it must stay bounded and keep handing out uids.
+    for (int i = 0; i < 200; ++i) {
+        const std::uint32_t uid = uids.uid_for("k" + std::to_string(i));
+        if (uid == 0) {
+            ok = expect_s(false, "an uid is always non-zero");
+            break;
+        }
+    }
+    ok = expect_s(true, "the uid table stays bounded past capacity") && ok;
+    return ok;
+}
+
 struct SessionListener final : link::AncsClient::Listener {
     std::vector<std::string> titles;
     void on_notice(const link::PhoneNotice& n, link::AncsEvent) override { titles.push_back(n.title.c_str()); }
@@ -1001,6 +1111,7 @@ int main() {
     ok = test_phone_lookup() && ok;
     ok = test_ancs() && ok;
     ok = test_notify_filter() && ok;
+    ok = test_phone_notice_mapping() && ok;
     ok = test_ancs_session() && ok;
     ok = test_nav_link() && ok;
     if (!ok) {

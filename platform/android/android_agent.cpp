@@ -419,6 +419,11 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
     link::LinkState last_link_state = link::LinkState::stopped;
     std::string last_link_detail;
     std::string last_peer_id;
+    std::mutex status_mutex;
+    LinkStatusUi last_status;
+    // Android notification uid table; guarded by status_mutex (post_notice and
+    // remove_notice are called from the app's listener thread, not the core).
+    link::NoticeUidAllocator notice_uids;
 
     std::thread thread;
     std::mutex mutex;
@@ -564,6 +569,12 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
         value.peer_name = status.peer_name;
         value.host = status.host;
         value.detail = status.detail;
+        {
+            // Read by AndroidAgent::link_status() on any thread (the JNI layer
+            // can ask before the first on_link callback arrives).
+            std::lock_guard<std::mutex> lock(status_mutex);
+            last_status = value;
+        }
         deliver([this, value] {
             if (callbacks->on_link) {
                 callbacks->on_link(value);
@@ -1210,7 +1221,54 @@ bool AndroidAgent::send_notice(const link::PhoneNotice& notice, link::AncsEvent 
     if (!impl.thread.joinable() || !impl.link) {
         return false;
     }
+    // A "removed" only needs the uid. An "added" must name the app, or the
+    // frame is unusable on the other side (read_notice rejects it).
+    if (event != link::AncsEvent::removed && notice.app_id.empty()) {
+        return false;
+    }
     return impl.link->send(link::notice_frame(notice, event));
+}
+
+std::uint32_t AndroidAgent::post_notice(const link::PhoneNoticeDraft& draft,
+                                        const std::string& key) {
+    Impl& impl = *impl_;
+    if (!impl.thread.joinable() || !impl.link) {
+        return 0;
+    }
+    link::PhoneNotice notice;
+    if (!link::fill_notice(draft, notice)) {
+        return 0;
+    }
+    const std::string stable_key =
+        key.empty() ? draft.package_name + "\n" + draft.title : key;
+    {
+        std::lock_guard<std::mutex> lock(impl.status_mutex);
+        notice.uid = impl.notice_uids.uid_for(stable_key);
+    }
+    if (!impl.link->send(link::notice_frame(notice, link::AncsEvent::added))) {
+        return 0;
+    }
+    return notice.uid;
+}
+
+bool AndroidAgent::remove_notice(const std::string& key) {
+    Impl& impl = *impl_;
+    if (!impl.thread.joinable() || !impl.link) {
+        return false;
+    }
+    std::uint32_t uid = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl.status_mutex);
+        uid = impl.notice_uids.uid_for(key);
+    }
+    link::PhoneNotice removed;
+    removed.uid = uid;
+    const bool sent = impl.link->send(link::notice_frame(removed, link::AncsEvent::removed));
+    if (sent) {
+        std::lock_guard<std::mutex> lock(impl.status_mutex);
+        impl.notice_uids.release(uid);
+    }
+    return sent;
 }
 
 void AndroidAgent::pair_glasses(const std::string& code) {
@@ -1227,6 +1285,12 @@ void AndroidAgent::pair_glasses(const std::string& code) {
         ++begin;
     }
     impl.link->set_pair_code(digits.substr(begin));
+}
+
+LinkStatusUi AndroidAgent::link_status() const {
+    Impl& impl = *impl_;
+    std::lock_guard<std::mutex> lock(impl.status_mutex);
+    return impl.last_status;
 }
 
 void AndroidAgent::forget_glasses() {

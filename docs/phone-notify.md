@@ -196,7 +196,7 @@ iOS 读不到别的 App 的通知，只能让眼镜当 ANCS 配件。Android 有
 
 - 眼镜侧的 `NotifyCenter` 用同一套过滤规则和同一套输出（显示一行 / 振动 / 来电持续提醒 / 朗读），`NotifyCenter::on_phone_notice` 的处理路径与 ANCS 完全一致。
 - `category` 用与 ANCS 相同的类别名；`flags` 与 ANCS 的 Notification Source 标志同义（bit0 silent、bit1 important），Android 发送侧按通知的静音/高优先级状态设置，过滤器照常据此提升或封顶级别。`uid` 由手机分配，`removed` 只带 `uid` 就能停掉来电提醒。
-- 发送接口：`agent::android_app::AndroidAgent::send_notice(notice, event)`（`platform/android`）。
+- 发送接口：`agent::android_app::AndroidAgent::send_notice(notice, event)`（`platform/android`）；从 Android 的 `StatusBarNotification` 出发用 `post_notice(draft, key)`，撤回用 `remove_notice(key)`，映射在 `platform/link/phone_notice.{hpp,cpp}`。
 - 未知类别、缺少 `app`、字段超长会整帧拒绝，不猜测（与 `link_codec` 其它帧一致）。
 
 ## 5. 手机设置页

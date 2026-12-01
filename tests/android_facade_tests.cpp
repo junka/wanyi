@@ -13,6 +13,7 @@
 #include "link_rpc.hpp"
 #include "notify_filter.hpp"
 #include "pairing_store.hpp"
+#include "phone_notice.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -323,6 +324,71 @@ void test_glasses_link() {
     link::PhoneNotice removed;
     removed.uid = 42;
     CHECK(agent.send_notice(removed, link::AncsEvent::removed));
+
+    // The Android path: the shim reports a StatusBarNotification shape, the
+    // facade assigns a stable uid, and a removal by the same key cancels it.
+    link::PhoneNoticeDraft call;
+    call.package_name = "com.android.dialer";
+    call.app_name = "电话";
+    call.title = "妈妈";
+    call.category = "call";
+    const std::uint32_t call_uid = agent.post_notice(call, "dialer\u0012tag");
+    CHECK(call_uid != 0);
+    CHECK(agent.link_status().state == app::LinkStateUi::connected);
+
+    link::PhoneNotice seen_call;
+    link::AncsEvent seen_call_event = link::AncsEvent::modified;
+    CHECK(wait_until([&] {
+        link::LinkMessage message;
+        while (soc.receive(message)) {
+            if (message.type != "notice") {
+                continue;
+            }
+            json::Value value;
+            std::string parse_error;
+            if (!json::parse(message.json, value, parse_error) ||
+                !link::read_notice(value, seen_call, seen_call_event)) {
+                continue;
+            }
+            if (seen_call.uid == call_uid) {
+                return true;
+            }
+        }
+        return false;
+    }));
+    CHECK(seen_call_event == link::AncsEvent::added);
+    CHECK(seen_call.category == link::AncsCategory::incoming_call &&
+          seen_call.title.equals("妈妈"));
+
+    // The same key posts under the same uid (an update, not a new call).
+    CHECK(agent.post_notice(call, "dialer\u0012tag") == call_uid);
+
+    // Pulling the notification by key sends a removal for that uid.
+    CHECK(agent.remove_notice("dialer\u0012tag"));
+    link::PhoneNotice seen_removal;
+    link::AncsEvent seen_removal_event = link::AncsEvent::added;
+    CHECK(wait_until([&] {
+        link::LinkMessage message;
+        while (soc.receive(message)) {
+            if (message.type != "notice") {
+                continue;
+            }
+            json::Value value;
+            std::string parse_error;
+            if (!json::parse(message.json, value, parse_error) ||
+                !link::read_notice(value, seen_removal, seen_removal_event)) {
+                continue;
+            }
+            if (seen_removal_event == link::AncsEvent::removed &&
+                seen_removal.uid == call_uid) {
+                return true;
+            }
+        }
+        return false;
+    }));
+    // A draft without a package is refused before it reaches the link.
+    link::PhoneNoticeDraft bad;
+    CHECK(agent.post_notice(bad, "nokey") == 0);
 
     agent.stop();
     soc.stop();

@@ -47,6 +47,7 @@ set(WANYI_PORT_LINK_SOURCES
     ${WANYI_ROOT}/platform/link/ancs.cpp
     ${WANYI_ROOT}/platform/link/ancs_session.cpp
     ${WANYI_ROOT}/platform/link/notify_filter.cpp
+    ${WANYI_ROOT}/platform/link/phone_notice.cpp
     ${WANYI_ROOT}/platform/link/nav_link.cpp
     ${WANYI_ROOT}/platform/link/workout_link.cpp
     ${WANYI_ROOT}/platform/link/capabilities.cpp

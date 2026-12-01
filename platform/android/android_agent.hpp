@@ -27,6 +27,7 @@
 #include "link_endpoint.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
+#include "phone_notice.hpp"
 #include "workout_link.hpp"
 
 #include <atomic>
@@ -263,9 +264,23 @@ public:
     // for the glasses to show: the same frame ANCS would produce. The glasses
     // filter it with the rules from send_notify_rules and report counts back
     // as GlassesEventKind::notify_stats. event removed cancels a ring by uid.
+    // Callers that start from Android's StatusBarNotification should use
+    // post_notice() instead, so the uid is stable.
     bool send_notice(const link::PhoneNotice& notice, link::AncsEvent event);
+    // Builds the PhoneNotice from what Android reports and pushes it with the
+    // uid allocated for key (the shim's stable package/id/tag key), so a later
+    // remove_notice(key) cancels the same ring. Returns the uid, or 0 when the
+    // notification was unusable or the link is down. An empty key falls back to
+    // package + title.
+    std::uint32_t post_notice(const link::PhoneNoticeDraft& draft, const std::string& key);
+    // The phone pulled the notification it earlier posted under this
+    // package/id/tag key: post a removal for the uid it was given.
+    bool remove_notice(const std::string& key);
     void pair_glasses(const std::string& code);
     void forget_glasses();
+    // Latest link status, readable from any thread (callbacks also deliver it).
+    // Off when the link is disabled.
+    LinkStatusUi link_status() const;
     // Android discovery: the app resolves the glasses with NsdManager and
     // hands the address here when no fixed host was configured.
     void set_glasses_target(const std::string& host, std::uint16_t port);

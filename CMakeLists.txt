@@ -71,6 +71,7 @@ add_library(agent_link
     platform/link/ancs.cpp
     platform/link/ancs_session.cpp
     platform/link/notify_filter.cpp
+    platform/link/phone_notice.cpp
     platform/link/nav_link.cpp
     platform/link/workout_link.cpp
     platform/link/capabilities.cpp
