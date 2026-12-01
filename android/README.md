@@ -28,7 +28,73 @@ cmake -S android -B build-android \
 
 ## 门面层（platform/android）
 
-`agent::android_app::AndroidAgent` 是 iOS `AGTAgent` 的 C++ 对应物：独占一个核心线程调用 `tick()`，公开方法可从任意线程调用，回调经 `Callbacks::dispatch` 投递（JNI 层用它把回调 post 到主线程 looper）。它**只依赖核心和可移植 adapter，不引用任何 JNI/Android 类型**，所以能在主机上完整测试。
+`agent::android_app::AndroidAgent` 是 iOS `AGTAgent` 的 C++ 对应物：独占一个核心线程调用 `tick()`，公开方法可从任意线程调用，回调经 `Callbacks::dispatch` 投递。它**只依赖核心和可移植 adapter，不引用任何 JNI/Android 类型**，所以能在主机上完整测试。
+
+## JNI 与 Java 边界（android/AgentBridge + app/src/main/java）
+
+三层，职责分开：
+
+```text
+Kotlin: AgentSession（ViewModel，StateFlow）── 未编译验证（无 Gradle）
+  │
+Java:  AgentEngine / NativeAgent / Configuration / SensorRules /
+       PhoneNoticeDraft / PhoneSensorsProvider / PhoneLookupProvider
+       ── javac 编译通过，-Xlint:all 无警告
+  │  NativeAgent.nativeXxx(...)
+C++:   android/AgentBridge/wanyi_agent_jni.cpp
+       ── 主机 g++ 与 NDK arm64 均 -Werror 通过
+  │
+C++:   platform/android/android_agent.cpp（主机 ctest 覆盖）
+```
+
+**签名由机器保证**：Java 侧的 `com_wanyi_agent_NativeAgent.h` 是 `javac -h` 生成的，原样提交；C++ 直接 include 它。两边签名不一致会**编译失败**，而不是运行时 `UnsatisfiedLinkError`。改 `NativeAgent.java` 后要重新生成：
+
+```sh
+javac -h android/AgentBridge -d /tmp/javac-out android/app/src/main/java/com/wanyi/agent/*.java
+```
+
+一个脚本会把这三步都跑一遍（编译 Java、比对头文件、编译 C++ 的主机版和 arm64 版并数符号）：
+
+```sh
+ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.0.12077973 ./android/scripts/check_jni.sh
+```
+
+输出：
+
+```
+check_jni: header matches NativeAgent.java
+check_jni: compiling for the host
+check_jni: cross-compiling for arm64-v8a
+check_jni: 29 JNI symbols exported for arm64-v8a
+check_jni: OK
+```
+
+构建共享库（不需要 Gradle）：
+
+```sh
+cmake -S android/app -B build-android-app -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+  -DJAVA_INCLUDE_DIR=/usr/lib/jvm/java-17-openjdk-amd64/include \
+  -DWANYI_WITH_SQLITE=ON -DSQLITE3_AMALGAMATION=/path/sqlite3.c
+cmake --build build-android-app
+# → libwanyi_agent.so（arm64-v8a，29 个 JNI 符号，仅依赖 libc/libm/libdl）
+```
+
+## 已验证 / 未验证
+
+| 部分 | 状态 |
+| --- | --- |
+| `platform/android`（C++ 门面） | ✅ 主机 ctest 全链路 + arm64 交叉编译 |
+| JNI ↔ Java 签名 | ✅ javac 生成头 + `check_jni.sh` 自动比对 |
+| `AgentEngine` 等 Java 类 | ✅ `javac -Xlint:all` 无警告 |
+| `libwanyi_agent.so` | ✅ arm64 + x86_64 交叉编译通过 |
+| **`AgentSession.kt`（Kotlin）** | ❌ 未编译（环境无 kotlinc / Gradle） |
+| **`build.gradle.kts` / `settings.gradle.kts`** | ❌ 未运行（无 Gradle） |
+| **Compose UI** | ❌ 尚未编写 |
+| 真机 / 模拟器运行 | ❌ 未运行 |
+
+Kotlin 与 Gradle 文件在文件头都标注了「未编译验证」。它们建立在已经验证过的 Java API 上，但需要一次 `./gradlew assembleDebug` 才能确认。
 
 它负责和 iOS 相同的逻辑：输入校验（字节上限、JPEG/PNG 识别、图片数量）、事件入队、图片按事件 ID 暂存给引擎、审批请求、传感器规则、任务列表/删除、眼镜链路（配对、`soc_input`/`soc_action`/`notify_stats`/`soc_status`、通知规则、跑步帧）。
 
