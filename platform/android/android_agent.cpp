@@ -1,6 +1,9 @@
 #include "android_agent.hpp"
 
 #include "capabilities.hpp"
+// claude::ImageInput lives here; agent_llm is always built, with or without
+// libcurl, so the image store has it even when WANYI_WITH_HTTP is off.
+#include "claude_messages.hpp"
 #include "link_codec.hpp"
 #include "link_crypto.hpp"
 #include "link_rpc.hpp"

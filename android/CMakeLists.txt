@@ -47,7 +47,10 @@ include(${CMAKE_CURRENT_LIST_DIR}/../cmake/port_library.cmake)
 if(WANYI_WITH_SQLITE)
     if(SQLITE3_AMALGAMATION AND EXISTS ${SQLITE3_AMALGAMATION})
         add_library(sqlite3 STATIC ${SQLITE3_AMALGAMATION})
-        target_include_directories(sqlite3 PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+        # The amalgamation ships sqlite3.c next to sqlite3.h; point the include
+        # at that directory (not this one), or the store cannot find the header.
+        get_filename_component(SQLITE3_AMALGAMATION_DIR ${SQLITE3_AMALGAMATION} DIRECTORY)
+        target_include_directories(sqlite3 PUBLIC ${SQLITE3_AMALGAMATION_DIR})
         # Same options the host build relies on: FTS5 trigram substring search,
         # WAL and fullfsync (docs/storage.md).
         target_compile_definitions(sqlite3 PUBLIC SQLITE_ENABLE_FTS5=1)

@@ -5,7 +5,9 @@
 
 #if defined(__APPLE__)
 #include <stdlib.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
+// getrandom() is not in bionic at the API levels the port targets; Android
+// reads /dev/urandom below (or getentropy() on API 28+ would also do).
 #include <sys/random.h>
 #endif
 
@@ -148,7 +150,7 @@ bool random_bytes(void* out, std::size_t size) {
     arc4random_buf(out, size);
     return true;
 #else
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     auto* bytes = static_cast<std::uint8_t*>(out);
     std::size_t done = 0;
     while (done < size) {
@@ -162,6 +164,8 @@ bool random_bytes(void* out, std::size_t size) {
         return true;
     }
 #endif
+    // Android (no getrandom at these API levels) and a getrandom() that fell
+    // through: /dev/urandom exists on every platform we target.
     std::FILE* file = std::fopen("/dev/urandom", "rb");
     if (file == nullptr) {
         return false;
