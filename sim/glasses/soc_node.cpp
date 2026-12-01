@@ -34,7 +34,7 @@ private:
 };
 
 SocNode::SocNode(SocConfig config, MipiCamera& camera, IIpcLink& ipc, ISceneModel& scene_model,
-                 SimLocalLlm& local_llm, Speaker& speaker, PowerMeter& power, SocBackends backends,
+                 SimLocalLlm& local_llm, ISpeaker& speaker, PowerMeter& power, SocBackends backends,
                  LogSink log)
     : config_(config),
       camera_(camera),
@@ -105,7 +105,7 @@ SocNode::SocNode(SocConfig config, MipiCamera& camera, IIpcLink& ipc, ISceneMode
                                         rules_, *output_, tiered_.get(), &network_, &tools_, budget,
                                         AgentTimeouts{90000, 0}, AgentLimits{}, &policy_);
     core_->set_memory_tools(true);
-    power_.set(Rail::soc, power_.profile().soc_off_mw, 0);
+    power_.set(rail::kSoc, power_.profile().soc_off_mw, 0);
     NotifyOutputs out;
     out.show = [this](const char* line) { show(line); };
     out.toast = [this](const std::string& app, const std::string& title, const std::string& body,
@@ -151,7 +151,7 @@ void SocNode::radio_wake(SimTime busy_ms) {
     if (power_state_ == SocPower::active || power_state_ == SocPower::booting) return;
     if (bt_until_ == 0) {
         ++stats_.bt_wakes;
-        power_.set(Rail::soc, power_.profile().soc_active_mw, now_);
+        power_.set(rail::kSoc, power_.profile().soc_active_mw, now_);
         if (log_) log_(now_, "SoC", "蓝牙唤醒：处理手机通知（不开相机）");
     }
     bt_until_ = std::max(bt_until_, now_ + busy_ms);
@@ -246,9 +246,9 @@ void SocNode::set_power(SocPower state) {
         case SocPower::active: mw = p.soc_active_mw; break;
         case SocPower::sleeping: mw = p.soc_sleep_mw; break;
     }
-    power_.set(Rail::soc, mw, now_);
+    power_.set(rail::kSoc, mw, now_);
     const bool radio = state == SocPower::active && backends_.phone_up && backends_.phone_up();
-    power_.set(Rail::radio, radio ? p.radio_mw : 0.0, now_);
+    power_.set(rail::kRadio, radio ? p.radio_mw : 0.0, now_);
 }
 
 void SocNode::wake(SimTime now, const char* why) {
@@ -527,7 +527,7 @@ void SocNode::run_scene() {
     const SimTime latency = std::max<SimTime>(
         scene_model_.latency_ms(), config_.read_qr && qr_reader_available() ? config_.qr_ms : 0);
     scene_job_.done_at = now_ + latency;
-    power_.add_burst(Rail::soc, power_.profile().soc_infer_mw, latency);
+    power_.add_burst(rail::kSoc, power_.profile().soc_infer_mw, latency);
 }
 
 bool SocNode::busy() const {

@@ -164,6 +164,43 @@ bool test_scenario_parser() {
     return ok;
 }
 
+// Rails are data: the usual five exist, a new piece of hardware adds its own,
+// and the meter, report and samples carry it with no code change.
+bool test_power_rails() {
+    PowerMeter meter;
+    bool ok = expect(meter.rail_count() == 5 && meter.has_rail("mcu") && meter.has_rail("display"),
+                     "the glasses rails exist by id");
+    const std::size_t lte = meter.add_rail("lte", "LTE 模组");
+    ok = expect(lte == 5 && meter.rail_count() == 6 && meter.rail_name(lte) == "LTE 模组",
+                "a new rail is added and named") && ok;
+    ok = expect(meter.add_rail("lte") == lte, "adding an existing rail returns its index") && ok;
+    meter.set("lte", 300.0, 0);
+    meter.advance(1000);
+    ok = expect(std::fabs(meter.energy_mwh("lte") - 300.0 / 3600.0) < 1e-9,
+                "the new rail integrates its draw like the others") && ok;
+    bool seen = false;
+    for (const RailSample& sample : meter.samples()) {
+        if (sample.id == "lte" && sample.name == "LTE 模组") seen = true;
+    }
+    ok = expect(seen && meter.report(1000).find("LTE 模组") != std::string::npos,
+                "the samples and the report include the new rail") && ok;
+
+    // The speaker plugs in and bills its amplifier on the "amp" rail.
+    std::string log;
+    Speaker speaker([&log](SimTime, const char*, const std::string& t) { log += t + "\n"; });
+    PowerMeter bill;
+    speaker.account_power(&bill, 90.0);
+    speaker.say(1000, "前方有台阶，注意脚下");  // 10 characters, ~1.8 s
+    const double spoken_mwh = bill.energy_mwh("amp");
+    ok = expect(spoken_mwh > 0 && utterance_ms("前方有台阶，注意脚下") > 1500 &&
+                    utterance_ms("好") == 400 && !speaker.spoken().empty() && log.find("前方") != std::string::npos,
+                "speaking bills the amplifier for the utterance's length") && ok;
+    speaker.say(5000, "好");
+    ok = expect(bill.energy_mwh("amp") > spoken_mwh && utterance_ms("") == 0,
+                "a short line still costs its minimum; an empty one costs nothing") && ok;
+    return ok;
+}
+
 // Quiet surroundings: the SoC never wakes and the glasses sip power.
 bool test_idle_power() {
     Rig rig(false, false);
@@ -646,7 +683,7 @@ bool test_n6_profile() {
     bool ok = expect(nn_frames == 60 && other_with_nn == 0, "the NN pipe runs on MCU frames only");
     // 10 mW in Stop + 60 inferences x 20 ms x 215 mW over a minute.
     const double expected_mwh = (10.0 * 60 + 60 * 0.020 * 215.0) / 3600.0;
-    ok = expect(std::fabs(sim.power().energy_mwh(Rail::mcu) - expected_mwh) < 0.01,
+    ok = expect(std::fabs(sim.power().energy_mwh(rail::kMcu) - expected_mwh) < 0.01,
                 "MCU energy follows the N6 figures") && ok;
     return ok;
 }
@@ -2103,6 +2140,7 @@ bool test_scenario_and_determinism() {
 int main() {
     bool ok = test_ipc();
     ok = test_scenario_parser() && ok;
+    ok = test_power_rails() && ok;
     ok = test_idle_power() && ok;
     ok = test_person_to_phone() && ok;
     ok = test_voice_local() && ok;

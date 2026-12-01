@@ -34,7 +34,7 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     : config_(config),
       log_(std::move(log)),
       display_(log_),
-      speaker_(log_),
+      speaker_(std::make_unique<Speaker>(log_)),
       power_(config_.power),
       camera_(config_.camera),
       ipc_port_(make_ipc_link(config_.ipc)),
@@ -64,7 +64,7 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
         return imu != nullptr ? imu->gyro_rate() : 0.0f;
     });
     camera_.set_soc_sink([soc](const FramePtr& frame) { soc->on_frame(frame); });
-    power_.set(Rail::camera, config_.power.camera_low_mw, 0);
+    power_.set(rail::kCamera, config_.power.camera_low_mw, 0);
     // The color display: SoC cards land on the MCU's panel; navigation runs on the MCU.
     soc_->set_display(&display_);
     SocNode::NavHooks nav;
@@ -87,12 +87,21 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     std::string font_error;
     if (!raster_.load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
     panel_->init(0);
-    power_.set(Rail::display, panel_->power_mw(), 0);
+    power_.set(rail::kDisplay, panel_->power_mw(), 0);
+    // The speaker bills an amplifier burst on the "amp" rail, created on
+    // the first thing said (so an untouched run does not show it).
+    if (auto* spk = dynamic_cast<Speaker*>(speaker_.get())) {
+        spk->account_power(&power_, config_.power.amp_mw);
+    }
     // The SoC's BlueZ side of ANCS, and an iPhone in range that connects.
     ancs_ = std::make_unique<link::AncsSession>(phone_gatt_, soc_->notify().listener());
     soc_->set_notify_worn([mcu] { return mcu->worn(); });
     ancs_->start(0);
     phone_gatt_.connect();
+}
+
+void GlassesSimulator::set_speaker(std::unique_ptr<ISpeaker> speaker) {
+    if (speaker) speaker_ = SpeakerPort(std::move(speaker));
 }
 
 void GlassesSimulator::set_panel(std::unique_ptr<IPanel> panel) {
@@ -101,7 +110,7 @@ void GlassesSimulator::set_panel(std::unique_ptr<IPanel> panel) {
     frame_ = Framebuffer(panel_->spec().width, panel_->spec().height);
     // Power-on at the current time so the display rail starts from its draw.
     panel_->init(now_);
-    power_.set(Rail::display, panel_->power_mw(), now_);
+    power_.set(rail::kDisplay, panel_->power_mw(), now_);
     drawn_version_ = ~0u;  // redraw into the new frame memory
 }
 
@@ -336,7 +345,7 @@ void GlassesSimulator::refresh_panel() {
     }
     raster_.render(widgets, frame_, (frame_.width - kHudWidth) / 2, (frame_.height - kHudHeight) / 2);
     panel_->present(frame_, now_);
-    power_.set(Rail::display, panel_->power_mw(), now_);
+    power_.set(rail::kDisplay, panel_->power_mw(), now_);
     if (panel_->stats().version != shot_version_) {
         shot_version_ = panel_->stats().version;
         auto shot = std::make_shared<Frame>();
@@ -688,7 +697,7 @@ void GlassesSimulator::step(SimTime t) {
     const int camera_state = !camera_.powered() ? 0 : camera_.soc_stream() ? 2 : 1;
     if (camera_state != camera_state_) {
         camera_state_ = camera_state;
-        power_.set(Rail::camera,
+        power_.set(rail::kCamera,
                    camera_state == 0   ? 0.0
                    : camera_state == 2 ? config_.power.camera_full_mw
                                        : config_.power.camera_low_mw,
@@ -746,9 +755,7 @@ SimSnapshot GlassesSimulator::snapshot() const {
     for (int i = 0; i < 4; ++i) {
         s.tiers[static_cast<std::size_t>(i)] = soc_->inference().count(static_cast<Escalation>(i));
     }
-    for (std::size_t i = 0; i < kRailCount; ++i) {
-        s.rails_mwh[i] = power_.energy_mwh(static_cast<Rail>(i));
-    }
+    s.rails = power_.samples();
     if (const ImuSimulator* imu = this->imu()) {
         s.imu = true;
         s.imu_rate_hz = imu->rate_hz();

@@ -938,8 +938,7 @@ int main(int argc, char** argv) {
                 ",\"fps\":%u,\"mcu_fps\":%u,\"soc_fps\":%u,\"mcu_frames\":%u,\"soc_frames\":%u,"
                 "\"mcu_inferences\":%u,\"mcu_cpu\":%.2f,\"triggers\":%u,\"boots\":%u,\"resumes\":%u,"
                 "\"scenes\":%u,\"awake_pct\":%.1f,\"avg_mw\":%.1f,\"battery_h\":%.2f,"
-                "\"listening\":%s,\"tiers\":{\"soc\":%u,\"phone\":%u,\"cloud\":%u,\"offline\":%u},"
-                "\"rails\":{\"mcu\":%.4f,\"camera\":%.4f,\"soc\":%.4f,\"radio\":%.4f,\"display\":%.4f}}",
+                "\"listening\":%s,\"tiers\":{\"soc\":%u,\"phone\":%u,\"cloud\":%u,\"offline\":%u}",
                 config.camera.fps, o.mcu_fps, o.soc_fps, sim.camera().mcu_frames(),
                 sim.camera().soc_frames(), m.inferences,
                 now > 0 ? 100.0 * static_cast<double>(m.busy_ms) / static_cast<double>(now) : 0.0,
@@ -948,9 +947,7 @@ int main(int argc, char** argv) {
                 p.average_mw(now), p.battery_hours(now),
                 listening_since != 0 && now - listening_since < 4000 ? "true" : "false",
                 tiers.count(Escalation::local), tiers.count(Escalation::phone),
-                tiers.count(Escalation::cloud), tiers.count(Escalation::automatic),
-                p.energy_mwh(Rail::mcu), p.energy_mwh(Rail::camera), p.energy_mwh(Rail::soc),
-                p.energy_mwh(Rail::radio), p.energy_mwh(Rail::display));
+                tiers.count(Escalation::cloud), tiers.count(Escalation::automatic));
             std::string status = "{\"type\":\"status\",\"t\":" + std::to_string(now) + ",\"soc\":\"" +
                                  soc_power_name(sim.soc().power()) + "\",\"agent\":\"" +
                                  to_string(sim.soc().agent_state()) + "\",\"link\":";
@@ -959,6 +956,18 @@ int main(int argc, char** argv) {
             json::append_string(status, mcu_input);
             status += ",\"source\":";
             json::append_string(status, source_name);
+            // The power rails as an object id -> mWh, so a rail a new piece
+            // of hardware added shows up without a viewer change.
+            status += ",\"rails\":{";
+            bool first_rail = true;
+            for (const RailSample& rail : p.samples()) {
+                char entry[96];
+                std::snprintf(entry, sizeof(entry), "%s\"%s\":%.4f", first_rail ? "" : ",", rail.id.c_str(),
+                              rail.energy_mwh);
+                status += entry;
+                first_rail = false;
+            }
+            status += "}";
             status += ",\"scene\":";
             json::append_string(status, std::string(label_name(truth.label)) +
                                             (truth.detail.empty() ? "" : " " + truth.detail));

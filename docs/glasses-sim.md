@@ -170,7 +170,7 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 
 - 全部组件跑在同一个虚拟毫秒时钟上，每毫秒推进一次。随机性（小模型漏检、误检）来自固定种子，所以同一个场景加同一个种子，每次回放结果都一样。`--fast` 尽可能快地跑完，交互模式和手机互联时按墙钟推进（`--speed` 可以加速）。
 - 模型延迟在虚拟时间里体现：小模型 25 ms、中模型 280 ms、本地 LLM 450 ms、语音识别 300 ms。核间链路按 3 Mbit/s 波特率计算传输时间，外加 1 ms 延迟。这些都在 `GlassesConfig` 里配置。
-- 功耗按电源轨（MCU、相机、SoC、无线）随时间积分：每档稳态功耗加上每次推理的突发功耗（`PowerProfile`）。报告给出每条轨的能耗、平均功耗和按此估算的续航。默认数值是眼镜级设计的典型量级，接入真实硬件后应换成实测值。
+- 功耗按电源轨随时间积分：每档稳态功耗加上每次推理的突发功耗（`PowerProfile`）。默认轨是 MCU、相机、SoC、无线、显示屏；轨是数据而不是枚举，新硬件（比如功放、LTE 模组）用 `PowerMeter::add_rail()` 加一条，`set()` / `add_burst()` 也接受字符串 id，报告、查看器和 `SimSnapshot::rails` 会自动带上它，代码不用改。示例：说话时功放的耗电单独记在"功放"轨上（`Speaker::account_power`）。报告给出每条轨的能耗、平均功耗和按此估算的续航。默认数值是眼镜级设计的典型量级，接入真实硬件后应换成实测值。
 
 运行结束时的报告示例：
 
@@ -282,6 +282,7 @@ OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://
 | `IIpcLink`（`IpcLink` 是模拟 UART） | UART/SPI 驱动：实现 `IIpcLink` 的五个方法，用 `set_ipc_link()` 换掉模拟链路；帧格式（`encode_ipc` / `decode_ipc`）不变，MCU 侧没有 JSON、没有堆分配 |
 | `McuNode` 的各个“任务” | FreeRTOS 任务和队列（帧队列深度 2、传感器队列深度 8），`McuSkill` 原样编译 |
 | SoC 电源状态 | 真实的挂起/恢复（suspend-to-RAM）与 GPIO 唤醒线 |
+| `ISpeaker`（`Speaker` 是参考实现） | 真实音频通路：实现 `ISpeaker`，用 `set_speaker()` 换掉 |
 | 手机、云端 | 已有的 `platform/link`（局域网链路）与 curl 版 Claude / OpenAI 兼容引擎 |
 
 ## 8. 当前限制

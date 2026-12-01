@@ -659,24 +659,25 @@ function status(s) {
       box.appendChild(a); box.appendChild(b);
     });
   };
-  const mwh = v => v.toFixed(3) + ' mWh';
+  const mwh = v => (v || 0).toFixed(3) + ' mWh';
+  const rails = s.rails || {};
   const n = s.notify || { received: 0, shown: 0, bt_wakes: 0, bt_awake_ms: 0, state: '–' };
   fill('statsMcu', [
     ['小模型推理', s.mcu_inferences], ['CPU', s.mcu_cpu.toFixed(1) + '%'],
     ['已收帧', s.mcu_frames], ['触发 SoC', s.triggers],
-    ['MCU 能耗', mwh(s.rails.mcu)], ['相机能耗', mwh(s.rails.camera)],
-    ['显示屏能耗', mwh(s.rails.display || 0)],
+    ['MCU 能耗', mwh(rails.mcu)], ['相机能耗', mwh(rails.camera)],
+    ['显示屏能耗', mwh(rails.display)],
   ]);
   fill('statsSoc', [
     ['状态', socNames[s.soc] || s.soc], ['清醒', s.awake_pct.toFixed(0) + '%'],
     ['冷启动/恢复', s.boots + ' / ' + s.resumes], ['中模型分析', s.scenes],
     ['本地模型答', s.tiers.soc], ['离线回复', s.tiers.offline],
-    ['蓝牙唤醒', n.bt_wakes + ' 次 · ' + (n.bt_awake_ms / 1000).toFixed(1) + ' s'], ['SoC 能耗', mwh(s.rails.soc)],
+    ['蓝牙唤醒', n.bt_wakes + ' 次 · ' + (n.bt_awake_ms / 1000).toFixed(1) + ' s'], ['SoC 能耗', mwh(rails.soc)],
   ]);
   fill('statsPhone', [
     ['链路', s.link], ['蓝牙 ANCS', ancsNames[n.state] || n.state],
     ['手机答', s.tiers.phone], ['云端答', s.tiers.cloud],
-    ['通知 收到/显示', n.received + ' / ' + n.shown], ['无线能耗', mwh(s.rails.radio)],
+    ['通知 收到/显示', n.received + ' / ' + n.shown], ['无线能耗', mwh(rails.radio)],
   ]);
   $('statsPower').textContent = '整机平均 ' + s.avg_mw.toFixed(0) + ' mW · 按此续航 ' +
     (s.battery_h > 0 ? s.battery_h.toFixed(1) + ' h' : '–');

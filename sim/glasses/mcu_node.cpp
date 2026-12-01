@@ -94,7 +94,7 @@ McuNode::McuNode(ITinyModel& model, IIpcLink& ipc, Display& display, PowerMeter&
     core_ = std::make_unique<AgentCore>(events_, store_, router_, store_, tokens_, nullptr, *rules_,
                                         *output_, nullptr, nullptr, tools_.get(), ContextBudget{},
                                         AgentTimeouts{1000, 0}, AgentLimits{}, &policy_);
-    power_.set(Rail::mcu, power_.profile().mcu_idle_mw, 0);
+    power_.set(rail::kMcu, power_.profile().mcu_idle_mw, 0);
 }
 
 McuNode::~McuNode() = default;
@@ -324,7 +324,7 @@ void McuNode::run_perception() {
         const SimTime latency = model_.latency_ms();
         model_done_at_ = now_ + latency;
         stats_.busy_ms += latency;
-        power_.add_burst(Rail::mcu, power_.profile().mcu_infer_mw, latency);
+        power_.add_burst(rail::kMcu, power_.profile().mcu_infer_mw, latency);
     }
 }
 

@@ -197,6 +197,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     add_library(glasses_sim
         sim/glasses/actions.cpp
         sim/glasses/camera.cpp
+        sim/glasses/devices.cpp
         sim/glasses/frame_source.cpp
         sim/glasses/glasses_simulator.cpp
         sim/glasses/imu.cpp

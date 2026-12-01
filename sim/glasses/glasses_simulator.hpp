@@ -72,7 +72,8 @@ struct SimSnapshot {
     std::uint32_t boots = 0, resumes = 0, scenes = 0;
     double mcu_cpu_pct = 0, awake_pct = 0, avg_mw = 0, battery_h = 0;
     std::array<std::uint32_t, 4> tiers{};  // By Escalation (automatic = offline).
-    std::array<double, kRailCount> rails_mwh{};
+    // Each rail's energy so far, in the meter's order (ids in rail_id).
+    std::vector<RailSample> rails;
     SimTime soc_npu_ms = 0;  // The SoC's own language/vision model.
     SimTime soc_cpu_ms = 0;  // What stays on the SoC CPU around it.
     // IMU (when one is attached): the MCU's verdict and features, the
@@ -149,7 +150,7 @@ public:
     std::string report() const;
 
     const Display& display() const { return display_; }
-    const Speaker& speaker() const { return speaker_; }
+    const ISpeaker& speaker() const { return speaker_; }
     const McuNode& mcu() const { return *mcu_; }
     const SocNode& soc() const { return *soc_; }
     const IIpcLink& ipc() const { return ipc_port_; }
@@ -163,7 +164,9 @@ public:
     // For viewers: camera source and taps, display and speaker observers.
     MipiCamera& camera_mut() { return camera_; }
     Display& display_mut() { return display_; }
-    Speaker& speaker_mut() { return speaker_; }
+    ISpeaker& speaker_mut() { return speaker_; }
+    // Replace the speaker (devices.hpp): a real audio path on a port.
+    void set_speaker(std::unique_ptr<ISpeaker> speaker);
     SensorBus& mcu_sensors() { return mcu_->sensors(); }
     SensorBus& soc_sensors() { return soc_->sensors(); }
 
@@ -226,7 +229,7 @@ private:
     LogSink log_;
     SimTime now_ = 0;
     Display display_;
-    Speaker speaker_;
+    SpeakerPort speaker_;
     PowerMeter power_;
     MipiCamera camera_;
     IpcLinkPort ipc_port_;

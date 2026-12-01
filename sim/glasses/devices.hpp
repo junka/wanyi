@@ -5,6 +5,7 @@
 
 #include "hud_ui.hpp"
 #include "ipc.hpp"
+#include "power.hpp"
 #include "sim_types.hpp"
 
 #include <functional>
@@ -62,26 +63,55 @@ private:
     HudScreen screen_;
 };
 
-class Speaker {
+// The speaker (TTS output) behind an interface, so a port can plug in a
+// real audio path (a codec, an amplifier with its own model) or a silent
+// one. The reference Speaker just records and logs what was said; it also
+// bills an amplifier burst on the power meter when it is given one.
+class ISpeaker {
+public:
+    virtual ~ISpeaker() = default;
+    using Observer = std::function<void(SimTime, const std::string&)>;
+    virtual void set_observer(Observer observer) = 0;
+    virtual void say(SimTime t, const std::string& text) = 0;
+    virtual const std::vector<std::string>& spoken() const = 0;
+};
+
+class Speaker final : public ISpeaker {
 public:
     explicit Speaker(LogSink log) : log_(std::move(log)) {}
-    using Observer = std::function<void(SimTime, const std::string&)>;
-    void set_observer(Observer observer) { observer_ = std::move(observer); }
-    void say(SimTime t, const std::string& text) {
-        spoken_.push_back(text);
-        if (observer_) {
-            observer_(t, text);
-        }
-        if (log_) {
-            log_(t, "扬声器", text);
-        }
-    }
-    const std::vector<std::string>& spoken() const { return spoken_; }
+    void set_observer(Observer observer) override { observer_ = std::move(observer); }
+    void say(SimTime t, const std::string& text) override;
+    const std::vector<std::string>& spoken() const override { return spoken_; }
+
+    // Bill the amplifier while speaking: amp_mw for a time from the text
+    // length (speech at ~5.5 characters a second, at least 0.4 s). Without
+    // a meter the speaker is free, as before.
+    void account_power(PowerMeter* meter, double amp_mw = 0.0);
+    void set_amp_mw(double amp_mw) { amp_mw_ = amp_mw; }
 
 private:
     LogSink log_;
     Observer observer_;
     std::vector<std::string> spoken_;
+    PowerMeter* power_ = nullptr;
+    double amp_mw_ = 0.0;
+};
+
+// The speaker's out-of-line methods (devices.cpp).
+SimTime utterance_ms(const std::string& text) noexcept;
+
+// A stable handle for the speaker, so the SoC can hold a reference while the
+// simulator swaps the implementation (set_speaker) without dangling.
+class SpeakerPort final : public ISpeaker {
+public:
+    explicit SpeakerPort(std::unique_ptr<ISpeaker> speaker) : speaker_(std::move(speaker)) {}
+    void set_observer(Observer observer) override { speaker_->set_observer(std::move(observer)); }
+    void say(SimTime t, const std::string& text) override { speaker_->say(t, text); }
+    const std::vector<std::string>& spoken() const override { return speaker_->spoken(); }
+    ISpeaker* get() const { return speaker_.get(); }
+
+private:
+    std::unique_ptr<ISpeaker> speaker_;
 };
 
 }  // namespace agent::glasses
