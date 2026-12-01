@@ -1,8 +1,15 @@
-// NOTE: not compiled in this environment (no Android SDK build tools / Gradle
-// run here). Provided as the Gradle entry point; see android/README.md.
+// NOTE: not run in this environment (see android/README.md). Written so a
+// checkout with the Android SDK runs the same native build the host and the
+// NDK cross-compile already verify.
 pluginManagement {
     repositories {
-        google()
+        google {
+            content {
+                includeGroupByRegex("com\\.android.*")
+                includeGroupByRegex("com\\.google.*")
+                includeGroupByRegex("androidx.*")
+            }
+        }
         mavenCentral()
         gradlePluginPortal()
     }

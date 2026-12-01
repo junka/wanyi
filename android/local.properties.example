@@ -1,0 +1,7 @@
+# NOTE: not created here; see android/README.md. Gradle reads this file and
+# uses the Android SDK at the given path. Not committed in most projects.
+# sdk.dir=/home/you/android-sdk
+#
+# CMake: AGP looks in $SDK/cmake/<version> first, then PATH. The host CMake
+# 3.28 works; to force it, point cmake.dir at the directory holding bin/cmake:
+# cmake.dir=/usr

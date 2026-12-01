@@ -88,13 +88,21 @@ cmake --build build-android-app
 | `platform/android`（C++ 门面） | ✅ 主机 ctest 全链路 + arm64 交叉编译 |
 | JNI ↔ Java 签名 | ✅ javac 生成头 + `check_jni.sh` 自动比对 |
 | `AgentEngine` 等 Java 类 | ✅ `javac -Xlint:all` 无警告 |
-| `libwanyi_agent.so` | ✅ arm64 + x86_64 交叉编译通过 |
-| **`AgentSession.kt`（Kotlin）** | ❌ 未编译（环境无 kotlinc / Gradle） |
-| **`build.gradle.kts` / `settings.gradle.kts`** | ❌ 未运行（无 Gradle） |
-| **Compose UI** | ❌ 尚未编写 |
+| `libwanyi_agent.so` | ✅ arm64 交叉编译，29 个符号，仅依赖 libc/libm/libdl |
+| `NotificationSource.kt`（通知监听） | ✅ 用独立 kotlinc 2.0.20 编译通过，无警告 |
+| `AgentSession.kt`（ViewModel） | ✅ 同上（AndroidX 以最小 stub 替代） |
+| **`MainActivity.kt`（Compose UI）** | ❌ 未编译：需要真实 Compose，无法用 stub 可信验证 |
+| **`build.gradle.kts` / Gradle 构建** | ❌ 未运行：Gradle 分发与 Google Maven 的 TLS 在本机不可用 |
 | 真机 / 模拟器运行 | ❌ 未运行 |
 
-Kotlin 与 Gradle 文件在文件头都标注了「未编译验证」。它们建立在已经验证过的 Java API 上，但需要一次 `./gradlew assembleDebug` 才能确认。
+两个脚本各自独立，不需要 Gradle：
+
+```sh
+ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.0.12077973 ./android/scripts/check_jni.sh
+ANDROID_SDK_ROOT=$HOME/android-sdk ./android/scripts/check_kotlin.sh
+```
+
+`check_kotlin.sh` 从 Maven Central 拉一个独立的 Kotlin 编译器（约 60 MB，缓存在 `$KT_CACHE`），只检查不依赖 Compose 的两个 Kotlin 文件。这不是 `assembleDebug` 的替代，但能在没有 Gradle 的环境里抓出真实的 Kotlin 类型错误——它在开发过程中确实抓到了三个：`ChatMessage` 的位置参数与默认 `id` 冲突、`List<Pair>` 与 `List<String[]>` 不匹配、以及一处把 `arguments`（Kotlin 软关键字）用作变量名。
 
 它负责和 iOS 相同的逻辑：输入校验（字节上限、JPEG/PNG 识别、图片数量）、事件入队、图片按事件 ID 暂存给引擎、审批请求、传感器规则、任务列表/删除、眼镜链路（配对、`soc_input`/`soc_action`/`notify_stats`/`soc_status`、通知规则、跑步帧）。
 

@@ -1,9 +1,8 @@
-// NOTE: not compiled in this environment (no Gradle / AGP run here); provided
-// as the app module's build script. See android/README.md for what is and is
-// not verified.
+// NOTE: not run in this environment (see android/README.md). Plugin versions
+// live in android/build.gradle.kts so the root and the module cannot drift.
 plugins {
-    id("com.android.application") version "8.5.2"
-    id("org.jetbrains.kotlin.android") version "2.0.20"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
 }
 
 android {
@@ -28,9 +27,10 @@ android {
         cmake {
             // The portable library is built by android/CMakeLists.txt, not by
             // the app's own CMakeLists: point at the wrapper that adds the JNI
-            // layer and the app target.
+            // layer and the app target. No `version` here on purpose: it would
+            // pin AGP to $SDK/cmake/<version>, and the host's CMake 3.28 works
+            // fine (find it via PATH, or set cmake.dir in local.properties).
             path = file("CMakeLists.txt")
-            version = "3.28.3"
         }
     }
 

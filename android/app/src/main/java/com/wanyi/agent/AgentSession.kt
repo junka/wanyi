@@ -1,8 +1,8 @@
-// NOTE: not compiled in this environment (no kotlinc / Gradle). The Java
-// boundary layer (Configuration, SensorRules, PhoneNoticeDraft, NativeAgent,
-// AgentEngine, the two provider interfaces) *is* compiled by javac and checked
-// by android/scripts/check_jni.sh; this file builds on that verified API and
-// needs a Gradle build to confirm. See android/README.md.
+// Compiled by android/scripts/check_kotlin.sh with a standalone kotlinc (2.0.20),
+// against a minimal ViewModel/StateFlow/Handler stub in place of AndroidX. The
+// Java boundary this builds on is compiled by javac and checked by
+// android/scripts/check_jni.sh. A real Gradle build is still needed to confirm
+// the AndroidX signatures. See android/README.md.
 package com.wanyi.agent
 
 import android.os.Handler
@@ -99,20 +99,20 @@ class AgentSession(
 
     private fun startEngine() {
         val current = engine ?: run {
-            append(ChatMessage(ChatMessage.Role.ERROR, "无法创建 Agent"))
+            append(ChatMessage(role = ChatMessage.Role.ERROR, text = "无法创建 Agent"))
             return
         }
         if (!current.start()) {
-            append(ChatMessage(ChatMessage.Role.ERROR, "启动失败：${current.storageWarning()}"))
+            append(ChatMessage(role = ChatMessage.Role.ERROR, text = "启动失败：${current.storageWarning()}"))
             return
         }
         _backend.value = current.backendDescription()
-        append(ChatMessage(ChatMessage.Role.SYSTEM, "已连接：${current.backendDescription()}"))
+        append(ChatMessage(role = ChatMessage.Role.SYSTEM, text = "已连接：${current.backendDescription()}"))
         current.storageWarning().takeIf { it.isNotEmpty() }?.let {
-            append(ChatMessage(ChatMessage.Role.ERROR, it))
+            append(ChatMessage(role = ChatMessage.Role.ERROR, text = it))
         }
         current.linkWarning().takeIf { it.isNotEmpty() }?.let {
-            append(ChatMessage(ChatMessage.Role.ERROR, "眼镜连接：$it"))
+            append(ChatMessage(role = ChatMessage.Role.ERROR, text = "眼镜连接：$it"))
         }
         current.fetchTasks()
     }
@@ -123,14 +123,16 @@ class AgentSession(
         val current = engine ?: return 0
         val errors = arrayOfNulls<AgentEngine.SendError>(1)
         val route = if (resumeTaskId != 0) AgentEngine.Route.RESUME_TASK else AgentEngine.Route.AUTOMATIC
-        val id = current.send(text, images, route, resumeTaskId, important, false,
+        // The JNI layer takes each image as {mediaType, base64}.
+        val payload = images.map { (mediaType, base64) -> arrayOf(mediaType, base64) }
+        val id = current.send(text, payload, route, resumeTaskId, important, false,
             searchArchive, errors)
         if (id == 0L) {
             val reason = errors[0] ?: AgentEngine.SendError.NONE
-            append(ChatMessage(ChatMessage.Role.ERROR, sendErrorText(reason, text)))
+            append(ChatMessage(role = ChatMessage.Role.ERROR, text = sendErrorText(reason, text)))
             return 0
         }
-        append(ChatMessage(ChatMessage.Role.USER, text, eventId = id, pending = true))
+        append(ChatMessage(role = ChatMessage.Role.USER, text = text, eventId = id, pending = true))
         resumeTaskId = 0
         return id
     }
@@ -145,7 +147,7 @@ class AgentSession(
             AgentEngine.Sensor.THRESHOLD -> "〔阈值读数〕"
         }
         val detail = if (value.isEmpty()) "" else "：$value"
-        if (id != 0L) append(ChatMessage(ChatMessage.Role.USER, label + detail, eventId = id, pending = true))
+        if (id != 0L) append(ChatMessage(role = ChatMessage.Role.USER, text = label + detail, eventId = id, pending = true))
     }
 
     fun resolveApproval(approved: Boolean) {
@@ -187,7 +189,7 @@ class AgentSession(
             val index = list.indexOfLast { it.eventId == eventId.toLong() && it.role == ChatMessage.Role.USER }
             if (index >= 0) list.toMutableList().also { it[index] = it[index].copy(pending = false) } else list
         }
-        append(ChatMessage(if (isError) ChatMessage.Role.ERROR else ChatMessage.Role.AGENT,
+        append(ChatMessage(role = if (isError) ChatMessage.Role.ERROR else ChatMessage.Role.AGENT, text =
             text, taskId = taskId, eventId = eventId.toLong()))
         refreshTasks()
     }
@@ -210,18 +212,18 @@ class AgentSession(
         val mapped = AgentEngine.LinkState.values().getOrElse(state) { AgentEngine.LinkState.OFF }
         _link.value = LinkStatus(mapped, peerName, host, detail)
         if (mapped == AgentEngine.LinkState.CONNECTED && before?.state != mapped) {
-            append(ChatMessage(ChatMessage.Role.SYSTEM, "已连接眼镜：$peerName"))
+            append(ChatMessage(role = ChatMessage.Role.SYSTEM, text = "已连接眼镜：$peerName"))
         }
     }
 
     override fun onGlasses(kind: Int, text: String, isError: Boolean, battery: Int, actionKind: String) {
         when (kind) {
-            0 -> append(ChatMessage(ChatMessage.Role.USER, text, fromGlasses = true))   // input
-            1 -> append(ChatMessage(if (isError) ChatMessage.Role.ERROR else ChatMessage.Role.AGENT,
+            0 -> append(ChatMessage(role = ChatMessage.Role.USER, text = text, fromGlasses = true))   // input
+            1 -> append(ChatMessage(role = if (isError) ChatMessage.Role.ERROR else ChatMessage.Role.AGENT, text =
                 text, fromGlasses = true))                                               // reply
             2 -> Unit                                                                    // status
             3 -> Unit                                                                    // notify stats
-            4 -> if (actionKind == "workout") append(ChatMessage(ChatMessage.Role.SYSTEM, "眼镜：$text"))
+            4 -> if (actionKind == "workout") append(ChatMessage(role = ChatMessage.Role.SYSTEM, text = "眼镜：$text"))
             else -> Unit
         }
     }
@@ -236,7 +238,7 @@ class AgentSession(
     }
 
     override fun onErased(ok: Boolean) {
-        if (!ok) append(ChatMessage(ChatMessage.Role.ERROR, "只能在空闲时删除任务"))
+        if (!ok) append(ChatMessage(role = ChatMessage.Role.ERROR, text = "只能在空闲时删除任务"))
         refreshTasks()
     }
 
