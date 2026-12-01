@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -411,6 +412,11 @@ bool test_video_source() {
     return ok;
 }
 
+// One request, read until the server stops talking. The SSE and MJPEG
+// endpoints never stop: they keep the connection open and only emit
+// keepalives, so waiting for EOF there hangs whenever a keepalive arrives
+// just under the receive timeout and resets it. Read for a bounded time
+// instead; an ordinary response ends at its Connection: close well within it.
 std::string http(std::uint16_t port, const std::string& request) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
@@ -424,10 +430,14 @@ std::string http(std::uint16_t port, const std::string& request) {
     (void)!::write(fd, request.data(), request.size());
     std::string response;
     char buffer[4096];
-    timeval timeout{1, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    for (;;) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        timeval timeout{0, 250000};  // Short: the deadline above decides when to stop.
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            continue;
+        }
         if (n <= 0) break;
         response.append(buffer, static_cast<std::size_t>(n));
         if (response.size() > 200000) break;
