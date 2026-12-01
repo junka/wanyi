@@ -35,6 +35,8 @@ const char* backdrop_id(RunBackdrop v) {
     return "map";
 }
 
+const char* sport_id(WorkoutSport s) { return s == WorkoutSport::ride ? "ride" : "run"; }
+
 bool parse_backdrop(const std::string& id, RunBackdrop& v) {
     for (RunBackdrop b : {RunBackdrop::data, RunBackdrop::nav, RunBackdrop::map}) {
         if (id == backdrop_id(b)) {
@@ -46,12 +48,12 @@ bool parse_backdrop(const std::string& id, RunBackdrop& v) {
 }
 
 std::string workout_frame(const WorkoutMsg& m) {
-    char buf[256];
+    char buf[288];
     std::snprintf(buf, sizeof(buf),
                   "{\"type\":\"workout\",\"state\":\"%s\",\"t\":%d,\"dist\":%ld,\"pace\":%d,\"avg\":%d,\"hr\":%d,"
-                  "\"hr_age\":%d,\"max_hr\":%d,\"view\":\"%s\"}",
+                  "\"hr_age\":%d,\"max_hr\":%d,\"view\":\"%s\",\"sport\":\"%s\"}",
                   workout_state_id(m.state), m.seconds, std::lround(m.meters), m.pace_s, m.avg_pace_s, m.hr, m.hr_age_s,
-                  m.max_hr, backdrop_id(m.view));
+                  m.max_hr, backdrop_id(m.view), sport_id(m.sport));
     return buf;
 }
 
@@ -75,6 +77,9 @@ bool read_workout(const json::Value& v, WorkoutMsg& m) {
     m.max_hr = num(v.get("max_hr"), 190);
     if (m.max_hr < 100 || m.max_hr > 230) m.max_hr = 190;
     if (const json::Value* view = v.get("view")) parse_backdrop(view->str(), m.view);
+    if (const json::Value* sport = v.get("sport"); sport != nullptr && sport->str() == "ride") {
+        m.sport = WorkoutSport::ride;
+    }
     return m.seconds >= 0 && m.meters >= 0;
 }
 
@@ -82,6 +87,13 @@ std::string pace_text(int s) {
     if (s <= 0 || s >= 60 * 30) return "--'--\"";
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%d'%02d\"", s / 60, s % 60);
+    return buf;
+}
+
+std::string speed_text(int s) {
+    if (s <= 0 || s >= 60 * 30) return "--";
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%.1f", 3600.0 / s);
     return buf;
 }
 

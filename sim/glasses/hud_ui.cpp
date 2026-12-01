@@ -492,29 +492,36 @@ HudCard gallery_card(int page) {
     return c;
 }
 
+// "剩余 1.2 km · 约 9 分钟"; parts the source did not give are left out.
+static std::string remaining_text(const NavView& v) {
+    if (v.left_meters < 0) return "";
+    std::string out = "剩余 " + meters(v.left_meters);
+    if (v.minutes >= 0) out += " · 约 " + std::to_string(std::max(1, v.minutes)) + " 分钟";
+    return out;
+}
+
 HudCard nav_card(const NavView& v, bool compact) {
     HudCard c;
     c.name = "nav";
+    const std::string step = v.step_meters >= 0 ? meters(v.step_meters) : std::string("--");
     if (compact) {
         c.widgets.push_back(box(WidgetType::arrow, 32, 214, 110, 110, palette::nav, static_cast<std::uint8_t>(v.turn)));
-        c.widgets.push_back(text(168, 268, meters(v.step_meters), 48, palette::text, true));
+        c.widgets.push_back(text(168, 268, step, 48, palette::text, true));
         c.widgets.push_back(text(170, 308, std::string(turn_zh(v.turn)) + (v.street.empty() ? "" : " · " + v.street), 24,
                                  palette::nav, false, 0, kHudWidth - 200));
-        c.widgets.push_back(text(40, 372, "剩余 " + meters(v.left_meters) + " · 约 " + std::to_string(std::max(1, v.minutes)) +
-                                              " 分钟",
-                                 20, palette::dim));
+        if (v.left_meters >= 0) c.widgets.push_back(text(40, 372, remaining_text(v), 20, palette::dim));
         c.widgets.push_back(text(0, 372, v.dest, 20, palette::dim, false, 2, kHudWidth - 40));
         return c;
     }
     c.widgets.push_back(box(WidgetType::arrow, 40, 70, 170, 170, palette::nav, static_cast<std::uint8_t>(v.turn)));
-    c.widgets.push_back(text(240, 140, meters(v.step_meters), 64, palette::text, true));
+    c.widgets.push_back(text(240, 140, step, 64, palette::text, true));
     c.widgets.push_back(text(242, 190, std::string(turn_zh(v.turn)) + (v.street.empty() ? "" : " · " + v.street), 26,
                              palette::nav, false, 0, kHudWidth - 280));
-    const int done = v.total_meters > 0 ? 100 - std::clamp(v.left_meters * 100 / v.total_meters, 0, 100) : 0;
-    c.widgets.push_back(box(WidgetType::bar, 40, 300, kHudWidth - 80, 8, palette::nav, static_cast<std::uint8_t>(done)));
-    c.widgets.push_back(text(40, 346, "剩余 " + meters(v.left_meters) + " · 约 " + std::to_string(std::max(1, v.minutes)) +
-                                          " 分钟",
-                             22, palette::text));
+    if (v.left_meters >= 0) {
+        const int done = v.total_meters > 0 ? 100 - std::clamp(v.left_meters * 100 / v.total_meters, 0, 100) : 0;
+        c.widgets.push_back(box(WidgetType::bar, 40, 300, kHudWidth - 80, 8, palette::nav, static_cast<std::uint8_t>(done)));
+        c.widgets.push_back(text(40, 346, remaining_text(v), 22, palette::text));
+    }
     c.widgets.push_back(text(0, 346, v.dest, 22, palette::dim, false, 2, kHudWidth - 40));
     return c;
 }

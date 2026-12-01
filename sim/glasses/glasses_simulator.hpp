@@ -287,6 +287,8 @@ public:
     // "workout"), its workout frames come back through remote_workout.
     void set_workout_remote(std::function<bool(const std::string&)> send) { workout_remote_ = std::move(send); }
     void remote_workout(const link::WorkoutMsg& msg) { mcu_->workout(msg); }
+    // Turn-by-turn from the phone's own maps app (link nav_guide frames).
+    void remote_nav_guide(const link::NavGuideMsg& guide) { mcu_->nav_guide(guide); }
 private:
     std::function<bool(const std::string&)> workout_remote_;
     void phone_run();

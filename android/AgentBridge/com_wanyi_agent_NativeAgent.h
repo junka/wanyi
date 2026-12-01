@@ -170,10 +170,18 @@ JNIEXPORT jboolean JNICALL Java_com_wanyi_agent_NativeAgent_nativeSendNotifyRule
 /*
  * Class:     com_wanyi_agent_NativeAgent
  * Method:    nativeSendWorkout
- * Signature: (JIIDIIIIII)Z
+ * Signature: (JIIDIIIIIII)Z
  */
 JNIEXPORT jboolean JNICALL Java_com_wanyi_agent_NativeAgent_nativeSendWorkout
-  (JNIEnv *, jclass, jlong, jint, jint, jdouble, jint, jint, jint, jint, jint, jint);
+  (JNIEnv *, jclass, jlong, jint, jint, jdouble, jint, jint, jint, jint, jint, jint, jint);
+
+/*
+ * Class:     com_wanyi_agent_NativeAgent
+ * Method:    nativeSendNavGuide
+ * Signature: (JLjava/lang/String;ILjava/lang/String;Ljava/lang/String;IILjava/lang/String;Z)Z
+ */
+JNIEXPORT jboolean JNICALL Java_com_wanyi_agent_NativeAgent_nativeSendNavGuide
+  (JNIEnv *, jclass, jlong, jstring, jint, jstring, jstring, jint, jint, jstring, jboolean);
 
 /*
  * Class:     com_wanyi_agent_NativeAgent

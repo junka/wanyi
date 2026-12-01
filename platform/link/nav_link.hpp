@@ -14,6 +14,15 @@
 //                     {"type":"nav_fix","x":905,"y":1210,"heading":90,"speed":4.6}
 //                                                          decimeters, degrees, km/h
 //
+// Turn-by-turn guidance without a route line, when the route comes from
+// another maps app on the phone (Android: its spoken prompts, transcribed):
+//
+//   phone -> glasses  {"type":"nav_guide","turn":"right","m":120,"street":"河南中路",
+//                      "dest":"星巴克","left_m":1320,"left_s":540,"src":"amap","active":true}
+//
+// m, left_m and left_s are -1 when unknown; "active":false ends guidance.
+// The glasses show the turn card (no map: there is no line to draw).
+//
 // Coordinates are local: meters east (x) and north (y) of the route's origin,
 // so the glasses never need latitude / longitude. Lines are simplified
 // (Douglas-Peucker, 2 m) and capped at kMaxRoutePoints. Use one coordinate
@@ -53,6 +62,17 @@ struct NavRouteMsg {
     std::vector<NavPoi> pois;
 };
 
+struct NavGuideMsg {
+    std::string turn = "straight";  // same vocabulary as NavStepMsg::turn
+    int meters = -1;                // to the next turn, -1 unknown
+    std::string street;             // after the turn
+    std::string dest;
+    int remain_meters = -1;
+    int remain_seconds = -1;
+    std::string source;  // the maps app, e.g. "amap"
+    bool active = true;  // false ends guidance
+};
+
 struct NavFixMsg {
     NavPoint at;
     float heading_deg = 0;  // clockwise from north
@@ -68,7 +88,10 @@ std::vector<NavPoint> simplify_line(const std::vector<NavPoint>& line, double to
 
 std::string nav_route_frame(const NavRouteMsg& route);
 std::string nav_fix_frame(const NavFixMsg& fix);
+std::string nav_guide_frame(const NavGuideMsg& guide);
 bool read_nav_route(const claude::json::Value& frame, NavRouteMsg& route);
 bool read_nav_fix(const claude::json::Value& frame, NavFixMsg& fix);
+// False for a frame that is not an object; an unknown turn reads as straight.
+bool read_nav_guide(const claude::json::Value& frame, NavGuideMsg& guide);
 
 }  // namespace agent::link

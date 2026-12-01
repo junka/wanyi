@@ -25,8 +25,8 @@ android {
         externalNativeBuild {
             cmake {
                 // Static C++ runtime: the portable library is C++17 and the
-                // APK should not need libc++_shared.so. The app CMakeLists
-                // finds jni.h via JAVA_HOME or /usr/lib/jvm.
+                // APK should not need libc++_shared.so. jni.h comes from the
+                // NDK sysroot, so no JDK headers are needed.
                 arguments += listOf("-DCMAKE_ANDROID_STL_TYPE=c++_static")
             }
         }
@@ -66,10 +66,23 @@ android {
     }
 }
 
+// The on-device recognizer for a map app's spoken guidance: large binaries
+// fetched (checksummed) by android/scripts/fetch_speech.sh, not committed.
+val fetchSpeech by tasks.registering(Exec::class) {
+    val aar = file("libs/sherpa-onnx.aar")
+    val model = file("src/main/assets/asr/model.int8.onnx")
+    onlyIf { !aar.exists() || !model.exists() }
+    commandLine("sh", rootProject.file("scripts/fetch_speech.sh").absolutePath)
+}
+tasks.named("preBuild") { dependsOn(fetchSpeech) }
+
 dependencies {
+    implementation(files("libs/sherpa-onnx.aar"))
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+    // SF Symbol counterparts (eyeglasses, branch, archive, ...) for parity with iOS.
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")

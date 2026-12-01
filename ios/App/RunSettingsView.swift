@@ -9,10 +9,19 @@ struct RunSettingsView: View {
     var body: some View {
         Form {
             Section {
+                Picker("运动", selection: $store.sport) {
+                    ForEach([WorkoutSport.run, .ride], id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(store.phase != .idle)
                 HStack {
                     stat(clockText(store.seconds), "用时")
                     stat(String(format: "%.2f", store.meters / 1000), "公里")
-                    stat(paceText(store.pace), "配速")
+                    if store.sport == .ride {
+                        stat(speedText(store.pace), "km/h")
+                    } else {
+                        stat(paceText(store.pace), "配速")
+                    }
                     stat(store.heartRate > 0 ? "\(store.heartRate)" : "--", "心率")
                 }
                 .padding(.vertical, 4)

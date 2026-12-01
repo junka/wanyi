@@ -1221,6 +1221,14 @@ bool AndroidAgent::send_workout(const link::WorkoutMsg& frame) {
     return impl.link->send(link::workout_frame(frame));
 }
 
+bool AndroidAgent::send_nav_guide(const link::NavGuideMsg& guide) {
+    Impl& impl = *impl_;
+    if (!impl.thread.joinable() || !impl.link) {
+        return false;
+    }
+    return impl.link->send(link::nav_guide_frame(guide));
+}
+
 bool AndroidAgent::send_notice(const link::PhoneNotice& notice, link::AncsEvent event) {
     Impl& impl = *impl_;
     if (!impl.thread.joinable() || !impl.link) {

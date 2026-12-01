@@ -60,6 +60,14 @@ struct Handle {
     ~Handle();
 };
 
+// AttachCurrentThread takes JNIEnv** in the NDK's jni.h but void** in the
+// desktop JDK's; this converts to whichever the header in use declares.
+struct EnvOut {
+    JNIEnv** env;
+    operator JNIEnv**() const { return env; }
+    operator void**() const { return reinterpret_cast<void**>(env); }
+};
+
 // A JNIEnv for the current thread (attach if needed, detach on the way out).
 class Env {
 public:
@@ -67,15 +75,15 @@ public:
         if (vm_ == nullptr) {
             return;
         }
-        void* raw = nullptr;
-        if (vm_->GetEnv(&raw, JNI_VERSION_1_6) != JNI_OK) {
-            if (vm_->AttachCurrentThread(&raw, nullptr) == JNI_OK) {
+        JNIEnv* env = nullptr;
+        if (vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+            if (vm_->AttachCurrentThread(EnvOut{&env}, nullptr) == JNI_OK) {
                 attached_ = true;
             } else {
-                raw = nullptr;
+                env = nullptr;
             }
         }
-        env_ = static_cast<JNIEnv*>(raw);
+        env_ = env;
     }
     ~Env() {
         if (attached_) {
@@ -951,7 +959,7 @@ JNIEXPORT jboolean JNICALL Java_com_wanyi_agent_NativeAgent_nativeSendNotifyRule
 
 JNIEXPORT jboolean JNICALL Java_com_wanyi_agent_NativeAgent_nativeSendWorkout(
     JNIEnv*, jclass, jlong handle, jint state, jint seconds, jdouble meters, jint pace,
-    jint avgPace, jint heartRate, jint heartRateAge, jint maxHeartRate, jint backdrop) {
+    jint avgPace, jint heartRate, jint heartRateAge, jint maxHeartRate, jint backdrop, jint sport) {
     Handle* h = from(handle);
     if (h == nullptr) {
         return JNI_FALSE;
@@ -973,7 +981,28 @@ JNIEXPORT jboolean JNICALL Java_com_wanyi_agent_NativeAgent_nativeSendWorkout(
     workout.view = backdrop == 0 ? agent::link::RunBackdrop::data
                  : backdrop == 1 ? agent::link::RunBackdrop::nav
                                  : agent::link::RunBackdrop::map;
+    workout.sport = sport == 1 ? agent::link::WorkoutSport::ride : agent::link::WorkoutSport::run;
     return h->agent->send_workout(workout) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_wanyi_agent_NativeAgent_nativeSendNavGuide(
+    JNIEnv* env, jclass, jlong handle, jstring turn, jint meters, jstring street, jstring dest,
+    jint remainMeters, jint remainSeconds, jstring source, jboolean active) {
+    Handle* h = from(handle);
+    if (h == nullptr) {
+        return JNI_FALSE;
+    }
+    agent::link::NavGuideMsg guide;
+    guide.turn = to_std(env, turn);
+    if (guide.turn.empty()) guide.turn = "straight";
+    guide.meters = meters;
+    guide.street = to_std(env, street);
+    guide.dest = to_std(env, dest);
+    guide.remain_meters = remainMeters;
+    guide.remain_seconds = remainSeconds;
+    guide.source = to_std(env, source);
+    guide.active = active == JNI_TRUE;
+    return h->agent->send_nav_guide(guide) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL Java_com_wanyi_agent_NativeAgent_nativePostNotice(

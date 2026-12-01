@@ -23,6 +23,8 @@
 //           watch relays every few seconds)
 //   max_hr  the wearer's maximum heart rate, for zones (set on the phone)
 //   view    what runs behind the numbers: data (nothing) | nav | map
+//   sport   run | ride (absent: run). A ride shows speed (km/h) instead of
+//           pace; pace and avg stay seconds per km on the wire.
 
 #include <string>
 
@@ -35,6 +37,7 @@ namespace agent::link {
 enum class WorkoutState : unsigned char { start, run, pause, end };
 // Behind the run numbers while a route is being followed.
 enum class RunBackdrop : unsigned char { data, nav, map };
+enum class WorkoutSport : unsigned char { run, ride };
 
 struct WorkoutMsg {
     WorkoutState state = WorkoutState::run;
@@ -46,10 +49,12 @@ struct WorkoutMsg {
     int hr_age_s = 0;
     int max_hr = 190;
     RunBackdrop view = RunBackdrop::map;
+    WorkoutSport sport = WorkoutSport::run;
 };
 
 const char* workout_state_id(WorkoutState state);
 const char* backdrop_id(RunBackdrop view);
+const char* sport_id(WorkoutSport sport);
 bool parse_backdrop(const std::string& id, RunBackdrop& view);
 
 std::string workout_frame(const WorkoutMsg& msg);
@@ -57,5 +62,7 @@ bool read_workout(const claude::json::Value& frame, WorkoutMsg& msg);
 
 // 5'12" for 312 s/km; --'--" when not moving.
 std::string pace_text(int seconds_per_km);
+// 11.5 for 312 s/km (km/h, one decimal); -- when not moving.
+std::string speed_text(int seconds_per_km);
 
 }  // namespace agent::link

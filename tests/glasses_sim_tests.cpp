@@ -1346,6 +1346,111 @@ bool test_hud_scenes() {
     return ok;
 }
 
+// Turn-by-turn from the phone's own maps app (nav_guide): the turn card
+// without a map, a pulse before the turn, arrival, and the end.
+bool test_nav_guide() {
+    const auto has_text = [](const HudCard* c, const std::string& needle) {
+        if (c == nullptr) return false;
+        for (const Widget& w : c->widgets) {
+            if (w.text.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    const auto has_type = [](const HudCard* c, WidgetType type) {
+        if (c == nullptr) return false;
+        for (const Widget& w : c->widgets) {
+            if (w.type == type) return true;
+        }
+        return false;
+    };
+    SensorRig rig;
+    rig.play("+60s end\n");
+    rig.sim->run_until(1000);
+    link::NavGuideMsg g;
+    g.turn = "right", g.meters = 120, g.street = "河南中路", g.dest = "星巴克";
+    g.remain_meters = 1320, g.remain_seconds = 540, g.source = "amap";
+    rig.sim->remote_nav_guide(g);
+    rig.sim->run_until(2500);
+    const HudCard* app = rig.sim->display().screen().card(HudLayer::app);
+    bool ok = expect(app != nullptr && app->name == "nav" && has_type(app, WidgetType::arrow) &&
+                         has_text(app, "右转 · 河南中路") && has_text(app, "剩余") && !has_type(app, WidgetType::line),
+                     "nav_guide: the turn card, no route map");
+    const std::uint32_t pulses = rig.sim->mcu().haptics();
+    g.meters = 25;
+    rig.sim->remote_nav_guide(g);
+    rig.sim->run_until(3500);
+    ok = expect(rig.sim->mcu().haptics() == pulses + 1, "nav_guide: a pulse ~30 m before the turn") && ok;
+    rig.sim->remote_nav_guide(g);
+    rig.sim->run_until(4500);
+    ok = expect(rig.sim->mcu().haptics() == pulses + 1, "nav_guide: one pulse per turn") && ok;
+    // Unknown remaining distance: no "剩余" line.
+    g.remain_meters = -1, g.remain_seconds = -1, g.meters = 300, g.street = "中山路", g.turn = "left";
+    rig.sim->remote_nav_guide(g);
+    rig.sim->run_until(5500);
+    app = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(has_text(app, "左转 · 中山路") && !has_text(app, "剩余"), "nav_guide: unknown parts left out") && ok;
+    g.turn = "arrive";
+    rig.sim->remote_nav_guide(g);
+    rig.sim->run_until(6500);
+    ok = expect(!rig.sim->mcu().guiding() && rig.logged("已到达 星巴克"), "nav_guide: arrival") && ok;
+
+    // Ending clears the card.
+    g.turn = "right", g.active = true;
+    rig.sim->remote_nav_guide(g);
+    rig.sim->run_until(7500);
+    g.active = false;
+    rig.sim->remote_nav_guide(g);
+    rig.sim->run_until(8500);
+    app = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(!rig.sim->mcu().guiding() && (app == nullptr || app->name != "nav"), "nav_guide: active=false ends it") &&
+         ok;
+
+    // During a run with the map backdrop: no line, so the big turn card instead.
+    SensorRig run;
+    run.play("+60s end\n");
+    run.sim->run_until(1000);
+    link::WorkoutMsg w;
+    w.state = link::WorkoutState::start, w.pace_s = 300, w.view = link::RunBackdrop::map;
+    run.sim->remote_workout(w);
+    g.active = true, g.turn = "right", g.meters = 120, g.street = "河南中路";
+    run.sim->remote_nav_guide(g);
+    run.sim->run_until(3000);
+    app = run.sim->display().screen().card(HudLayer::app);
+    ok = expect(app != nullptr && app->name == "run" && has_type(app, WidgetType::arrow) && has_text(app, "河南中路") &&
+                    !has_type(app, WidgetType::line),
+                "run + nav_guide: the big turn card behind the numbers, no map") && ok;
+    return ok;
+}
+
+// A ride: speed in km/h instead of pace, and the ride's own words.
+bool test_ride_hud() {
+    const auto has_text = [](const HudCard* c, const std::string& needle) {
+        if (c == nullptr) return false;
+        for (const Widget& w : c->widgets) {
+            if (w.text.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    SensorRig rig;
+    rig.play("+60s end\n");
+    rig.sim->run_until(1000);
+    link::WorkoutMsg w;
+    w.state = link::WorkoutState::start, w.sport = link::WorkoutSport::ride, w.pace_s = 240, w.avg_pace_s = 250;
+    w.view = link::RunBackdrop::data;
+    rig.sim->remote_workout(w);
+    rig.sim->run_until(2500);
+    const HudCard* app = rig.sim->display().screen().card(HudLayer::app);
+    bool ok = expect(app != nullptr && app->name == "run" && has_text(app, "15.0") && has_text(app, "速度 km/h") &&
+                         has_text(app, "均速 14.4 km/h") && !has_text(app, "配速"),
+                     "ride: km/h instead of pace");
+    ok = expect(rig.logged("骑行开始"), "ride: logged as a ride") && ok;
+    w.state = link::WorkoutState::end, w.meters = 5000, w.seconds = 1200;
+    rig.sim->remote_workout(w);
+    rig.sim->run_until(3500);
+    ok = expect(rig.logged("骑行结束") && rig.logged("均速"), "ride: the summary says 骑行 and 均速") && ok;
+    return ok;
+}
+
 bool test_run_hud() {
     // The frame: round trip, and pace text.
     link::WorkoutMsg m;
@@ -2031,6 +2136,8 @@ int main() {
     ok = test_route_map() && ok;
     ok = test_hud_scenes() && ok;
     ok = test_run_hud() && ok;
+    ok = test_nav_guide() && ok;
+    ok = test_ride_hud() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_scene_refinement() && ok;

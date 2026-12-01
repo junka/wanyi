@@ -277,10 +277,43 @@ public final class AgentEngine implements AutoCloseable {
         return NativeAgent.nativeSendNotifyRules(handle, rulesJson);
     }
 
+    /**
+     * One run or ride frame for the glasses.
+     *
+     * @param state start 0, run 1, pause 2, end 3
+     * @param backdrop data 0, nav 1, map 2
+     * @param sport run 0, ride 1 (a ride shows km/h instead of pace)
+     */
+    public boolean sendWorkout(int state, int seconds, double meters, int pace, int avgPace,
+                               int heartRate, int heartRateAge, int maxHeartRate, int backdrop,
+                               int sport) {
+        return NativeAgent.nativeSendWorkout(handle, state, seconds, meters, pace, avgPace,
+                heartRate, heartRateAge, maxHeartRate, backdrop, sport);
+    }
+
+    /** A run frame (sport run); see the overload with {@code sport}. */
     public boolean sendWorkout(int state, int seconds, double meters, int pace, int avgPace,
                                int heartRate, int heartRateAge, int maxHeartRate, int backdrop) {
-        return NativeAgent.nativeSendWorkout(handle, state, seconds, meters, pace, avgPace,
-                heartRate, heartRateAge, maxHeartRate, backdrop);
+        return sendWorkout(state, seconds, meters, pace, avgPace, heartRate, heartRateAge,
+                maxHeartRate, backdrop, 0);
+    }
+
+    /**
+     * Turn-by-turn from another maps app on the phone, shown as the glasses'
+     * turn card (no route map). {@code active=false} ends guidance.
+     *
+     * @param turn straight, left, right, slight_left, slight_right, u_turn or arrive
+     * @param meters to the next turn, -1 unknown
+     * @param remainMeters to the destination, -1 unknown
+     * @param remainSeconds to the destination, -1 unknown
+     * @param source the maps app, e.g. "amap"
+     * @return false when the glasses are not connected
+     */
+    public boolean sendNavGuide(String turn, int meters, String street, String dest,
+                                int remainMeters, int remainSeconds, String source,
+                                boolean active) {
+        return NativeAgent.nativeSendNavGuide(handle, turn, meters, street, dest, remainMeters,
+                remainSeconds, source, active);
     }
 
     /**

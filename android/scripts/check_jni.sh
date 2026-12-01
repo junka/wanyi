@@ -28,6 +28,12 @@ if ! command -v "$JAVAC" >/dev/null 2>&1; then
 fi
 JAVA_HOME_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v "$JAVAC")")")")
 
+# jni_md.h and the NDK's prebuilt toolchain both live in a per-host directory.
+case "$(uname -s)" in
+    Darwin) JNI_MD_DIR=darwin; NDK_HOST=darwin-x86_64 ;;
+    *)      JNI_MD_DIR=linux;  NDK_HOST=linux-x86_64 ;;
+esac
+
 echo "check_jni: compiling the Java boundary"
 "$JAVAC" -h "$WORK/jni" -d "$WORK/classes" \
     $(find "$JAVA_SRC" -name '*.java') >/dev/null
@@ -53,27 +59,31 @@ include_dirs="-I$ROOT/include -I$ROOT/platform/android -I$ROOT/platform/link
 # shellcheck disable=SC2086
 set -- -std=gnu++17 -c -Wall -Wextra -Werror -fPIC \
     -DWANYI_WITH_ANDROID=1 -DWANYI_WITH_LINK=1 \
-    -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/linux" $include_dirs
+    $include_dirs
 
 if command -v g++ >/dev/null 2>&1; then
     echo "check_jni: compiling for the host"
     # shellcheck disable=SC2086
-    g++ "$@" "$JNI_CXX" -o "$WORK/jni_host.o"
+    # The host has no jni.h of its own: use the JDK's.
+    g++ "$@" -I"$JAVA_HOME_DIR/include" -I"$JAVA_HOME_DIR/include/$JNI_MD_DIR" \
+        "$JNI_CXX" -o "$WORK/jni_host.o"
 fi
 
 NDK=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
-if [ -n "$NDK" ] && [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" ]; then
-    N="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+if [ -n "$NDK" ] && [ -x "$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/clang++" ]; then
+    N="$NDK/toolchains/llvm/prebuilt/$NDK_HOST"
     echo "check_jni: cross-compiling for arm64-v8a"
+    # jni.h comes from the NDK sysroot here, the header the app really builds
+    # against (its JNIInvokeInterface differs from the JDK's).
     # shellcheck disable=SC2086
     "$N/bin/clang++" --target=aarch64-none-linux-android26 --sysroot="$N/sysroot" \
         -O2 "$@" "$JNI_CXX" -o "$WORK/jni_arm64.o"
     count=$("$N/bin/llvm-nm" --defined-only "$WORK/jni_arm64.o" | grep -c "T Java_com_wanyi_agent_NativeAgent_")
-    if [ "$count" -ne 29 ]; then
-        echo "check_jni: expected 29 exported JNI symbols, found $count" >&2
+    if [ "$count" -ne 30 ]; then
+        echo "check_jni: expected 30 exported JNI symbols, found $count" >&2
         exit 1
     fi
-    echo "check_jni: 29 JNI symbols exported for arm64-v8a"
+    echo "check_jni: 30 JNI symbols exported for arm64-v8a"
 else
     echo "check_jni: ANDROID_NDK_HOME unset or NDK missing; skipped the arm64 build"
 fi

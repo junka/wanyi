@@ -25,13 +25,43 @@ class NotificationSource : NotificationListenerService() {
         @Volatile
         private var engine: AgentEngine? = null
 
+        /**
+         * Every posted (true) or removed (false) notification, for watchers
+         * such as the map apps' navigation state. Set by the app.
+         */
+        @Volatile
+        var observer: ((StatusBarNotification, Boolean) -> Unit)? = null
+
+        @Volatile
+        private var bound: NotificationSource? = null
+
+        /** Replays the current notifications to [observer] (set after the listener connected). */
+        fun rescan() {
+            val service = bound ?: return
+            try {
+                service.activeNotifications?.forEach { observer?.invoke(it, true) }
+            } catch (_: SecurityException) {
+            }
+        }
+
         /** Called by the app once the agent exists; null on teardown. */
         fun connect(agent: AgentEngine?) {
             engine = agent
         }
     }
 
+    override fun onListenerConnected() {
+        bound = this
+        // Guidance that started before the listener was bound.
+        rescan()
+    }
+
+    override fun onListenerDisconnected() {
+        bound = null
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        observer?.invoke(sbn, true)
         val agent = engine ?: return
         val draft = toDraft(sbn)
         // The key is stable per notification and lets a later removal find the
@@ -40,6 +70,7 @@ class NotificationSource : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        observer?.invoke(sbn, false)
         engine?.removeNotice(sbn.key)
     }
 
@@ -54,9 +85,12 @@ class NotificationSource : NotificationListenerService() {
         // minSdk is 26, so every notification has a channel; its importance is
         // the current signal. Notification.sound/vibrate/priority are
         // deprecated and ignored above 26, so reading them would be wrong.
-        val manager = getSystemService(android.app.NotificationManager::class.java)
-        val channel = notification.channelId?.let { id -> manager?.getNotificationChannel(id) }
-        val importance = channel?.importance ?: android.app.NotificationManager.IMPORTANCE_DEFAULT
+        // The listener's Ranking carries the posting app's channel and
+        // importance (NotificationManager only sees this app's own channels).
+        val ranking = NotificationListenerService.Ranking()
+        val ranked = currentRanking?.getRanking(sbn.key, ranking) == true
+        val channel = if (ranked) ranking.channel else null
+        val importance = if (ranked) ranking.importance else android.app.NotificationManager.IMPORTANCE_DEFAULT
 
         // Silent: a group summary or one-alert-only notification, or a channel
         // that neither sounds nor vibrates.

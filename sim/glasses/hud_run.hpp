@@ -23,6 +23,7 @@ struct RunView {
     bool hr_stale = false;  // the last sample is old (strap off, watch out of range)
     int max_hr = 190;
     int cadence = 0;     // steps a minute (the MCU's IMU)
+    link::WorkoutSport sport = link::WorkoutSport::run;  // a ride shows km/h, not pace
 };
 
 // Zones by share of the maximum: Z1 < 60 %, Z2 < 70 %, Z3 < 80 %, Z4 < 90 %, Z5 above.

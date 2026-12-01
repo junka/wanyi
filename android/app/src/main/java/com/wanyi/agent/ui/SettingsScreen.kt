@@ -1,177 +1,154 @@
-// NOT compiled or run here: needs the real Compose runtime (see README).
 package com.wanyi.agent.ui
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Sensors
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import com.wanyi.agent.AppSettings
+import com.wanyi.agent.LinkStatus
 import com.wanyi.agent.ProviderPreset
 import com.wanyi.agent.ProviderProfile
 
 /**
- * Settings, mirroring ios/App/SettingsView.swift's shape: the model provider
- * (preset drop-down, key, model, router model, base URL, vision), then the
- * glasses link. The models dropdown carries the provider notes so a fresh
- * install still explains what each backend expects.
- *
- * <p>Writing settings and rebuilding the agent is the caller's job (see
- * MainActivity): this screen edits a draft and calls onSave when applied.
+ * Settings of ios/App/SettingsView.swift: the model provider (one profile per
+ * provider), the glasses entry, tools and memory, sensors, debugging.
+ * 取消 drops the edits; 保存 writes them and asks for a restart when the
+ * agent's configuration changed. Show Trace and clearing the conversation
+ * apply at once, as on iOS.
  */
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
-    onSave: () -> Unit,
-    modifier: Modifier = Modifier,
+    router: String,
+    link: LinkStatus?,
+    showTrace: Boolean,
+    onShowTraceChange: (Boolean) -> Unit,
+    onClearConversation: () -> Unit,
+    onOpenGlasses: () -> Unit,
+    onOpenSensors: () -> Unit,
+    onCancel: () -> Unit,
+    /** Saved; restart the agent when [restart] is true. */
+    onSaved: (restart: Boolean) -> Unit,
 ) {
     var providerId by remember { mutableStateOf(settings.providerId) }
-    var profile by remember(providerId) { mutableStateOf(settings.profile(providerId)) }
-    var providersOpen by remember { mutableStateOf(false) }
+    val drafts = remember { mutableStateMapOf<String, ProviderProfile>() }
     var confirmClipboard by remember { mutableStateOf(settings.confirmClipboard) }
     var memoryTools by remember { mutableStateOf(settings.memoryTools) }
-    var showTrace by remember { mutableStateOf(settings.showTrace) }
-    var linkEnabled by remember { mutableStateOf(settings.linkEnabled) }
-    var linkHost by remember { mutableStateOf(settings.linkHost) }
-    var linkCode by remember { mutableStateOf("") }
 
     val preset = ProviderPreset.find(providerId)
+    val draft = drafts[providerId] ?: settings.profile(providerId)
+    fun edit(change: (ProviderProfile) -> ProviderProfile) {
+        drafts[providerId] = change(draft)
+    }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("模型", style = MaterialTheme.typography.titleMedium)
+    fun save() {
+        var changed = providerId != settings.providerId ||
+            confirmClipboard != settings.confirmClipboard || memoryTools != settings.memoryTools
+        drafts.forEach { (id, profile) ->
+            val clean = ProviderProfile(
+                apiKey = profile.apiKey.trim(),
+                model = profile.model.trim(),
+                routerModel = profile.routerModel.trim(),
+                baseUrl = profile.baseUrl.trim(),
+                vision = profile.vision,
+            )
+            if (clean != settings.profile(id)) {
+                settings.saveProfile(id, clean)
+                changed = changed || id == providerId
+            }
+        }
+        settings.providerId = providerId
+        settings.confirmClipboard = confirmClipboard
+        settings.memoryTools = memoryTools
+        // The core reads its configuration at start; rebuild it on change.
+        onSaved(changed)
+    }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("厂商", modifier = Modifier.weight(1f))
-            TextButton(onClick = { providersOpen = true }) { Text(preset.name) }
-            DropdownMenu(expanded = providersOpen, onDismissRequest = { providersOpen = false }) {
-                ProviderPreset.all.forEach { candidate ->
-                    DropdownMenuItem(
-                        text = { Text(candidate.name) },
-                        onClick = {
-                            providerId = candidate.id
-                            profile = settings.profile(candidate.id)
-                            providersOpen = false
-                        },
-                    )
+    Scaffold(topBar = {
+        PageTopBar(
+            "设置",
+            leadingText = "取消", onLeading = onCancel,
+            actions = {
+                TextButton(onClick = ::save) {
+                    Text("保存", fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
+    }) { padding ->
+        Column(
+            Modifier
+                .padding(padding)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding(),
+        ) {
+            FormSection(
+                header = "模型",
+                footer = "${preset.note} Key 保存在本机的应用私有存储里，每个厂商各存一份。" +
+                    "没配 Key 时用离线 Stub 后端（输入 “tool:文字” 可测试工具调用）。" +
+                    "路由模型判断每条消息归哪个任务，建议用便宜的小模型。当前任务归属：$router。",
+            ) {
+                PickerRow("厂商", providerId, ProviderPreset.all.map { it.id to it.name }) { providerId = it }
+                FormDivider()
+                FieldRow(draft.apiKey, { v -> edit { it.copy(apiKey = v) } }, preset.keyHint.ifEmpty { "API Key" },
+                    secure = true)
+                FormDivider()
+                LabeledFieldRow("模型", draft.model, { v -> edit { it.copy(model = v) } },
+                    preset.model.ifEmpty { "模型名" })
+                FormDivider()
+                LabeledFieldRow("路由模型", draft.routerModel, { v -> edit { it.copy(routerModel = v) } }, "同上")
+                FormDivider()
+                FieldRow(draft.baseUrl, { v -> edit { it.copy(baseUrl = v) } }, "API 地址",
+                    keyboardType = KeyboardType.Uri)
+                if (preset.useOpenAiApi) {
+                    FormDivider()
+                    ToggleRow("模型支持图片", draft.vision) { v -> edit { it.copy(vision = v) } }
+                }
+                if (preset.baseUrl.isNotEmpty() && draft.baseUrl != preset.baseUrl) {
+                    FormDivider()
+                    ButtonRow("恢复默认地址") { edit { it.copy(baseUrl = preset.baseUrl) } }
                 }
             }
-        }
 
-        if (preset.requiresKey) {
-            OutlinedTextField(
-                value = profile.apiKey,
-                onValueChange = { profile = profile.copy(apiKey = it) },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("API Key") },
-                placeholder = { Text(preset.keyHint) },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-            )
-        }
-        OutlinedTextField(
-            value = profile.model,
-            onValueChange = { profile = profile.copy(model = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("模型") },
-            placeholder = { Text(if (preset.model.isEmpty()) "模型名" else preset.model) },
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = profile.routerModel,
-            onValueChange = { profile = profile.copy(routerModel = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("路由模型") },
-            placeholder = { Text("同上") },
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = profile.baseUrl,
-            onValueChange = { profile = profile.copy(baseUrl = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("API 地址") },
-            singleLine = true,
-        )
-        if (preset.useOpenAiApi) {
-            SwitchRow("模型支持图片", profile.vision) {
-                profile = profile.copy(vision = it)
+            FormSection(
+                header = "设备连接",
+                footer = "眼镜在本机局域网内与手机配对，眼镜上的任务路由和大模型请求由手机代为完成。",
+            ) {
+                NavigationRow("AI 眼镜", icon = EyeglassesIcon, value = link?.state?.label ?: "未开启",
+                    onClick = onOpenGlasses)
+            }
+
+            FormSection(header = "工具与记忆", footer = "可用工具：current_time、device_info、copy_to_clipboard。") {
+                ToggleRow("复制到剪贴板前询问", confirmClipboard) { confirmClipboard = it }
+                FormDivider()
+                ToggleRow("允许模型记住事实", memoryTools) { memoryTools = it }
+            }
+
+            FormSection(header = "传感器", footer = "传感器事件由本机规则引擎直接回应，不调用模型。") {
+                NavigationRow("唤醒词、手势与阈值", icon = Icons.Outlined.Sensors, onClick = onOpenSensors)
+            }
+
+            FormSection(header = "调试") {
+                ToggleRow("显示 Trace", showTrace, onChange = onShowTraceChange)
+                FormDivider()
+                ButtonRow("清空对话记录", destructive = true, onClick = onClearConversation)
             }
         }
-        Text(preset.note, style = MaterialTheme.typography.bodySmall)
-
-        SwitchRow("复制前确认", confirmClipboard) { confirmClipboard = it }
-        SwitchRow("允许记忆工具", memoryTools) { memoryTools = it }
-        SwitchRow("显示调用轨迹", showTrace) { showTrace = it }
-
-        Text("AI 眼镜", style = MaterialTheme.typography.titleMedium)
-        SwitchRow("连接 AI 眼镜", linkEnabled) { linkEnabled = it }
-        if (linkEnabled) {
-            OutlinedTextField(
-                value = linkHost,
-                onValueChange = { linkHost = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("地址（留空则用 NsdManager 自动发现）") },
-                singleLine = true,
-            )
-            OutlinedTextField(
-                value = linkCode,
-                onValueChange = { linkCode = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("首次配对码（眼镜显示）") },
-                singleLine = true,
-            )
-        }
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("保存后重启 Agent。", style = MaterialTheme.typography.bodySmall)
-                Button(
-                    onClick = {
-                        settings.providerId = providerId
-                        settings.saveProfile(providerId, profile)
-                        settings.confirmClipboard = confirmClipboard
-                        settings.memoryTools = memoryTools
-                        settings.showTrace = showTrace
-                        settings.linkEnabled = linkEnabled
-                        settings.linkHost = linkHost
-                        onSave()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("保存并重启") }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
     }
 }

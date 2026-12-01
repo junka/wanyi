@@ -26,6 +26,10 @@
 /android/build/
 /android/app/build/
 /android/app/.cxx/
+/android/build-android/
+# Speech runtime and model, fetched by android/scripts/fetch_speech.sh.
+/android/app/libs/
+/android/app/src/main/assets/asr/
 /android/local.properties
 *.hprof
 

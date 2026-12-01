@@ -25,6 +25,7 @@
 #include "agent/agent_core.hpp"
 #include "ancs.hpp"
 #include "link_endpoint.hpp"
+#include "nav_link.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
 #include "phone_notice.hpp"
@@ -260,6 +261,9 @@ public:
     bool send_notify_rules(const std::string& rules_json);
     // A workout update for the run screen.
     bool send_workout(const link::WorkoutMsg& frame);
+    // Turn-by-turn from another maps app on the phone (no route line); a
+    // guide with active = false ends it. False when the link is not up.
+    bool send_nav_guide(const link::NavGuideMsg& guide);
     // A phone notification the app read itself (Android NotificationListenerService)
     // for the glasses to show: the same frame ANCS would produce. The glasses
     // filter it with the rules from send_notify_rules and report counts back

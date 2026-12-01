@@ -13,6 +13,7 @@
 #include "ancs_session.hpp"
 #include "nav_link.hpp"
 #include "notify_filter.hpp"
+#include "workout_link.hpp"
 #include "phone_context.hpp"
 #include "phone_notice.hpp"
 
@@ -1049,6 +1050,36 @@ bool test_nav_link() {
     ok = expect_s(claude::json::parse(link::nav_fix_frame(f), v, error) && link::read_nav_fix(v, fb) &&
                       std::abs(fb.at.x - 90.5) < 0.01 && fb.heading_deg == 90,
                   "nav_fix frame round trip") && ok;
+
+    // nav_guide: turn-by-turn from another maps app, no line.
+    link::NavGuideMsg g;
+    g.turn = "right", g.meters = 120, g.street = "河南中路", g.dest = "星巴克";
+    g.remain_meters = 1320, g.remain_seconds = 540, g.source = "amap";
+    link::NavGuideMsg gb;
+    const std::string guide_wire = link::nav_guide_frame(g);
+    ok = expect_s(claude::json::parse(guide_wire, v, error) && link::read_nav_guide(v, gb) && gb.turn == "right" &&
+                      gb.meters == 120 && gb.street == "河南中路" && gb.dest == "星巴克" && gb.remain_meters == 1320 &&
+                      gb.remain_seconds == 540 && gb.source == "amap" && gb.active,
+                  "nav_guide frame round trip") && ok;
+    g.active = false;
+    ok = expect_s(claude::json::parse(link::nav_guide_frame(g), v, error) && link::read_nav_guide(v, gb) && !gb.active,
+                  "nav_guide active=false ends guidance") && ok;
+    ok = expect_s(claude::json::parse("{\"type\":\"nav_guide\",\"turn\":\"sideways\"}", v, error) &&
+                      link::read_nav_guide(v, gb) && gb.turn == "straight" && gb.meters == -1 &&
+                      gb.remain_meters == -1 && gb.remain_seconds == -1 && gb.active,
+                  "nav_guide: unknown turn reads straight, missing numbers are unknown") && ok;
+    ok = expect_s(claude::json::parse("[1]", v, error) && !link::read_nav_guide(v, gb), "nav_guide: not an object") && ok;
+
+    // Workout sport: ride on the wire, absent reads as run (older phones).
+    link::WorkoutMsg w, wb;
+    w.sport = link::WorkoutSport::ride, w.pace_s = 240;
+    ok = expect_s(claude::json::parse(link::workout_frame(w), v, error) && link::read_workout(v, wb) &&
+                      wb.sport == link::WorkoutSport::ride && wb.pace_s == 240,
+                  "workout sport ride round trip") && ok;
+    ok = expect_s(claude::json::parse("{\"type\":\"workout\",\"state\":\"run\",\"t\":5,\"dist\":20}", v, error) &&
+                      link::read_workout(v, wb) && wb.sport == link::WorkoutSport::run,
+                  "workout without sport reads as a run") && ok;
+    ok = expect_s(link::speed_text(240) == "15.0" && link::speed_text(0) == "--", "speed text from pace") && ok;
     return ok;
 }
 

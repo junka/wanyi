@@ -47,7 +47,11 @@ final class NativeAgent {
     static native boolean nativeSendNotifyRules(long handle, String rulesJson);
     static native boolean nativeSendWorkout(long handle, int state, int seconds, double meters,
                                             int pace, int avgPace, int heartRate,
-                                            int heartRateAge, int maxHeartRate, int backdrop);
+                                            int heartRateAge, int maxHeartRate, int backdrop,
+                                            int sport);
+    static native boolean nativeSendNavGuide(long handle, String turn, int meters, String street,
+                                             String dest, int remainMeters, int remainSeconds,
+                                             String source, boolean active);
     static native int nativePostNotice(long handle, String key, PhoneNoticeDraft draft);
     static native boolean nativeRemoveNotice(long handle, String key);
     static native void nativePairGlasses(long handle, String code);

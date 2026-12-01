@@ -105,6 +105,20 @@ std::string nav_fix_frame(const NavFixMsg& f) {
     return buf;
 }
 
+std::string nav_guide_frame(const NavGuideMsg& g) {
+    std::string o = "{\"type\":\"nav_guide\",\"turn\":";
+    json::append_string(o, g.turn);
+    o += ",\"m\":" + std::to_string(g.meters) + ",\"street\":";
+    json::append_string(o, g.street);
+    o += ",\"dest\":";
+    json::append_string(o, g.dest);
+    o += ",\"left_m\":" + std::to_string(g.remain_meters) + ",\"left_s\":" + std::to_string(g.remain_seconds);
+    o += ",\"src\":";
+    json::append_string(o, g.source);
+    o += g.active ? ",\"active\":true}" : ",\"active\":false}";
+    return o;
+}
+
 bool read_nav_route(const json::Value& v, NavRouteMsg& r) {
     if (v.kind != json::Value::Kind::object) return false;
     r = NavRouteMsg{};
@@ -132,6 +146,28 @@ bool read_nav_route(const json::Value& v, NavRouteMsg& r) {
         }
     }
     return !r.steps.empty() && r.line.size() >= 2;
+}
+
+bool read_nav_guide(const json::Value& v, NavGuideMsg& g) {
+    if (v.kind != json::Value::Kind::object) return false;
+    g = NavGuideMsg{};
+    static const char* const kTurns[] = {"straight", "left", "right", "slight_left", "slight_right", "u_turn", "arrive"};
+    if (const json::Value* t = v.get("turn")) {
+        const std::string turn = t->str();
+        for (const char* k : kTurns) {
+            if (turn == k) g.turn = turn;
+        }
+    }
+    g.meters = static_cast<int>(std::lround(num(v.get("m"), -1)));
+    if (const json::Value* s = v.get("street")) g.street = s->str();
+    if (const json::Value* d = v.get("dest")) g.dest = d->str();
+    g.remain_meters = static_cast<int>(std::lround(num(v.get("left_m"), -1)));
+    g.remain_seconds = static_cast<int>(std::lround(num(v.get("left_s"), -1)));
+    if (const json::Value* s = v.get("src")) g.source = s->str();
+    if (const json::Value* a = v.get("active"); a != nullptr && a->kind == json::Value::Kind::boolean) {
+        g.active = a->boolean;
+    }
+    return true;
 }
 
 bool read_nav_fix(const json::Value& v, NavFixMsg& f) {

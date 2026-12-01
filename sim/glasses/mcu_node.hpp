@@ -93,6 +93,13 @@ public:
     // the dead-reckoned progress to it. Returns the correction in meters.
     double nav_fix(const MapPoint& at);
     double nav_walked_m() const { return nav_walked_m_; }
+    // Turn-by-turn from another maps app on the phone (link nav_guide): no
+    // route line, so no dead reckoning and no map; the phone's latest turn,
+    // distance and street are shown as the turn card until it ends them.
+    // A route from start_nav wins while both are on.
+    void nav_guide(const link::NavGuideMsg& guide);
+    bool guiding() const { return guide_active_; }
+    const NavView& guide_view() const { return guide_view_; }
     // Captions (hud_caption.hpp): an answer scrolls in the bottom panel; a
     // translation with an anchor follows its text as the head turns.
     enum class CaptionKind : std::uint8_t { answer, translation };
@@ -170,6 +177,10 @@ private:
     SimTime next_nav_ = 0, last_nav_ = 0;
     std::function<float()> speed_probe_;
     NavView nav_view_;  // the last navigation state (the run screen shows it)
+    bool guide_active_ = false;
+    NavView guide_view_;
+    int guide_total_ = 1;  // the longest remaining distance seen, for the progress bar
+    std::string guide_alerted_;
     float nav_kmh_ = 0;
     // Running.
     bool run_active_ = false;

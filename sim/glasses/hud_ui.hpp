@@ -178,11 +178,11 @@ HudCard hazard_card(const std::string& text, SimTime ttl_ms = 3000);
 struct NavView {
     std::string dest;
     Turn turn = Turn::straight;
-    int step_meters = 0;     // to the next turn
+    int step_meters = 0;     // to the next turn (-1: not known)
     std::string street;      // the street after the turn
-    int left_meters = 0;     // to the destination
+    int left_meters = 0;     // to the destination (-1: not known, no progress bar)
     int total_meters = 1;
-    int minutes = 0;
+    int minutes = 0;         // -1: not known
 };
 // compact: the bottom half only (a call card is over the top half).
 HudCard nav_card(const NavView& view, bool compact = false);

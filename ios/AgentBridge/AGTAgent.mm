@@ -14,6 +14,7 @@
 #include "link_endpoint.hpp"
 #include "link_rpc.hpp"
 #include "linux_adapters.hpp"
+#include "nav_link.hpp"
 #include "notify_filter.hpp"
 #include "workout_link.hpp"
 #include "pairing_store.hpp"
@@ -231,6 +232,23 @@ static std::uint64_t AGTWallClockMs() {
         _state = AGTWorkoutStateRun;
         _maxHeartRate = 190;
         _backdrop = AGTRunBackdropMap;
+        _sport = AGTWorkoutSportRun;
+    }
+    return self;
+}
+@end
+
+@implementation AGTNavGuide
+- (instancetype)init {
+    if ((self = [super init])) {
+        _turn = @"straight";
+        _meters = -1;
+        _street = @"";
+        _destination = @"";
+        _remainingMeters = -1;
+        _remainingSeconds = -1;
+        _source = @"";
+        _active = YES;
     }
     return self;
 }
@@ -1359,7 +1377,22 @@ static const char* AGTImageMediaType(NSData* data) {
         case AGTRunBackdropNav: m.view = agent::link::RunBackdrop::nav; break;
         case AGTRunBackdropMap: m.view = agent::link::RunBackdrop::map; break;
     }
+    m.sport = frame.sport == AGTWorkoutSportRide ? agent::link::WorkoutSport::ride : agent::link::WorkoutSport::run;
     return _engine->link->send(agent::link::workout_frame(m));
+}
+
+- (BOOL)sendNavGuideToGlasses:(AGTNavGuide*)guide {
+    if (!_running || !_engine->link || guide == nil) return NO;
+    agent::link::NavGuideMsg g;
+    g.turn = guide.turn.length > 0 ? std::string(guide.turn.UTF8String) : std::string("straight");
+    g.meters = static_cast<int>(guide.meters);
+    g.street = guide.street.length > 0 ? std::string(guide.street.UTF8String) : std::string();
+    g.dest = guide.destination.length > 0 ? std::string(guide.destination.UTF8String) : std::string();
+    g.remain_meters = static_cast<int>(guide.remainingMeters);
+    g.remain_seconds = static_cast<int>(guide.remainingSeconds);
+    g.source = guide.source.length > 0 ? std::string(guide.source.UTF8String) : std::string();
+    g.active = guide.active;
+    return _engine->link->send(agent::link::nav_guide_frame(g));
 }
 
 - (BOOL)sendTextToGlasses:(NSString*)text {

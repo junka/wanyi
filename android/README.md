@@ -1,11 +1,29 @@
 # Android 移植
 
-`android/` 把可移植的核心与主机 adapter 编成一个静态库 `wanyi_agent`，供 App 的 Kotlin/JNI 门面链接进 `libwanyi_agent.so`。**只有构建接线**：没有 JNI 门面、Gradle 工程或设备测试。JNI 层照 [`ios/AgentBridge/AGTAgent.h`](../ios/AgentBridge/AGTAgent.h) 的公开 API 写，两边共用同一套接口和同一个核心线程模型。
+`android/` 把可移植的核心与主机 adapter 编成一个静态库 `wanyi_agent`，供 App 的 Kotlin/JNI 门面链接进 `libwanyi_agent.so`。Gradle 工程（`./gradlew`）能构建出 APK 并装到真机上；运行时行为还没在设备上验证过（见「还没做的」）。JNI 层照 [`ios/AgentBridge/AGTAgent.h`](../ios/AgentBridge/AGTAgent.h) 的公开 API 写，两边共用同一套接口和同一个核心线程模型。
+
+## 环境
+
+需要 JDK 17、Android SDK（`platform-tools`、`platforms;android-34`）和 NDK 27.0.12077973。AGP 8.5 只能跑在 Gradle 8.x 上，而 Gradle 8.x 不能运行在 JDK 25 上，所以 `JAVA_HOME` 要指向 JDK 17。
+
+| | Linux | macOS（Intel / Apple Silicon） |
+| --- | --- | --- |
+| SDK | `$HOME/android-sdk` | `brew install --cask android-commandlinetools` → `/usr/local/share/android-commandlinetools`（或 Android Studio 的 `~/Library/Android/sdk`） |
+| JDK 17 | `/usr/lib/jvm/java-17-openjdk-amd64` | Temurin 17 tar.gz 解到 `~/.jdks/`（Intel 上 Homebrew 没有 `openjdk@17` 的 bottle） |
+| NDK 工具链目录 | `prebuilt/linux-x86_64` | `prebuilt/darwin-x86_64`（Apple Silicon 也是这个，通用二进制） |
+
+```sh
+sdkmanager "platform-tools" "platforms;android-34" "ndk;27.0.12077973"
+export ANDROID_HOME=/usr/local/share/android-commandlinetools      # 按上表
+export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973
+export JAVA_HOME=$HOME/.jdks/jdk-17.0.21.1+2/Contents/Home         # macOS；Linux 用 /usr/lib/jvm/...
+```
+
+脚本和 CMake 按主机自动选 `include/linux` / `include/darwin` 与 NDK 的 `prebuilt/<host>`。
 
 ## 构建
 
 ```sh
-export ANDROID_NDK_HOME=$HOME/Android/Sdk/ndk/27.0.12077973
 cmake --preset android            # 在 android/ 目录，或 -S android -B build-android
 cmake --build --preset android
 ```
@@ -35,17 +53,19 @@ cmake -S android -B build-android \
 三层，职责分开：
 
 ```text
-Kotlin: AgentSession（ViewModel，StateFlow）── 未编译验证（无 Gradle）
+Kotlin: AgentSession（ViewModel，StateFlow）── ./gradlew assembleDebug 编译通过
   │
 Java:  AgentEngine / NativeAgent / Configuration / SensorRules /
        PhoneNoticeDraft / PhoneSensorsProvider / PhoneLookupProvider
        ── javac 编译通过，-Xlint:all 无警告
   │  NativeAgent.nativeXxx(...)
 C++:   android/AgentBridge/wanyi_agent_jni.cpp
-       ── 主机 g++ 与 NDK arm64 均 -Werror 通过
+       ── 主机（JDK 的 jni.h）与 NDK arm64（NDK 的 jni.h）均 -Werror 通过
   │
 C++:   platform/android/android_agent.cpp（主机 ctest 覆盖）
 ```
+
+**两份 jni.h**：App 实际按 NDK sysroot 里的 `jni.h` 编译，它和桌面 JDK 的不完全一样（例如 `AttachCurrentThread` 在 NDK 里收 `JNIEnv**`，在 JDK 里收 `void**`）。所以 `app/CMakeLists.txt` 默认不找 JDK，直接用 NDK 的；`check_jni.sh` 的主机编译用 JDK 的、arm64 编译用 NDK 的，两边都要过。
 
 **签名由机器保证**：Java 侧的 `com_wanyi_agent_NativeAgent.h` 是 `javac -h` 生成的，原样提交；C++ 直接 include 它。两边签名不一致会**编译失败**，而不是运行时 `UnsatisfiedLinkError`。改 `NativeAgent.java` 后要重新生成：
 
@@ -56,7 +76,7 @@ javac -h android/AgentBridge -d /tmp/javac-out android/app/src/main/java/com/wan
 一个脚本会把这三步都跑一遍（编译 Java、比对头文件、编译 C++ 的主机版和 arm64 版并数符号）：
 
 ```sh
-ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.0.12077973 ./android/scripts/check_jni.sh
+./android/scripts/check_jni.sh      # 需要 ANDROID_NDK_HOME，否则跳过 arm64
 ```
 
 输出：
@@ -75,8 +95,8 @@ check_jni: OK
 cmake -S android/app -B build-android-app -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
-  -DJAVA_INCLUDE_DIR=/usr/lib/jvm/java-17-openjdk-amd64/include \
   -DWANYI_WITH_SQLITE=ON -DSQLITE3_AMALGAMATION=/path/sqlite3.c
+# jni.h 来自 NDK，不需要 JDK；要改用 JDK 的头文件才传 -DJAVA_INCLUDE_DIR=<jdk>/include
 cmake --build build-android-app
 # → libwanyi_agent.so（arm64-v8a，29 个 JNI 符号，仅依赖 libc/libm/libdl）
 ```
@@ -93,29 +113,50 @@ cmake --build build-android-app
 | `AgentSession.kt`（ViewModel） | ✅ 同上（AndroidX 以最小 stub 替代） |
 | Compose UI（`MainActivity`、`ui/` 四个界面） | ✅ 前端类型检查通过（真实 Compose 1.7 jar） |
 | `Composer`（字节规则） | ✅ 单元测试真实运行（`ComposerCheck`） |
-| **Compose 代码生成 / APK** | ✅ `gradle assembleDebug` 通过，产出 14 MB APK（arm64 + x86_64） |
+| **Compose 代码生成 / APK** | ✅ `./gradlew assembleDebug` 通过（Linux 与 macOS Intel），产出 14 MB APK（arm64 + x86_64） |
 | 真机 / 模拟器运行 | ❌ 未运行（见下） |
 
-整套 Gradle 构建（需要 JDK 17、Android SDK、NDK；Gradle 8.9）：
+整套 Gradle 构建（环境见上；Gradle 由 wrapper 固定为 8.9，带 SHA-256 校验）：
 
 ```sh
 cd android
-cat > local.properties <<EOF
-sdk.dir=$HOME/android-sdk
-cmake.dir=/usr
-EOF
-ANDROID_HOME=$HOME/android-sdk \
-ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.0.12077973 \
-JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
-gradle assembleDebug
+echo "sdk.dir=$ANDROID_HOME" > local.properties   # 不提交；cmake 不写时 AGP 从 PATH 找
+./gradlew assembleDebug
 # → app/build/outputs/apk/debug/app-debug.apk
 ```
 
-`gradle` 本身若下载不动（分发站点重定向到 github.com，本机 TLS 不可信），可用 git 配置里的 GitHub 代理：
+wrapper 若下载不动 Gradle（分发站点重定向到 github.com，本机 TLS 不可信），可以先经 GitHub 代理把 zip 取下来，放进 `~/.gradle/wrapper/dists/gradle-8.9-bin/<hash>/`，或把 `gradle/wrapper/gradle-wrapper.properties` 的 `distributionUrl` 临时指向本地文件：
 
 ```sh
 curl -L -o gradle.zip https://gh-proxy.org/https://github.com/gradle/gradle-distributions/releases/download/v8.9.0/gradle-8.9-bin.zip
 ```
+
+## 在真机上运行
+
+1. 手机：设置 → 关于手机 → 连点「版本号」7 次打开开发者选项；开发者选项里打开「USB 调试」（小米/OPPO/vivo 等还要打开「USB 安装」「USB 调试（安全设置）」）。
+2. USB 连上电脑，USB 模式选「文件传输」，手机弹出「允许 USB 调试吗？」时勾选「始终允许」并确定。
+3. 确认连上（状态必须是 `device`，`unauthorized` 说明手机上还没点允许）：
+
+   ```sh
+   adb devices -l
+   ```
+
+4. 构建、安装、启动：
+
+   ```sh
+   cd android
+   ./gradlew installDebug
+   adb shell am start -n com.wanyi.agent/.MainActivity
+   ```
+
+5. 看日志（`.so` 加载失败会是 `UnsatisfiedLinkError`，崩溃在 `AndroidRuntime`）：
+
+   ```sh
+   adb logcat -v color --pid=$(adb shell pidof com.wanyi.agent)
+   adb logcat -b crash          # 只看崩溃
+   ```
+
+无线调试（Android 11+）：开发者选项 →「无线调试」→「使用配对码配对设备」，然后 `adb pair <ip>:<配对端口>`、`adb connect <ip>:<连接端口>`，之后同上。
 
 三个更快的检查脚本各自独立，不需要 Gradle：
 

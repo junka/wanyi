@@ -206,6 +206,11 @@ typedef NS_ENUM(NSInteger, AGTRunBackdrop) {
     AGTRunBackdropMap,   // the route map, dimmed behind the numbers
 } NS_SWIFT_NAME(RunBackdrop);
 
+typedef NS_ENUM(NSInteger, AGTWorkoutSport) {
+    AGTWorkoutSportRun,   // pace (min/km) on the glasses
+    AGTWorkoutSportRide,  // speed (km/h) on the glasses
+} NS_SWIFT_NAME(WorkoutSport);
+
 // One workout update for the glasses' run screen (platform/link/workout_link.hpp).
 NS_SWIFT_NAME(WorkoutFrame)
 @interface AGTWorkoutFrame : NSObject
@@ -218,6 +223,22 @@ NS_SWIFT_NAME(WorkoutFrame)
 @property (nonatomic) NSInteger heartRateAge;  // seconds since that sample
 @property (nonatomic) NSInteger maxHeartRate;  // default 190
 @property (nonatomic) AGTRunBackdrop backdrop; // default map
+@property (nonatomic) AGTWorkoutSport sport;    // default run
+@end
+
+// Turn-by-turn from another maps app (platform/link/nav_link.hpp, nav_guide):
+// no route line, so the glasses show the turn card without a map.
+NS_SWIFT_NAME(NavGuide)
+@interface AGTNavGuide : NSObject
+// straight, left, right, slight_left, slight_right, u_turn, arrive
+@property (nonatomic, copy) NSString *turn;
+@property (nonatomic) NSInteger meters;         // to the next turn, -1 unknown
+@property (nonatomic, copy) NSString *street;
+@property (nonatomic, copy) NSString *destination;
+@property (nonatomic) NSInteger remainingMeters;   // -1 unknown
+@property (nonatomic) NSInteger remainingSeconds;  // -1 unknown
+@property (nonatomic, copy) NSString *source;   // the maps app, e.g. "amap"
+@property (nonatomic) BOOL active;              // NO ends guidance; default YES
 @end
 
 @class AGTAgent;
@@ -311,6 +332,8 @@ NS_SWIFT_NAME(Agent)
 // A workout update for the run screen (every few seconds while running).
 // NO when not connected.
 - (BOOL)sendWorkoutToGlasses:(AGTWorkoutFrame *)frame NS_SWIFT_NAME(sendWorkout(_:));
+// Turn-by-turn guidance (a guide with active NO ends it). NO when not connected.
+- (BOOL)sendNavGuideToGlasses:(AGTNavGuide *)guide NS_SWIFT_NAME(sendNavGuide(_:));
 // Pair with the code the glasses show (reconnects at once).
 - (void)pairGlassesWithCode:(NSString *)code NS_SWIFT_NAME(pairGlasses(code:));
 // Drop the pairing with the connected (or last seen) glasses.

@@ -127,6 +127,49 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_SHOW_TRACE, false)
         set(value) = prefs.edit().putBoolean(KEY_SHOW_TRACE, value).apply()
 
+    // Sensors: the shake trigger and the local rules that answer sensor
+    // events. Applied to the running agent at once, without a restart.
+    /** The composer shows hold-to-talk instead of the text box. */
+    var composerVoiceMode: Boolean
+        get() = prefs.getBoolean("composerVoiceMode", false)
+        set(value) = prefs.edit().putBoolean("composerVoiceMode", value).apply()
+
+    /** Listen for the wake phrase while the app is in front. */
+    var wakeWordEnabled: Boolean
+        get() = prefs.getBoolean("wakeWordEnabled", false)
+        set(value) = prefs.edit().putBoolean("wakeWordEnabled", value).apply()
+
+    var wakePhrase: String
+        get() = prefs.getString("wakePhrase", "你好万一") ?: "你好万一"
+        set(value) = prefs.edit().putString("wakePhrase", value).apply()
+
+    var wakeReply: String
+        get() = prefs.getString("wakeReply", "我在，请说") ?: "我在，请说"
+        set(value) = prefs.edit().putString("wakeReply", value).apply()
+
+    var shakeEnabled: Boolean
+        get() = prefs.getBoolean("shakeEnabled", true)
+        set(value) = prefs.edit().putBoolean("shakeEnabled", value).apply()
+
+    var gestureReply: String
+        get() = prefs.getString("gestureReply", "收到手势") ?: "收到手势"
+        set(value) = prefs.edit().putString("gestureReply", value).apply()
+
+    /** Empty alerts on every reading. */
+    var thresholdLimit: String
+        get() = prefs.getString("thresholdLimit", "") ?: ""
+        set(value) = prefs.edit().putString("thresholdLimit", value).apply()
+
+    var alertAbove: Boolean
+        get() = prefs.getBoolean("alertAbove", true)
+        set(value) = prefs.edit().putBoolean("alertAbove", value).apply()
+
+    fun sensorRules(): SensorRules = SensorRules()
+        .wakeReply(wakeReply)
+        .gestureReply(gestureReply)
+        .thresholdLimit(parseNumber(thresholdLimit) ?: Double.NaN)
+        .alertAbove(alertAbove)
+
     fun profile(providerId: String): ProviderProfile {
         val preset = ProviderPreset.find(providerId)
         val prefix = "profile.$providerId."
@@ -172,6 +215,8 @@ class AppSettings(context: Context) {
             .linkEnabled(linkEnabled)
             .linkHost(linkHost)
             .linkPort(linkPort)
+            // Pairing keys survive restarts, as on iOS (glasses-pairings).
+            .linkStatePath(context.filesDir.resolve("glasses-pairings").absolutePath)
     }
 
     private fun androidId(context: Context): String =
@@ -179,13 +224,17 @@ class AppSettings(context: Context) {
             context.contentResolver, android.provider.Settings.Secure.ANDROID_ID,
         ).orEmpty().ifEmpty { "unknown" }
 
-    private companion object {
-        const val KEY_PROVIDER = "providerId"
-        const val KEY_LINK_ENABLED = "linkEnabled"
-        const val KEY_LINK_HOST = "linkHost"
-        const val KEY_LINK_PORT = "linkPort"
-        const val KEY_CONFIRM_CLIPBOARD = "confirmClipboard"
-        const val KEY_MEMORY_TOOLS = "memoryTools"
-        const val KEY_SHOW_TRACE = "showTrace"
+    companion object {
+        /** A decimal reading or limit; accepts a comma as the decimal mark. */
+        fun parseNumber(text: String): Double? =
+            text.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() }
+
+        private const val KEY_PROVIDER = "providerId"
+        private const val KEY_LINK_ENABLED = "linkEnabled"
+        private const val KEY_LINK_HOST = "linkHost"
+        private const val KEY_LINK_PORT = "linkPort"
+        private const val KEY_CONFIRM_CLIPBOARD = "confirmClipboard"
+        private const val KEY_MEMORY_TOOLS = "memoryTools"
+        private const val KEY_SHOW_TRACE = "showTrace"
     }
 }

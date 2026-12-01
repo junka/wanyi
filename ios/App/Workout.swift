@@ -25,6 +25,10 @@ final class WorkoutStore: NSObject, ObservableObject {
         didSet { defaults.set(backdrop.rawValue, forKey: "runBackdrop"); sendNow() }
     }
     @Published var saveToHealth: Bool { didSet { defaults.set(saveToHealth, forKey: "runSaveHealth") } }
+    /// Run or ride: a ride shows speed (km/h) on the glasses instead of pace.
+    @Published var sport: WorkoutSport {
+        didSet { defaults.set(sport.rawValue, forKey: "runSport"); sendNow() }
+    }
 
     // The run.
     @Published private(set) var phase: Phase = .idle
@@ -73,6 +77,7 @@ final class WorkoutStore: NSObject, ObservableObject {
         backdrop = RunBackdrop(rawValue: saved.integer(forKey: "runBackdrop")) ?? .map
         if saved.object(forKey: "runBackdrop") == nil { backdrop = .map }
         saveToHealth = saved.object(forKey: "runSaveHealth") as? Bool ?? true
+        sport = WorkoutSport(rawValue: saved.integer(forKey: "runSport")) ?? .run
         if let id = saved.string(forKey: "runStrap") { wantStrap = UUID(uuidString: id) }
         strapName = saved.string(forKey: "runStrapName")
         super.init()
@@ -204,6 +209,7 @@ final class WorkoutStore: NSObject, ObservableObject {
         frame.heartRateAge = heartRateDate.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
         frame.maxHeartRate = maxHeartRate
         frame.backdrop = backdrop
+        frame.sport = sport
         _ = send?(frame)
         nextSend = Date().addingTimeInterval(5)
     }
@@ -451,6 +457,16 @@ extension WorkoutStore: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 }
 
+extension WorkoutSport {
+    var label: String {
+        switch self {
+        case .run: return "跑步"
+        case .ride: return "骑行"
+        @unknown default: return "跑步"
+        }
+    }
+}
+
 extension RunBackdrop {
     var label: String {
         switch self {
@@ -466,6 +482,12 @@ extension RunBackdrop {
 func paceText(_ seconds: Int) -> String {
     guard seconds > 0, seconds < 1800 else { return "--'--\"" }
     return String(format: "%d'%02d\"", seconds / 60, seconds % 60)
+}
+
+/// 11.5 (km/h) for 312 s/km.
+func speedText(_ seconds: Int) -> String {
+    guard seconds > 0, seconds < 1800 else { return "--" }
+    return String(format: "%.1f", 3600.0 / Double(seconds))
 }
 
 func clockText(_ seconds: Int) -> String {

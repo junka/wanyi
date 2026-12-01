@@ -89,7 +89,8 @@ HudCard run_card(const RunView& v, link::RunBackdrop backdrop, const NavView* na
         out.push_back(bg);
         char dist[32];
         if (nav->step_meters >= 1000) std::snprintf(dist, sizeof(dist), "%.1f km", nav->step_meters / 1000.0);
-        else std::snprintf(dist, sizeof(dist), "%d m", std::max(0, nav->step_meters));
+        else if (nav->step_meters >= 0) std::snprintf(dist, sizeof(dist), "%d m", nav->step_meters);
+        else std::snprintf(dist, sizeof(dist), "--");
         const int a = big ? 76 : 52;
         Widget arrow = make(WidgetType::arrow, x + 12, y + (big ? 14 : 11), a, a, palette::nav);
         arrow.value = static_cast<std::uint8_t>(nav->turn);
@@ -108,8 +109,10 @@ HudCard run_card(const RunView& v, link::RunBackdrop backdrop, const NavView* na
     out.push_back(band);
     const float bright = v.paused ? 0.55f : 1.0f;
     const int col = (kHudWidth - 40) / 3;
-    out.push_back(label(20, top + 56, col, link::pace_text(v.pace_s), 44, scale(palette::text, bright), true));
-    out.push_back(label(20, top + 82, col, "配速 /km", 16, palette::dim));
+    const bool ride = v.sport == link::WorkoutSport::ride;
+    out.push_back(label(20, top + 56, col, ride ? link::speed_text(v.pace_s) : link::pace_text(v.pace_s), 44,
+                        scale(palette::text, bright), true));
+    out.push_back(label(20, top + 82, col, ride ? "速度 km/h" : "配速 /km", 16, palette::dim));
     const int zone = v.hr_stale ? 0 : hr_zone(v.hr, v.max_hr);
     const Rgb hc = v.hr <= 0 || v.hr_stale ? palette::dim : scale(zone_color(zone), bright);
     const std::string hr = v.hr <= 0 || v.hr_stale ? "--" : std::to_string(v.hr);
@@ -136,7 +139,9 @@ HudCard run_card(const RunView& v, link::RunBackdrop backdrop, const NavView* na
     }
     std::string foot = clock_text(v.seconds);
     if (v.cadence > 0) foot += "  ·  步频 " + std::to_string(v.cadence);
-    if (v.avg_pace_s > 0) foot += "  ·  均配 " + link::pace_text(v.avg_pace_s);
+    if (v.avg_pace_s > 0) {
+        foot += ride ? "  ·  均速 " + link::speed_text(v.avg_pace_s) + " km/h" : "  ·  均配 " + link::pace_text(v.avg_pace_s);
+    }
     out.push_back(label(230, top + 112, kHudWidth - 40 - 230, foot, 18, palette::text, false, 2));
     if (v.paused) {
         Widget chip = make(WidgetType::rect, kHudWidth / 2 - 50, top - 40, 100, 32, palette::warn);
