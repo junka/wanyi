@@ -91,8 +91,10 @@ cmake --build build-android-app
 | `libwanyi_agent.so` | ✅ arm64 交叉编译，29 个符号，仅依赖 libc/libm/libdl |
 | `NotificationSource.kt`（通知监听） | ✅ 用独立 kotlinc 2.0.20 编译通过，无警告 |
 | `AgentSession.kt`（ViewModel） | ✅ 同上（AndroidX 以最小 stub 替代） |
-| **`MainActivity.kt`（Compose UI）** | ❌ 未编译：需要真实 Compose，无法用 stub 可信验证 |
-| **`build.gradle.kts` / Gradle 构建** | ❌ 未运行：Gradle 分发与 Google Maven 的 TLS 在本机不可用 |
+| Compose UI（`MainActivity`、`ui/` 四个界面） | ✅ 前端类型检查通过（真实 Compose 1.7 jar） |
+| `Composer`（字节规则） | ✅ 单元测试真实运行（`ComposerCheck`） |
+| **Compose 代码生成** | ❌ 需要 Compose 编译器插件，只在 Gradle 中可用 |
+| **Gradle 构建 / APK** | ❌ 未运行：Gradle 分发的重定向目标 github.com 在本机 TLS 不可信 |
 | 真机 / 模拟器运行 | ❌ 未运行 |
 
 两个脚本各自独立，不需要 Gradle：
@@ -100,7 +102,10 @@ cmake --build build-android-app
 ```sh
 ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.0.12077973 ./android/scripts/check_jni.sh
 ANDROID_SDK_ROOT=$HOME/android-sdk ./android/scripts/check_kotlin.sh
+ANDROID_SDK_ROOT=$HOME/android-sdk ./android/scripts/check_ui.sh
 ```
+
+`check_ui.sh` 从 Google Maven 取真实的 Compose/lifecycle/activity AAR（根目录返回 404，但 artifact URL 正常），解开 `classes.jar` 后用 kotlinc 做**前端类型检查**。它能抓出 UI 代码里的真实错误（未解析的 API、参数类型、重载歧义）；跑不了代码生成，因为 `@Composable` 需要 Compose 编译器插件，而插件只在非 embeddable 的 kotlinc 里能加载。
 
 `check_kotlin.sh` 从 Maven Central 拉一个独立的 Kotlin 编译器（约 60 MB，缓存在 `$KT_CACHE`），只检查不依赖 Compose 的两个 Kotlin 文件。这不是 `assembleDebug` 的替代，但能在没有 Gradle 的环境里抓出真实的 Kotlin 类型错误——它在开发过程中确实抓到了三个：`ChatMessage` 的位置参数与默认 `id` 冲突、`List<Pair>` 与 `List<String[]>` 不匹配、以及一处把 `arguments`（Kotlin 软关键字）用作变量名。
 

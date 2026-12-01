@@ -81,15 +81,25 @@ EOF
 "$JAVAC" -cp "/$KT_CACHE/kotlin-stdlib-2.0.20.jar:$ANDROID_JAR" -d "$WORK/stub-out" \
     $(find "$WORK/stub" -name '*.java') >/dev/null
 
-echo "check_kotlin: compiling AgentSession.kt and NotificationSource.kt"
+echo "check_kotlin: compiling the Kotlin sources (no Compose)"
 java -cp "$COMPILER_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
     -no-stdlib -no-reflect \
     -cp "$KT_CACHE/kotlin-stdlib-2.0.20.jar:$KT_CACHE/kotlinx-coroutines-core-jvm-1.6.4.jar:$WORK/java:$WORK/stub-out:$ANDROID_JAR" \
     -d "$WORK/kotlin" \
-    "$SRC/AgentSession.kt" "$SRC/NotificationSource.kt" 2>&1 \
+    "$SRC/AgentSession.kt" "$SRC/NotificationSource.kt" "$SRC/Composer.kt" "$SRC/AppSettings.kt" 2>&1 \
     | grep -v '^warning: unable to find' || true
 if [ ! -f "$WORK/kotlin/com/wanyi/agent/AgentSession.class" ]; then
     echo "check_kotlin: AgentSession.kt did not compile" >&2
     exit 1
 fi
-echo "check_kotlin: OK (MainActivity.kt needs real Compose; not covered)"
+
+echo "check_kotlin: running the composer checks"
+java -cp "$COMPILER_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+    -no-stdlib -no-reflect -cp "$KT_CACHE/kotlin-stdlib-2.0.20.jar" \
+    -d "$WORK/composer" \
+    "$SRC/Composer.kt" "$ROOT/android/app/src/test/java/com/wanyi/agent/ComposerCheck.kt" 2>&1 \
+    | grep -v '^warning: unable to find' || true
+java -cp "$WORK/composer:$KT_CACHE/kotlin-stdlib-2.0.20.jar" com.wanyi.agent.ComposerCheck \
+    || { echo "check_kotlin: composer checks failed" >&2; exit 1; }
+
+echo "check_kotlin: OK (MainActivity.kt and the Compose screens need real Compose; not covered)"

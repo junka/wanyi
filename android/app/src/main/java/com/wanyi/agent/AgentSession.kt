@@ -93,6 +93,9 @@ class AgentSession(
         created?.apply {
             setMainThreadPoster { work -> handler.post(work) }
             setListener(this@AgentSession)
+            // The notification listener is a separate OS component; hand it
+            // the engine so it can forward while the app is in the background.
+            NotificationSource.connect(this)
         }
         startEngine()
     }
@@ -176,6 +179,8 @@ class AgentSession(
     fun setPhoneLookup(provider: PhoneLookupProvider) = engine?.setPhoneLookup(provider)
 
     override fun onCleared() {
+        // The listener must stop using the engine before the handle is freed.
+        NotificationSource.connect(null)
         engine?.close()
         super.onCleared()
     }
