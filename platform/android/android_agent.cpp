@@ -781,14 +781,16 @@ bool AndroidAgent::start(std::string& error) {
     impl.tools.set_lookup(lookup_);
     impl.tools.set_sensors(sensors_);
 
-    const bool has_model = !config.api_key.empty() ||
-                           (!config.requires_api_key && !config.base_url.empty());
     std::uint32_t wait_timeout_ms = config.wait_timeout_ms;
 
     IInferenceEngine* inference = &impl.stub_inference;
     ITaskRouter* router = &impl.stub_router;
 
 #if WANYI_WITH_HTTP
+    // A key, or a keyless local server with a base URL: anything else runs
+    // the offline stub.
+    const bool has_model = !config.api_key.empty() ||
+                           (!config.requires_api_key && !config.base_url.empty());
     if (has_model) {
         const std::string boundaries =
             link::boundary_prompt(link::phone_capabilities());

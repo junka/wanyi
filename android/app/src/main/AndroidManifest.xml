@@ -29,10 +29,10 @@
         android:allowBackup="false"
         android:label="Agent"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+        android:theme="@style/Theme.WanyiAgent">
 
-        <!-- exported=false: another app never starts the agent directly. The
-             notification frame reaches it through NotificationSource. -->
+        <!-- Launcher activity. It is exported so the system can start it;
+             no other component is. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"

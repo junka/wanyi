@@ -235,7 +235,10 @@ private fun ChatPane(session: AgentSession) {
 
 @Composable
 private fun SettingsScaffold(session: AgentSession, onRestart: () -> Unit) {
-    val settings = remember { AppSettings(androidx.compose.ui.platform.LocalContext.current) }
+    // LocalContext.current is a @Composable read, so it has to happen here and
+    // not inside the remember lambda.
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settings = remember(context) { AppSettings(context) }
     SettingsScreen(settings = settings, onSave = {
         session.updateSensorRules(SensorRules())
         onRestart()

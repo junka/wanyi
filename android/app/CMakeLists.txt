@@ -21,9 +21,24 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(JAVA_INCLUDE_DIR "" CACHE PATH "JDK include directory holding jni.h")
 if(NOT JAVA_INCLUDE_DIR)
+    # Gradle passes the JDK include directory differently depending on AGP
+    # version; fall back to the JVM CMake itself is running under, then to
+    # JAVA_HOME. Failing here would be clearer than a missing jni.h later, so
+    # name every place we looked.
+    if(DEFINED ENV{JAVA_HOME} AND EXISTS "$ENV{JAVA_HOME}/include/jni.h")
+        set(JAVA_INCLUDE_DIR "$ENV{JAVA_HOME}/include")
+    else()
+        file(GLOB _jvms "/usr/lib/jvm/*/include/jni.h")
+        if(_jvms)
+            list(GET _jvms 0 _jni_h)
+            get_filename_component(JAVA_INCLUDE_DIR "${_jni_h}" DIRECTORY)
+        endif()
+    endif()
+endif()
+if(NOT JAVA_INCLUDE_DIR OR NOT EXISTS "${JAVA_INCLUDE_DIR}/jni.h")
     message(FATAL_ERROR
-        "JAVA_INCLUDE_DIR is empty. Point it at the JDK's include/ directory "
-        "(e.g. /usr/lib/jvm/java-17-openjdk-amd64/include).")
+        "Cannot find jni.h. Pass -DJAVA_INCLUDE_DIR=<jdk>/include, set "
+        "JAVA_HOME, or install a JDK under /usr/lib/jvm.")
 endif()
 
 # The portable library: same source list as the host build, with SQLite when an

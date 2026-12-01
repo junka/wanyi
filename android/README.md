@@ -93,11 +93,31 @@ cmake --build build-android-app
 | `AgentSession.kt`（ViewModel） | ✅ 同上（AndroidX 以最小 stub 替代） |
 | Compose UI（`MainActivity`、`ui/` 四个界面） | ✅ 前端类型检查通过（真实 Compose 1.7 jar） |
 | `Composer`（字节规则） | ✅ 单元测试真实运行（`ComposerCheck`） |
-| **Compose 代码生成** | ❌ 需要 Compose 编译器插件，只在 Gradle 中可用 |
-| **Gradle 构建 / APK** | ❌ 未运行：Gradle 分发的重定向目标 github.com 在本机 TLS 不可信 |
-| 真机 / 模拟器运行 | ❌ 未运行 |
+| **Compose 代码生成 / APK** | ✅ `gradle assembleDebug` 通过，产出 14 MB APK（arm64 + x86_64） |
+| 真机 / 模拟器运行 | ❌ 未运行（见下） |
 
-两个脚本各自独立，不需要 Gradle：
+整套 Gradle 构建（需要 JDK 17、Android SDK、NDK；Gradle 8.9）：
+
+```sh
+cd android
+cat > local.properties <<EOF
+sdk.dir=$HOME/android-sdk
+cmake.dir=/usr
+EOF
+ANDROID_HOME=$HOME/android-sdk \
+ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.0.12077973 \
+JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
+gradle assembleDebug
+# → app/build/outputs/apk/debug/app-debug.apk
+```
+
+`gradle` 本身若下载不动（分发站点重定向到 github.com，本机 TLS 不可信），可用 git 配置里的 GitHub 代理：
+
+```sh
+curl -L -o gradle.zip https://gh-proxy.org/https://github.com/gradle/gradle-distributions/releases/download/v8.9.0/gradle-8.9-bin.zip
+```
+
+三个更快的检查脚本各自独立，不需要 Gradle：
 
 ```sh
 ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.0.12077973 ./android/scripts/check_jni.sh
@@ -138,7 +158,7 @@ JNI 侧只需在 `NotificationListenerService` 的回调里把 `StatusBarNotific
 ```text
 Kotlin (Compose)  ──同一套回调──►  AgentSession（状态、消息列表）
   │  JNI（只有基础类型）
-JNI 门面（android/AgentBridge，未实现）      dispatch → 主线程 looper
+JNI 门面（android/AgentBridge）              dispatch → 主线程 looper
   │  C++ 接口
 AndroidAgent（platform/android，已实现并测试）
   └─ wanyi_agent（android/CMakeLists.txt）
@@ -174,7 +194,11 @@ ctest --test-dir build-strict -R "port_wiring|http_router|android_facade" --outp
 
 ## 还没做的
 
-- **JNI 门面和 Kotlin 侧的 `AgentSession`**：C++ 门面（`platform/android`）已完成并有主机测试；JNI 只是把 `Callbacks` 转成 Java 回调、把 `String`/`byte[]` 转成参数、`dispatch` 里 post 到主线程。
-- **`NotificationListenerService` 的 Android 外壳**：协议、映射（`platform/link/phone_notice`）和眼镜侧都已完成并有主机测试；还差 Android 的 `Service` 子类本身——在 `onNotificationPosted`/`onNotificationRemoved` 里读 `StatusBarNotification`，填 `PhoneNoticeDraft` 并调用 `post_notice`/`remove_notice`。这段是纯 SDK 代码，没有 SDK 无法在此验证。
-- Gradle 工程与 AAR 打包；`c++_shared` 需要随 APK 打包。
-- 设备上的集成测试：交叉编译、`.so` 加载、`NsdManager`、通知监听、后台定位/蓝牙。
+APK 能构建、能安装，但下面这些还没在设备或模拟器上跑过：
+
+- **运行时验证**：`.so` 加载、JNI 调用、Compose 渲染、通知监听授权流程、`NsdManager` 发现、后台定位/蓝牙。
+- **平台能力实现**：`PhoneSensorsProvider` / `PhoneLookupProvider`（定位、日历、联系人）还只是接口，没有 Android 实现；图片编码（`ImageEncoding.encode`）是占位，返回 null。
+- **语音**：`SpeechRecognizer` 输入、`TextToSpeech` 朗读、唤醒词都未接入。
+- **API Key 存储**：目前明文在 `SharedPreferences`，发布前必须换成 `EncryptedSharedPreferences`。
+- **libcurl 与 SQLite**：APK 目前用离线 Stub 后端、任务只留内存。要启用需交叉编译 libcurl 并 vendor SQLite amalgamation，见上面的「依赖」。
+- **发布签名**：只有 debug 构建，没有 release 签名配置与混淆规则。

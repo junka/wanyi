@@ -3,6 +3,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
@@ -21,6 +22,14 @@ android {
             // cross-compiles to; add armeabi-v7a once it is verified.
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
+        externalNativeBuild {
+            cmake {
+                // Static C++ runtime: the portable library is C++17 and the
+                // APK should not need libc++_shared.so. The app CMakeLists
+                // finds jni.h via JAVA_HOME or /usr/lib/jvm.
+                arguments += listOf("-DCMAKE_ANDROID_STL_TYPE=c++_static")
+            }
+        }
     }
 
     externalNativeBuild {
@@ -34,12 +43,10 @@ android {
         }
     }
 
+
     buildFeatures {
         compose = true
         buildConfig = true
-    }
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.14"
     }
 
     compileOptions {
