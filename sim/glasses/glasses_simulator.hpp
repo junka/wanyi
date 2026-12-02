@@ -244,6 +244,7 @@ private:
     PowerMeter power_;
     CameraPort camera_;
     IpcLinkPort ipc_port_;
+    std::string ipc_name_;  // "UART" or "共享内存" for the report
     SimTinyModel tiny_model_;
     std::unique_ptr<ITinyModel> custom_tiny_;
     std::unique_ptr<ISceneModel> custom_scene_;

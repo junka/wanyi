@@ -100,7 +100,26 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
     return true;
 }
 
+const char* ipc_transport_name(IpcTransport transport) noexcept {
+    return transport == IpcTransport::shared_memory ? "shm" : "uart";
+}
+
+bool parse_ipc_transport(const std::string& name, IpcTransport& transport) noexcept {
+    if (name == "uart") {
+        transport = IpcTransport::uart;
+        return true;
+    }
+    if (name == "shm" || name == "shared_memory" || name == "shared-memory") {
+        transport = IpcTransport::shared_memory;
+        return true;
+    }
+    return false;
+}
+
 std::unique_ptr<IIpcLink> make_ipc_link(const IpcConfig& config) {
+    if (config.transport == IpcTransport::shared_memory) {
+        return std::make_unique<SharedMemoryIpc>(config);
+    }
     return std::make_unique<IpcLink>(config);
 }
 
@@ -133,6 +152,51 @@ bool IpcLink::send(Core from, const IpcMessage& message, SimTime now) {
     ++frames_;
     bytes_ += static_cast<std::uint32_t>(size);
     return true;
+}
+
+bool SharedMemoryIpc::send(Core from, const IpcMessage& message, SimTime now) {
+    const Core to = from == Core::mcu ? Core::soc : Core::mcu;
+    Ring& r = ring(to);
+    // The ring's capacity is the consumer's queue depth; a full mailbox means
+    // the producer busy-waits on the ready flags and the frame is lost.
+    if (r.slots.size() >= config_.queue_depth) {
+        ++dropped_;
+        return false;
+    }
+    std::uint8_t buffer[kIpcMaxFrame];
+    const std::size_t size = encode_ipc(message, buffer, sizeof(buffer));
+    if (size == 0) {
+        ++dropped_;
+        return false;
+    }
+    // The producer's barrier: it serializes with the previous handoff in the
+    // same direction, but nothing goes on a wire.
+    const SimTime barrier_at = std::max(r.last_barrier, now);
+    r.last_barrier = barrier_at + config_.barrier_ms;
+    Slot slot;
+    slot.bytes.assign(buffer, buffer + size);
+    slot.ready = true;
+    slot.ready_at = r.last_barrier;
+    r.slots.push_back(std::move(slot));
+    ++frames_;
+    bytes_ += static_cast<std::uint32_t>(size);
+    return true;
+}
+
+bool SharedMemoryIpc::receive(Core to, SimTime now, IpcMessage& message) {
+    Ring& r = ring(to);
+    while (!r.slots.empty()) {
+        const Slot& front = r.slots.front();
+        if (!front.ready || front.ready_at > now) return false;
+        // The consumer reads the bytes the producer's barrier published; a
+        // shared-memory frame is copied out, not parsed off a wire, so there
+        // is no CRC to fail (the frames are still encoded the same way).
+        const bool ok = decode_ipc(front.bytes.data(), front.bytes.size(), message);
+        r.slots.pop_front();
+        if (ok) return true;
+        // A frame the consumer could not parse is still gone from the ring.
+    }
+    return false;
 }
 
 bool IpcLink::receive(Core to, SimTime now, IpcMessage& message) {

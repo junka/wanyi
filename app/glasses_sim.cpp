@@ -105,6 +105,7 @@ struct Options {
     std::string imu;  // 6-axis IMU simulation (JSON, docs/imu.md)
     std::string sensors;  // other sensor plug-ins (JSON, docs/sensors.md)
     std::string panel;    // the micro-display part (JSON, docs/hud-ui.md)
+    std::string ipc = "uart";  // uart | shm (docs/glasses-sim.md)
     std::string phone_sim;  // an in-process phone with JSON sensors (docs/phone-context.md)
     std::string notify_rules;  // ANCS notification filter rules (docs/phone-notify.md)
     std::string scenario;
@@ -158,6 +159,7 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--imu" && v) o.imu = argv[++i];
         else if (a == "--sensors" && v) o.sensors = argv[++i];
         else if (a == "--panel" && v) o.panel = argv[++i];
+        else if (a == "--ipc" && v) o.ipc = argv[++i];
         else if (a == "--phone-sim" && v) o.phone_sim = argv[++i];
         else if (a == "--notify-rules" && v) o.notify_rules = argv[++i];
         else if (a == "--soc-vlm-tps" && v) o.soc_vlm_tps = std::atof(argv[++i]);
@@ -592,6 +594,10 @@ int main(int argc, char** argv) {
     config.camera.soc_fps = o.soc_fps;
     config.soc.prefer_phone = o.prefer_phone;
     config.soc.vlm_watch = o.soc_vlm_watch;
+    if (!parse_ipc_transport(o.ipc, config.ipc.transport)) {
+        std::cerr << "--ipc takes uart or shm\n";
+        return 2;
+    }
 
     // The MCU's tiny model: a real detector on the pixels, or annotations.
     std::unique_ptr<ITinyModel> tiny;

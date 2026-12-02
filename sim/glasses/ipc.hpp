@@ -49,10 +49,24 @@ bool decode_ipc(const std::uint8_t* data, std::size_t size, IpcMessage& message)
 
 enum class Core : std::uint8_t { mcu, soc };
 
+// How the two cores are wired. The design's parts (STM32N6 + AR1 Gen 1) are
+// separate chips, so UART/SPI is the only physically possible transport;
+// shared_memory models a mailbox in RAM for a design whose MCU is a core on
+// the same die (an always-on island), or to compare the two in the
+// simulator. The frame format and the MCU-side code are identical either
+// way (docs/glasses-sim.md).
+enum class IpcTransport : std::uint8_t { uart, shared_memory };
+const char* ipc_transport_name(IpcTransport transport) noexcept;  // "uart", "shm"
+bool parse_ipc_transport(const std::string& name, IpcTransport& transport) noexcept;
+
 struct IpcConfig {
+    IpcTransport transport = IpcTransport::uart;
     std::uint32_t baud = 3000000;  // 3 Mbit/s UART.
     SimTime latency_ms = 1;
     std::size_t queue_depth = 8;   // Frames per direction.
+    // Shared memory: one cache-line handoff per frame (a memory barrier on
+    // the producer, then the consumer sees it); no wire serialization.
+    SimTime barrier_ms = 0;
 };
 
 // The link's interface: the nodes talk to this, so the transport is a
@@ -108,8 +122,47 @@ private:
 };
 
 // Builds the simulator's link from config: the simulated UART by default,
-// another IIpcLink implementation on a real port.
+// the shared-memory mailbox when config.transport says so (docs/glasses-sim.md).
 std::unique_ptr<IIpcLink> make_ipc_link(const IpcConfig& config);
+
+// The cores on one die share a mailbox: a ring of frame slots in RAM, each
+// with a ready flag the consumer clears. No wire time and no bit errors
+// (crc_errors stays 0); the handoff costs one cache-line barrier per frame
+// (barrier_ms, 0 on a coherent bus). Frames keep the same encoding, so the
+// MCU side is the code it always was.
+class SharedMemoryIpc final : public IIpcLink {
+public:
+    explicit SharedMemoryIpc(IpcConfig config = {}) : config_(config) {}
+
+    bool send(Core from, const IpcMessage& message, SimTime now) override;
+    bool receive(Core to, SimTime now, IpcMessage& message) override;
+
+    std::uint32_t frames() const override { return frames_; }
+    std::uint32_t bytes() const override { return bytes_; }
+    std::uint32_t dropped() const override { return dropped_; }
+    std::uint32_t crc_errors() const override { return 0; }
+    // The barrier is the only cost the mailbox has; exposed for tests.
+    SimTime barrier_ms() const { return config_.barrier_ms; }
+
+private:
+    struct Slot {
+        bool ready = false;
+        SimTime ready_at = 0;  // the consumer's barrier
+        std::vector<std::uint8_t> bytes;
+    };
+    struct Ring {
+        std::deque<Slot> slots;
+        SimTime last_barrier = 0;
+    };
+    Ring& ring(Core to) { return to == Core::mcu ? to_mcu_ : to_soc_; }
+
+    IpcConfig config_;
+    Ring to_mcu_;
+    Ring to_soc_;
+    std::uint32_t frames_ = 0;
+    std::uint32_t bytes_ = 0;
+    std::uint32_t dropped_ = 0;
+};
 
 // A stable handle the nodes hold while the transport behind it is swapped:
 // the simulator owns one, so set_ipc_link() can replace the real link

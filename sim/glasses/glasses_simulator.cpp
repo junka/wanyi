@@ -39,6 +39,7 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
       power_(config_.power),
       camera_(make_camera(config_.camera)),
       ipc_port_(make_ipc_link(config_.ipc)),
+      ipc_name_(config_.ipc.transport == IpcTransport::shared_memory ? "共享内存" : "UART"),
       tiny_model_(config_.seed, config_.tiny_model),
       scene_model_(config_.scene_model_ms),
       local_llm_(config_.local_llm_ms),
@@ -933,7 +934,7 @@ std::string GlassesSimulator::report() const {
         "  Agent：SoC 中模型 %u，手机 %u，云端 %u，离线 %u（SoC 模型 NPU %.1f s，CPU %.2f s）\n"
         "%s"
         "%s"
-        "  核间：%u 帧 / %u 字节，CRC 错误 %u，丢弃 %u\n"
+        "  核间（%s）：%u 帧 / %u 字节，CRC 错误 %u，丢弃 %u\n"
         "%s"
         "%s"
         "  功耗：%s",
@@ -945,7 +946,7 @@ std::string GlassesSimulator::report() const {
         tiers.count(Escalation::cloud), tiers.count(Escalation::automatic),
         static_cast<double>(tiers.npu_ms()) / 1000.0, static_cast<double>(tiers.cpu_ms()) / 1000.0,
         local_line, sensor_line().c_str(),
-        ipc_port_.frames(), ipc_port_.bytes(), ipc_port_.crc_errors(), ipc_port_.dropped(),
+        ipc_name_.c_str(), ipc_port_.frames(), ipc_port_.bytes(), ipc_port_.crc_errors(), ipc_port_.dropped(),
         notify_report().c_str(), panel_report().c_str(), power_.report(now_).c_str());
     return text;
 }

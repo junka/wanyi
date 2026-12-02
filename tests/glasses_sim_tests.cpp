@@ -144,6 +144,27 @@ bool test_ipc() {
     }
     ok = expect(received == 1 && link.crc_errors() == 1,
                 "a corrupted frame on the wire is dropped, the next one arrives") && ok;
+
+    // The same frames over the two transports: the mailbox has no wire time
+    // and no bit errors, the UART pays both. make_ipc_link picks by config.
+    IpcConfig uart;
+    IpcConfig shm;
+    shm.transport = IpcTransport::shared_memory;
+    shm.barrier_ms = 0;
+    std::unique_ptr<IIpcLink> a = make_ipc_link(uart);
+    std::unique_ptr<IIpcLink> b = make_ipc_link(shm);
+    const auto delivery_time = [&](IIpcLink& link) -> SimTime {
+        link.send(Core::mcu, message, 0);
+        for (SimTime t = 0; t <= 5; ++t) {
+            if (link.receive(Core::soc, t, got)) return t;
+        }
+        return ~SimTime{0};
+    };
+    const SimTime over_uart = delivery_time(*a);
+    const SimTime over_shm = delivery_time(*b);
+    ok = expect(over_uart >= 1 && over_shm == 0 && over_shm < over_uart,
+                "the shared-memory mailbox delivers at once; the UART serializes") && ok;
+    ok = expect(b->crc_errors() == 0, "a mailbox frame cannot be corrupted on a wire") && ok;
     return ok;
 }
 
