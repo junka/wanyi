@@ -29,8 +29,8 @@ void apply_mcu_profile(GlassesConfig& config, McuProfile profile, int nn_size) {
 }
 
 GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, LogSink log,
-                                   std::unique_ptr<ITinyModel> tiny,
-                                   std::unique_ptr<ISceneModel> scene)
+                                   std::shared_ptr<ITinyModel> tiny,
+                                   std::shared_ptr<ISceneModel> scene)
     : config_(config),
       log_(std::move(log)),
       display_(log_),
@@ -157,6 +157,24 @@ void GlassesSimulator::set_imu(ImuScript script) {
     McuNode* mcu = mcu_.get();
     source->set_verdict([mcu] { return mcu->motion(); });
     mcu_->sensors().add(std::move(source));
+}
+
+void GlassesSimulator::set_app_network(std::shared_ptr<const AppNetwork> network) {
+    app_network_ = std::move(network);
+    soc_->set_app_network(app_network_.get());
+}
+
+void GlassesSimulator::set_navigation(NavigationReplay replay) {
+    // The routes stay available for an app to start navigation with
+    // ("导航到外婆家"); fixes and guides are applied by time. nav_replay_ is a
+    // member, so the pointer the SoC holds stays valid for the whole run.
+    nav_replay_ = std::move(replay);
+    next_nav_event_ = 0;
+    soc_->set_phone_routes(&nav_replay_.routes());
+    if (log_) {
+        log_(now_, "导航", "会话导航：" + std::to_string(nav_replay_.events().size()) + " 条事件，" +
+                               std::to_string(nav_replay_.routes().size()) + " 条路线");
+    }
 }
 
 ImuSimulator* GlassesSimulator::imu() const {
@@ -287,6 +305,33 @@ void GlassesSimulator::phone_nav() {
     next_fix_ = now_ + kFixMs;
     // Over the link this is a nav_fix frame (nav_link.hpp) the SoC passes on.
     mcu_->nav_fix(route_position(mcu_->nav_route(), phone_walked_m_));
+}
+
+// A session's navigation (navigation_replay.hpp): a route once, then fixes
+// and guides, the same path a connected phone's frames take.
+void GlassesSimulator::replay_navigation() {
+    const std::vector<NavEvent>& events = nav_replay_.events();
+    while (next_nav_event_ < events.size() && events[next_nav_event_].t <= now_) {
+        const NavEvent& e = events[next_nav_event_++];
+        switch (e.kind) {
+            case NavEvent::Kind::route:
+                // The route is offered to apps (phone_route); it only starts
+                // guidance at this time when the session means it to, marked
+                // by a "start":true field. Without one the user's own command
+                // ("导航到外婆家") starts navigation with this route.
+                if (e.start) {
+                    mcu_->start_nav(route_from_msg(e.route));
+                    if (log_) log_(now_, "导航", "开始导航到 " + e.route.dest);
+                }
+                break;
+            case NavEvent::Kind::fix:
+                mcu_->nav_fix(MapPoint{e.fix.at.x, e.fix.at.y});
+                break;
+            case NavEvent::Kind::guide:
+                mcu_->nav_guide(e.guide);
+                break;
+        }
+    }
 }
 
 bool GlassesSimulator::phone_workout(const std::string& command) {
@@ -698,6 +743,7 @@ void GlassesSimulator::step(SimTime t) {
         refresh_home();
     }
     phone_nav();
+    replay_navigation();
     phone_run();
     refresh_panel();
     camera_.tick(now_);

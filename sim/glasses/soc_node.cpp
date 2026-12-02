@@ -1,6 +1,7 @@
 #include "soc_node.hpp"
 
 #include "actions.hpp"
+#include "hud_map.hpp"
 #include "imu.hpp"
 #include "scene_taxonomy.hpp"
 #include "link_rpc.hpp"
@@ -351,6 +352,22 @@ void SocNode::show_card(HudLayer layer, HudCard card) {
 
 void SocNode::clear_card(HudLayer layer) {
     if (display_ != nullptr) display_->clear_card(layer);
+}
+
+std::string SocNode::lookup_app(const std::string& url) const {
+    if (app_network_v_ == nullptr) return {};
+    const AppExchange* e = app_network_v_->lookup(url, now_);
+    return e == nullptr ? std::string() : e->body;
+}
+
+bool SocNode::phone_route(const std::string& dest, NavRoute& out) const {
+    if (phone_routes_ == nullptr || dest.empty()) return false;
+    for (const link::NavRouteMsg& msg : *phone_routes_) {
+        if (msg.dest != dest) continue;
+        out = route_from_msg(msg);
+        return true;
+    }
+    return false;
 }
 
 void SocNode::start_navigation(const NavRoute& route) {

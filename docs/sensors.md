@@ -21,11 +21,10 @@
 - **生命周期**：MCU 域在佩戴时每毫秒 tick；SoC 域只在 SoC 清醒时 tick（休眠时不读，读数会停在最后一次）。
 - **新增一种类型**：在 `sensors.cpp` 的 `kKinds` 加一行、实现一个 `SensorSource`、在 `make_sensor()` 加一个分支；模拟器其余部分不用改。
 
-配置和示例见 `sim/scenarios/sensors_plugins.json`（MCU 镜腿温度、SoC 片内温度）与 `sim/scenarios/sensor_commands.txt`：
+配置和示例见 `sim/tools/make_session.sh` 生成的 `sensors.tar` 里的 `sensors.json`（MCU 镜腿温度、SoC 片内温度）与场景脚本：
 
 ```bash
-./build-strict/wanyi_glasses_sim --sensors sim/scenarios/sensors_plugins.json \
-    --scenario sim/scenarios/sensor_commands.txt --fast
+./build-strict/wanyi_glasses_sim --session sim/sessions/sensors.tar --fast
 ```
 
 报告里多一行 `传感器：MCU 镜腿温度 38.0 °C；SoC SoC 温度 55.0 °C`，网页查看器与 SDL 窗口各有一行插件传感器读数。
@@ -91,7 +90,7 @@
 - **头部动作的合成方式**：
   - 转头：绕 y 轴的半个正弦波，峰值 2.5 rad/s；
   - 注视：头部静止，重力按俯仰角倾向 −z。
-- **完整示例**：`sim/scenarios/sensors_day.json`，内容是步行、餐厅里低头看菜单、骑行时左后方喇叭，最后摘下后掉落。
+- **完整示例**：`sim/sessions/sensors.tar`（`sim/tools/make_session.sh … sensors` 生成），步行、餐厅里低头看菜单、骑行时左后方喇叭，最后摘下后掉落。
 
 **场景脚本命令**：
 

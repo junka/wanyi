@@ -9,14 +9,20 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 dir="${1:-$root/sim/media/pov}"
 sim="${2:-$root/build-strict/wanyi_glasses_sim}"
 models="$root/sim/models"
+# Each clip goes into its own session bundle (make_session.sh: the wearer
+# taps every 15 s, the clip replaces the synthesized video).
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 echo "| 片段 | MCU 触发 SoC | 其中靠视觉 | SoC 清醒 | 平均功耗 | 读到的文字（节选） |"
 echo "| --- | --- | --- | --- | --- | --- |"
 for clip in "$dir"/*.mp4; do
     name=$(basename "$clip" .mp4)
     ignore=""
     [ -f "$dir/$name.ocr_ignore" ] && ignore="--ocr-ignore $(cat "$dir/$name.ocr_ignore")"
+    bundle="$work/$name.tar"
+    SESSION_VIDEO="$clip" "$root/sim/tools/make_session.sh" "$bundle" pov_taps >/dev/null
     # shellcheck disable=SC2086
-    log=$("$sim" --video "$clip" --once --scenario "$root/sim/scenarios/pov_taps.txt" --mcu n6 \
+    log=$("$sim" --session "$bundle" --once --mcu n6 \
         --mcu-model "$models/st_yoloxn_d033_w025_192.onnx" \
         --soc-model "$models/st_yoloxn_d100_w025_480.onnx" --ocr-dir "$models" $ignore \
         --fast --until 76 2>&1)

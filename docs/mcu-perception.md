@@ -78,12 +78,12 @@ ST 资料里的 ISP 通路在数据手册中归在相机接口（DCMIPP）一章
 brew install onnxruntime                      # Linux：发行版包或官方预编译包
 sim/tools/fetch_models.sh --accept-st-license --ocr
 sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4
-./build-strict/wanyi_glasses_sim --video /tmp/glasses_demo.mp4 --once \
-  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+SESSION_VIDEO=/tmp/glasses_demo.mp4 sim/tools/make_session.sh sim/sessions/real_vision.tar pov_taps
+./build-strict/wanyi_glasses_sim --session sim/sessions/real_vision.tar --once --mcu n6 \
   --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
   --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models --window
 # 只用人体模型：
-./build-strict/wanyi_glasses_sim --video street.mp4 --mcu n6 \
+./build-strict/wanyi_glasses_sim --session sim/sessions/real_vision.tar --mcu n6 \
   --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
   --soc-model sim/models/st_yoloxn_d033_w025_256.onnx --window
 ```
@@ -101,7 +101,7 @@ sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4
   - SoC 只采用置信度 ≥ 0.85 的行，避免把读错的字交给翻译。
 - **应用**：轻触（“看一看”）时，画面里有文字就读出来；是外文就请 Agent 翻译，中模型答不了，于是交给手机或云端。没有文字时，描述画面。
 - **手势**：暂未接入。Model Zoo 里的手部关键点模型只有 TFLite 格式，还需要先做手掌检测；ONNX Runtime 跑不了 TFLite，要么转换格式，要么接入 TFLite 运行时。
-- **验证**（`sim/tools/make_demo_video.sh` 生成视频，`sim/scenarios/real_vision.txt` 里只有佩戴者的动作）：
+- **验证**（`sim/tools/make_demo_video.sh` 生成视频，`make_session.sh` 打包成 `real_vision.tar`，场景脚本里只有佩戴者的动作）：
   - 街景：SoC 描述“前方有 9 辆汽车、4 个人、2 个红绿灯、1 辆公交车”；
   - 霓虹招牌：OCR 读出“BOULEVARD”，送去翻译。手写体的“Hotel”读成了“Hetee”（置信度 0.84），被 0.85 的门槛挡掉；
   - 双核把关：MCU 的 192 人体模型在霓虹招牌上误检出“人”（75%），连续两帧后唤醒了 SoC；SoC 用 480 模型复核，判定没有人，熟人提醒不打扰用户。MCU 判断要宽、SoC 复核要严，这次正好体现了出来；

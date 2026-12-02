@@ -1,0 +1,4 @@
+# Session bundles are generated (sim/tools/make_session.sh), not committed:
+# a recorded camera clip makes them tens of megabytes.
+*
+!.gitignore

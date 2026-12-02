@@ -3,6 +3,7 @@
 #include "jpeg.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -39,9 +41,64 @@ bool send_all(int fd, const char* data, std::size_t size) {
 
 bool send_all(int fd, const std::string& text) { return send_all(fd, text.data(), text.size()); }
 
+// Every socket the viewer and its connections own is close-on-exec, so a
+// child process (ffmpeg for the camera's video, llama-server) never inherits
+// them and keeps the viewer's port bound after the simulator exits.
+void close_on_exec(int fd) {
+    const int flags = ::fcntl(fd, F_GETFD);
+    if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+// True once the peer closed its end: a stream connection that produced no
+// data for a while still has to notice a page that went away.
+bool peer_closed(int fd) {
+    char byte = 0;
+    const ssize_t n = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+// True when objects/arrays/strings balance. A status snapshot is assembled by
+// hand in the app (fixed buffers, optional sections), and one missing or
+// extra brace silently blanks the whole page, so it is checked before it is
+// published: a malformed snapshot is dropped and reported instead.
+bool json_balanced(const std::string& text) {
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (char c : text) {
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (c) {
+            case '"': in_string = true; break;
+            case '{':
+            case '[': ++depth; break;
+            case '}':
+            case ']':
+                if (--depth < 0) return false;
+                break;
+            default: break;
+        }
+    }
+    return depth == 0 && !in_string;
+}
+
 }  // namespace
 
 struct Viewer::State {
+    // Pictures kept for readers to fall back on; beyond this the oldest go
+    // and a slow reader is skipped forward to a keyframe.
+    static constexpr std::size_t kMaxVideoQueue = 120;
+
     std::mutex mutex;
     std::condition_variable changed;
     std::atomic<bool> stopping{false};
@@ -55,6 +112,14 @@ struct Viewer::State {
         std::string jpeg;
     };
     std::map<std::string, Stream> streams;
+    struct AccessUnit {
+        std::uint64_t seq = 0;
+        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+        bool key = false;
+    };
+    std::deque<AccessUnit> video;
+    std::uint64_t video_seq = 0;
+    std::atomic<int> video_readers{0};
     std::deque<std::pair<std::uint64_t, std::string>> events;  // (seq, json)
     std::uint64_t event_seq = 0;
     std::string state_json;
@@ -63,8 +128,85 @@ struct Viewer::State {
 
     void serve(int fd);
     void stream_frames(int fd, const std::string& name);
+    void stream_video(int fd);
     void stream_events(int fd);
 };
+
+void Viewer::State::stream_video(int fd) {
+    // Counted while connected: the app skips encoding when nobody reads it.
+    ++video_readers;
+    struct Leave {
+        std::atomic<int>& n;
+        ~Leave() { --n; }
+    } leave{video_readers};
+    // No length: the body runs until the connection closes, and the page
+    // reads it as one continuous Annex-B stream.
+    if (!send_all(fd, "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\n"
+                      "Content-Type: video/h264\r\n\r\n")) {
+        return;
+    }
+    std::uint64_t next = 0;
+    bool waiting_for_key = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        // Start at the newest keyframe the queue holds; a page that connects
+        // between keyframes waits for the next one instead of receiving
+        // undecodable pictures from the middle of a GOP.
+        next = video_seq + 1;
+        waiting_for_key = true;
+        for (auto it = video.rbegin(); it != video.rend(); ++it) {
+            if (it->key) {
+                next = it->seq;
+                waiting_for_key = false;
+                break;
+            }
+        }
+    }
+    while (!stopping) {
+        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait_for(lock, std::chrono::milliseconds(500), [&] {
+                return stopping || video_seq >= next;
+            });
+            if (stopping) {
+                return;
+            }
+            if (video.empty() || video_seq < next) {
+                // Nothing new for this reader: also notice a page that closed
+                // between frames, so the app stops encoding for it.
+                lock.unlock();
+                if (peer_closed(fd)) return;
+                continue;
+            }
+            if (next < video.front().seq) {
+                // Fell behind: resume at the newest keyframe in the queue.
+                next = video.front().seq;
+                waiting_for_key = true;
+                for (const AccessUnit& au : video) {
+                    if (au.key) next = au.seq;
+                    waiting_for_key = !au.key;
+                }
+            }
+            if (waiting_for_key) {
+                if (!video[static_cast<std::size_t>(next - video.front().seq)].key) {
+                    ++next;
+                    continue;
+                }
+                waiting_for_key = false;
+            }
+            const std::size_t index = static_cast<std::size_t>(next - video.front().seq);
+            if (index < video.size()) {
+                bytes = video[index].bytes;
+                ++next;
+            }
+        }
+        if (bytes != nullptr &&
+            !send_all(fd, reinterpret_cast<const char*>(bytes->data()), bytes->size())) {
+            return;
+        }
+    }
+}
 
 void Viewer::State::stream_frames(int fd, const std::string& name) {
     if (!send_all(fd, "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\n"
@@ -188,7 +330,12 @@ void Viewer::State::serve(int fd) {
         return;
     }
     if (method == "GET" && path.compare(0, 8, "/stream/") == 0) {
-        stream_frames(fd, path.substr(8));
+        const std::string name = path.substr(8);
+        if (name == "camera.h264") {
+            stream_video(fd);
+        } else {
+            stream_frames(fd, name);
+        }
         return;
     }
     if (method == "GET" && path == "/events") {
@@ -231,6 +378,7 @@ bool Viewer::start(std::uint16_t port, std::string& error) {
         error = std::string("socket: ") + std::strerror(errno);
         return false;
     }
+    close_on_exec(s.listen_fd);
     int one = 1;
     setsockopt(s.listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -263,6 +411,7 @@ bool Viewer::start(std::uint16_t port, std::string& error) {
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
             (void)on;
+            close_on_exec(fd);
             {
                 std::lock_guard<std::mutex> lock(shared->mutex);
                 shared->clients.insert(fd);
@@ -314,6 +463,27 @@ void Viewer::publish_frame(const std::string& stream, std::string jpeg) {
     state_->changed.notify_all();
 }
 
+void Viewer::publish_video(std::vector<std::uint8_t> annexb, bool key) {
+    if (annexb.empty()) return;
+    if (state_->video_readers <= 0) {
+        return;  // no page is watching: nothing to keep
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        State::AccessUnit au;
+        au.seq = ++state_->video_seq;
+        au.bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(annexb));
+        au.key = key;
+        state_->video.push_back(std::move(au));
+        while (state_->video.size() > State::kMaxVideoQueue) {
+            state_->video.pop_front();
+        }
+    }
+    state_->changed.notify_all();
+}
+
+bool Viewer::video_wanted() const { return state_->video_readers > 0; }
+
 void Viewer::publish_event(const std::string& json) {
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
@@ -326,6 +496,14 @@ void Viewer::publish_event(const std::string& json) {
 }
 
 void Viewer::publish_state(const std::string& json) {
+    if (!json_balanced(json)) {
+        // Keep the last good snapshot: a broken one would blank the page.
+        static std::atomic<int> reported{0};
+        if (reported++ == 0) {
+            std::fprintf(stderr, "查看器：状态 JSON 括号不平衡，已丢弃（%zu 字节）\n", json.size());
+        }
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->state_json = json;

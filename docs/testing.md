@@ -169,57 +169,57 @@ pkill -f wanyi_soc_sim; pkill -f "sleep 100000"
 ctest --test-dir build -R glasses_sim --output-on-failure
 
 # 快速回放示例场景，看逐级处理过程和最后的报告
-./build/wanyi_glasses_sim --scenario sim/scenarios/day_walk.txt --fast
+./build/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --fast
+sim/tools/make_session.sh sim/sessions/nanjing_walk.tar   # 先生成示例包（见 docs/session-bundle.md）
 
 # 换种子看漏检/误检的影响
-./build/wanyi_glasses_sim --scenario sim/scenarios/day_walk.txt --fast --seed 3
+./build/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --fast --seed 3
 
 # 交互模式
 ./build/wanyi_glasses_sim
 
 # 视频输入 + 浏览器查看器（Release 构建画面更流畅）
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=1280x720:rate=30" -t 60 -pix_fmt yuv420p /tmp/demo.mp4
-./build-strict/wanyi_glasses_sim --video /tmp/demo.mp4 --scenario sim/scenarios/day_walk.txt --view --open
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --view --open
 
 # 给页面截图（Chrome DevTools 协议；headless --screenshot 等不到实时页面）
 node sim/tools/screenshot.mjs http://127.0.0.1:8090/ /tmp/view.png 3000
 
 # 原生窗口（需要 SDL3：brew install sdl3 sdl3_ttf），在第 6.4 秒和第 27.3 秒自动截图
-./build-strict/wanyi_glasses_sim --video /tmp/demo.mp4 --scenario sim/scenarios/day_walk.txt \
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar \
   --window --until 28 --shot 6.4:/tmp/person.jpg --shot 27.3:/tmp/hazard.jpg
 
 # MCU 用真实模型（ONNX Runtime + ST model zoo，见 docs/mcu-perception.md）
 brew install onnxruntime && cmake --preset strict && cmake --build --preset strict
 sim/tools/fetch_models.sh --accept-st-license --ocr
 sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4
-./build-strict/wanyi_glasses_sim --video /tmp/glasses_demo.mp4 --once \
-  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+# SESSION_VIDEO 用录制的片段替换包里的合成画面
+SESSION_VIDEO=/tmp/glasses_demo.mp4 sim/tools/make_session.sh sim/sessions/real_vision.tar pov_taps
+./build-strict/wanyi_glasses_sim --session sim/sessions/real_vision.tar --once --mcu n6 \
   --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
   --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models --fast --until 34
 # 第一视角素材批量评估（docs/pov-datasets.md）
 sim/tools/fetch_pov_clips.sh && sim/tools/eval_pov.sh
 # SoC 本地图文模型（InternVL3.5-1B，llama.cpp，2k 上下文；docs/soc-llm.md 7.5–7.6）
 brew install llama.cpp && sim/tools/fetch_models.sh --internvl
-./build-strict/wanyi_glasses_sim --video sim/media/pov/walk_nanjing_road.mp4 --once \
-  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+./build-strict/wanyi_glasses_sim --session sim/sessions/real_vision.tar --once --mcu n6 \
   --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
   --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models \
   --soc-vlm --fast --until 70        # 模拟器自己启动并关闭 llama-server
 # 交互：同样的参数去掉 --fast --until，加 --window；退出后 pgrep llama-server 应为空
 # IMU 仿真（docs/imu.md）：整段通勤（静止 → 步行 → 骑行 → 乘车 → 步行 → 跌倒）
 printf '80s end\n' > /tmp/idle80.txt
-./build-strict/wanyi_glasses_sim --scenario /tmp/idle80.txt --imu sim/scenarios/imu_commute.json --fast --until 80
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --fast --until 80
 # 佩戴、声音、陀螺仪（docs/sensors.md）：步行 → 餐厅低头看菜单 → 骑行遇喇叭 → 摘下后掉落
 printf '70s end\n' > /tmp/idle70.txt
-./build-strict/wanyi_glasses_sim --scenario /tmp/idle70.txt --imu sim/scenarios/sensors_day.json --fast --until 70
+./build-strict/wanyi_glasses_sim --session sim/sessions/sensors.tar --fast --until 30
 # 手机通知经 ANCS 到眼镜（docs/phone-notify.md）：过滤、来电持续提醒、限流、免打扰
 # BlueZ ANCS 后端：在 Linux 容器里编译，对着模拟 BlueZ 跑一遍（需要 Docker）
 sim/tools/test_bluez_ancs.sh
-./build/wanyi_glasses_sim --scenario sim/scenarios/phone_notices.txt --notify-rules sim/scenarios/notify_rules.json --fast
+./build/wanyi_glasses_sim --session sim/sessions/hud_apps.tar --fast   # 包内自带通知与 notify_rules
 # 仿真手机（docs/phone-context.md）：眼镜委托的问题带上场景，手机按场景附加地点 / 运动
 printf '22s tap\n+3s say 为什么这里这么吵\n+20s say 我现在往哪个方向走\n+8s end\n' > /tmp/phone.txt
-./build-strict/wanyi_glasses_sim --scenario /tmp/phone.txt --imu sim/scenarios/sensors_day.json \
-  --phone-sim sim/scenarios/phone_day.json --fast --until 55 | grep 手机
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --fast --until 55 | grep 手机
 # 二维码解码（扫码支付动作）：brew install zxing-cpp 后重新配置；测试 test_pay_flow 会生成二维码帧，
 #   验证“轻触显示 → 再轻触交给手机 → 超时重来”
 # 报告里看 “SoC 中模型 N … （SoC 模型 NPU x s，CPU y s）”；每次请求一行“图文模型[任务]：提示…复用 KV…ViT…”
@@ -232,7 +232,7 @@ GLASSES_TEST_IMAGE=/path/to/people.jpg GLASSES_TEST_SIGN=/path/to/sign.jpg \
 ffplay http://127.0.0.1:8090/stream/mcu
 
 # 与真机互联：复杂问题交给手机 Agent（手机需解锁）
-./build/wanyi_glasses_sim --phone --pair-code 246802 --scenario sim/scenarios/day_walk.txt
+./build/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --phone --pair-code 246802
 xcrun devicectl device process launch --terminate-existing --device $DEVICE_ID $BUNDLE_ID \
   -- -linkEnabled YES -linkHost "" -linkPairCode 246802
 ```

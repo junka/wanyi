@@ -6,6 +6,7 @@
 #include <cstring>
 #include "glasses_simulator.hpp"
 #include "imu.hpp"
+#include "mini_json.hpp"
 #include "scene_taxonomy.hpp"
 
 namespace agent::glasses {
@@ -151,10 +152,12 @@ public:
 // Carries out a decided action; shared by the tap and voice entry points.
 // --- ordering from a table code ----------------------------------------------
 
-// The menu behind a table code. On a product the phone fetches it from the
-// ordering service; the simulator uses a fixed menu named after the shop.
-MenuView demo_menu(const std::string& code) {
-    MenuView v;
+// The menu behind a table code, from the phone's recorded traffic
+// (network.jsonl, app_network.hpp): on a product the phone fetches it from
+// the ordering service; here the session supplies the answer. Without one
+// the app says so — there is no built-in menu any more.
+bool menu_from_phone(const std::string& code, SocContext& ctx, MenuView& v) {
+    v = MenuView{};
     std::size_t start = code.find("://");
     start = start == std::string::npos ? 0 : start + 3;
     const std::size_t end = code.find_first_of("?/", start);
@@ -162,9 +165,24 @@ MenuView demo_menu(const std::string& code) {
     if (v.shop.empty() || v.shop.find('.') != std::string::npos) v.shop = "本店";
     const std::size_t t = code.find("table=");
     if (t != std::string::npos) v.table = code.substr(t + 6, code.find('&', t) - (t + 6)) + " 号桌";
-    v.items = {{"茶香鸡", 48}, {"西湖醋鱼", 68}, {"东坡肉", 58}, {"麻婆豆腐", 22},
-               {"蒜蓉西兰花", 26}, {"酸梅汤", 12}, {"米饭", 3}};
-    return v;
+    //   {"shop":"外婆家","table":"12 号桌","items":[["茶香鸡",48],["米饭",3]]}
+    const std::string body = ctx.lookup_app(code);
+    if (body.empty()) return false;
+    claude::json::Value root;
+    std::string why;
+    if (!claude::json::parse(body, root, why)) return false;
+    if (const claude::json::Value* shop = root.get("shop")) v.shop = shop->str();
+    if (const claude::json::Value* table = root.get("table")) v.table = table->str();
+    const claude::json::Value* items = root.get("items");
+    if (items == nullptr || items->kind != claude::json::Value::Kind::array) return false;
+    for (const claude::json::Value& e : items->array) {
+        if (e.kind != claude::json::Value::Kind::array || e.array.size() < 2) continue;
+        const int price = e.array[1].kind == claude::json::Value::Kind::number
+                              ? static_cast<int>(e.array[1].number)
+                              : 0;
+        v.items.push_back({e.array[0].str(), price});
+    }
+    return !v.items.empty();  // an empty menu is no menu
 }
 
 void show_menu(PendingAction& p, SocContext& ctx) {
@@ -364,13 +382,21 @@ void run_action(const ActionDecision& d, PendingAction& pending, SocContext& ctx
             ctx.keep_awake(PendingAction::kWindowMs);
             return;
         }
-        case GlassesAction::order_menu:
+        case GlassesAction::order_menu: {
+            MenuView view;
+            if (!menu_from_phone(d.payload, ctx, view)) {
+                // No recorded answer for this code: say so, do not invent one.
+                ctx.show("这台手机上还没有这家店的菜单");
+                ctx.speak("找不到这家店的菜单");
+                return;
+            }
             pending.menu = PendingAction::Menu{};
             pending.menu.active = true;
-            pending.menu.view = demo_menu(d.payload);
+            pending.menu.view = std::move(view);
             show_menu(pending, ctx);
             ctx.speak("已打开" + pending.menu.view.shop + "的菜单，前后滑动选菜，轻触加一份，说下单");
             return;
+        }
         case GlassesAction::translate:
             // The answer will follow the sign it translates.
             if (d.anchored) ctx.anchor_next_ask(d.anchor_x, d.anchor_y);
@@ -475,11 +501,18 @@ public:
         if (run_voice(said, ctx)) return;
         const std::string dest = nav_destination(said);
         if (!dest.empty()) {
-            // On a product the phone's maps app computes the walking route.
-            const NavRoute route = demo_route(dest);
+            // On a product the phone's maps app computes the walking route;
+            // the session supplies it (navigation.jsonl, phone_route). Without
+            // one there is no route to follow, so say so.
+            NavRoute route;
+            if (!ctx.phone_route(dest, route)) {
+                ctx.show("手机上没有到" + dest + "的路线");
+                ctx.speak("手机上找不到到" + dest + "的路线");
+                return;
+            }
             ctx.start_navigation(route);
             ctx.speak("开始导航到" + dest + "，全程" + std::to_string(route.total_meters()) + "米，先沿" +
-                      route.steps.front().street + "直行");
+                      (route.steps.empty() ? std::string("前方") : route.steps.front().street) + "直行");
             return;
         }
         if (scene != nullptr) {

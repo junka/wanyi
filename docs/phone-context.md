@@ -85,7 +85,7 @@ InferenceRequest                                             PhoneContextEngine�
 用眼镜模拟器连接真机（[testing.md](testing.md) 第 3 节）：
 
 ```bash
-./build-strict/wanyi_glasses_sim --phone --pair-code 246802 --imu sim/scenarios/sensors_day.json --scenario …
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --phone --pair-code 246802
 xcrun devicectl device process launch --console --terminate-existing --device $DEVICE_ID $BUNDLE_ID \
   -- -linkEnabled YES -linkHost "" -linkPairCode 246802
 ```
@@ -105,8 +105,7 @@ xcrun devicectl device process launch --console --terminate-existing --device $D
 ## 4. 模拟器：仿真手机
 
 ```bash
-./build-strict/wanyi_glasses_sim --imu sim/scenarios/sensors_day.json \
-  --phone-sim sim/scenarios/phone_day.json --scenario … [--cloud openai …]
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar [--cloud openai …]   # 包内自带 phone.json
 ```
 
 `--phone-sim` 在进程内放一部手机：

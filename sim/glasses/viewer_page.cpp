@@ -55,6 +55,11 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; pa
 .tap { position: relative; background: #000; border-radius: 8px; overflow: hidden; line-height: 0; aspect-ratio: 4 / 3; }
 .tap img { width: 100%; height: 100%; object-fit: contain; }
 .tap img.pixel { image-rendering: pixelated; }
+/* The H.264 page: the camera draws into this canvas; the taps and the MCU
+   thumbnail are derived from it in the browser, not streamed separately. */
+#camCanvas { width: 100%; display: block; background: #000; }
+.tap canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+.tap canvas.pixel { image-rendering: pixelated; }
 .boxes { position: absolute; inset: 0; pointer-events: none; }
 .box { position: absolute; border: 2px solid #ffd84d; border-radius: 2px; box-shadow: 0 0 0 1px rgba(0,0,0,.5); }
 .box span { position: absolute; left: -2px; top: -18px; font: 11px/16px ui-monospace, Menlo, monospace;
@@ -114,6 +119,7 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
 <main>
   <div class="stack">
     <div class="view">
+      <canvas id="camCanvas" style="display:none"></canvas>
       <img id="camImg" alt="相机画面">
       <div class="boxes" id="camBoxes"></div>
       <span class="badge" id="camBadge">相机 30 fps</span>
@@ -239,11 +245,11 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
       <h2>两个核各自收到的画面（MIPI 分路）</h2>
       <div class="taps">
         <div>
-          <div class="tap" id="mcuTap"><img class="pixel" id="mcuImg" alt="MCU"><div class="boxes" id="mcuBoxes"></div></div>
+          <div class="tap" id="mcuTap"><img class="pixel" id="mcuImg" alt="MCU"><canvas class="pixel" id="mcuCanvas" style="display:none"></canvas><div class="boxes" id="mcuBoxes"></div></div>
           <div class="sub" id="mcuSub">MCU · 1 fps · 64×48 灰度</div>
         </div>
         <div>
-          <div class="tap"><img id="socImg" alt="SoC"><div class="shade" id="socShade">SoC 休眠 · CSI 关闭</div></div>
+          <div class="tap"><img id="socImg" alt="SoC"><canvas id="socCanvas" style="display:none"></canvas><div class="shade" id="socShade">SoC 休眠 · CSI 关闭</div></div>
           <div class="sub" id="socSub">SoC · 10 fps · 仅清醒时</div>
         </div>
       </div>
@@ -311,6 +317,21 @@ const hud = [];       // {text, src, t} (simulation ms)
 const oled = [];
 let simNow = 0;
 let speech = null;    // {text, t}
+let videoMode = 'jpeg';  // 'h264' once the camera decodes from the stream
+let videoFrames = 0;     // pictures decoded from the H.264 stream so far
+let mcuSquare = 0;       // N6 NN pipe: a square input; 0 = 64x48 luma
+
+// The camera view is an H.264 stream (Annex-B) decoded with WebCodecs: no
+// per-frame request, and the browser decodes on its own thread. The MCU and
+// SoC taps are copies of the same picture drawn into small canvases, so they
+// cost the server nothing. Without WebCodecs the page falls back to JPEG
+// polling at 15 fps, which is what it always did.
+const camCanvas = $('camCanvas');
+const camCtx = camCanvas.getContext('2d', { alpha: false });
+const socCanvas = $('socCanvas');
+const socCtx = socCanvas.getContext('2d', { alpha: false });
+const mcuCanvas = $('mcuCanvas');
+const mcuCtx = mcuCanvas.getContext('2d', { alpha: false });
 
 // Each view fetches the newest frame, then the next one after a pause.
 function feed(id, name, interval) {
@@ -320,9 +341,227 @@ function feed(id, name, interval) {
   img.onerror = () => setTimeout(next, 500);
   next();
 }
-feed('camImg', 'camera', 60);
-feed('mcuImg', 'mcu', 400);
-feed('socImg', 'soc', 90);
+
+// Copies the camera picture into the two taps: MCU at ~1 fps as a tiny
+// grayscale thumbnail, the SoC at ~10 fps while it is awake.
+let lastMcuDraw = 0, lastSocDraw = 0, socAwake = false;
+function deriveTaps(now) {
+  const w = camCanvas.width, h = camCanvas.height;
+  if (!w || !h) return;
+  if (now - lastMcuDraw >= 1000) {
+    lastMcuDraw = now;
+    const side = mcuSquare || 64;
+    const mh = mcuSquare ? side : 48;
+    if (mcuCanvas.width !== side || mcuCanvas.height !== mh) {
+      mcuCanvas.width = side; mcuCanvas.height = mh;
+      $('mcuTap').style.aspectRatio = side + ' / ' + mh;
+    }
+    mcuCtx.imageSmoothingEnabled = true;
+    mcuCtx.filter = 'grayscale(1)';
+    mcuCtx.drawImage(camCanvas, 0, 0, side, mh);
+    mcuCtx.filter = 'none';
+  }
+  if (socAwake && now - lastSocDraw >= 100) {
+    lastSocDraw = now;
+    if (socCanvas.width !== w || socCanvas.height !== h) {
+      socCanvas.width = w; socCanvas.height = h;
+    }
+    socCtx.drawImage(camCanvas, 0, 0, w, h);
+  }
+}
+
+// Finds the SPS in an Annex-B access unit and builds the WebCodecs codec
+// string from its profile/constraints/level, so any profile decodes.
+function codecFromSps(au) {
+  for (let i = 0; i + 4 < au.length; ++i) {
+    let len = 0;
+    if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1) len = 3;
+    else if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 0 && au[i + 3] === 1) len = 4;
+    else continue;
+    const nal = i + len;
+    if (nal + 4 > au.length || (au[nal] & 0x1f) !== 7) continue;
+    const hex = b => b.toString(16).padStart(2, '0');
+    return 'avc1.' + hex(au[nal + 1]) + hex(au[nal + 2]) + hex(au[nal + 3]);
+  }
+  return '';
+}
+
+// Starts reading the H.264 stream and decoding it. Resolves true once the
+// first picture is on the canvas (so the caller knows whether to fall back),
+// false when the browser cannot decode or the stream does not start in time.
+// The reader keeps running in the background after that.
+function startH264() {
+  const ready = {};
+  ready.promise = new Promise(resolve => { ready.resolve = resolve; });
+  if (typeof VideoDecoder === 'undefined') {
+    ready.resolve(false);
+    return ready.promise;
+  }
+  let first = true;
+  let timer = setTimeout(() => { if (first) ready.resolve(false); }, 2500);
+
+  (async () => {
+    let stream;
+    try {
+      const res = await fetch('/stream/camera.h264');
+      if (!res.ok || !res.body) return false;
+      stream = res.body;
+    } catch { return false; }
+
+    const reader = stream.getReader();
+    const queue = [];          // received bytes not yet parsed
+    let queuedBytes = 0;
+    let decoder = null;
+    let keySeen = false;
+    let dropped = 0;
+    let timestamp = 0;
+
+    const startCode = (b, i) => {
+      if (i + 3 > b.length || b[i] || b[i + 1]) return 0;
+      if (b[i + 2] === 1) return 3;
+      if (i + 4 <= b.length && b[i + 2] === 0 && b[i + 3] === 1) return 4;
+      return 0;
+    };
+    // Pulls out every complete access unit (a picture between two AUDs).
+    const takeUnits = buf => {
+      const units = [];
+      let start = -1, pos = 0;
+      for (;;) {
+        const len = startCode(buf, pos);
+        if (!len) { if (pos + 3 > buf.length) break; ++pos; continue; }
+        const nal = pos + len;
+        if (nal >= buf.length) break;
+        if ((buf[nal] & 0x1f) === 9) {         // access unit delimiter
+          if (start >= 0) units.push(buf.subarray(start, pos));
+          start = pos;
+        }
+        pos = nal + 1;
+      }
+      return { units, rest: start >= 0 ? buf.subarray(start) : new Uint8Array(0) };
+    };
+    const hasIdr = au => {
+      for (let i = 0; i + 4 < au.length;) {
+        const len = startCode(au, i);
+        if (!len) { ++i; continue; }
+        if ((au[i + len] & 0x1f) === 5) return true;
+        i += len + 1;
+      }
+      return false;
+    };
+
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        queue.push(value); queuedBytes += value.length;
+        if (queuedBytes < 2048) continue;      // parse in ~2 KB steps
+        const all = new Uint8Array(queuedBytes);
+        let off = 0;
+        for (const q of queue) { all.set(q, off); off += q.length; }
+        queue.length = 0; queuedBytes = 0;
+        const { units, rest } = takeUnits(all);
+        if (rest.length) { queue.push(rest); queuedBytes = rest.length; }
+        for (const au of units) {
+          const key = hasIdr(au);
+          const codec = codecFromSps(au) || 'avc1.42E01E';
+          if (decoder === null) {
+            decoder = new VideoDecoder({
+              output: frame => {
+                if (first) {
+                  // Size the canvas before the first draw, or it is clipped.
+                  first = false;
+                  clearTimeout(timer);
+                  camCanvas.width = frame.displayWidth;
+                  camCanvas.height = frame.displayHeight;
+                  showH264();
+                  ready.resolve(true);
+                }
+                camCtx.drawImage(frame, 0, 0);
+                frame.close();
+                videoFrames++;
+                deriveTaps(performance.now());
+              },
+              error: e => {
+                console.warn('H.264 解码出错，改用 JPEG', e);
+                if (first) { first = false; clearTimeout(timer); ready.resolve(false); }
+                fallBackToJpeg();
+              },
+            });
+            decoder.configure({ codec, avc: { format: 'annexb' }, optimizeForLatency: true });
+          }
+          if (decoder.state !== 'configured') continue;
+          // A decoder that cannot keep up is reset, not grown: skip to the
+          // next keyframe instead of accumulating latency.
+          if (decoder.decodeQueueSize > 8) {
+            if (++dropped > 3) {
+              try {
+                decoder.reset();
+                decoder.configure({ codec, avc: { format: 'annexb' }, optimizeForLatency: true });
+              } catch {}
+              dropped = 0;
+              keySeen = false;
+            }
+          }
+          if (!keySeen) { if (!key) continue; keySeen = true; }
+          decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: timestamp++, data: au }));
+        }
+      }
+    } catch (e) {
+      console.warn('H.264 流中断', e);
+      if (first) { first = false; clearTimeout(timer); ready.resolve(false); }
+      fallBackToJpeg();
+    }
+    return true;
+  })().then(ok => {
+    if (!ok) { clearTimeout(timer); first = false; ready.resolve(false); }
+  });
+  return ready.promise;
+}
+
+// The taps (MCU and SoC) are this same picture sampled in the browser, so
+// they can only be shown once H.264 is decoding.
+let jpegFeedsOn = false, switched = false;
+function showH264() {
+  if (switched) return;
+  switched = true;
+  videoMode = 'h264';
+  camCanvas.style.display = 'block';
+  $('camImg').style.display = 'none';
+  $('mcuImg').style.display = 'none';
+  $('socImg').style.display = 'none';
+  $('mcuCanvas').style.display = 'block';
+  $('socCanvas').style.display = 'block';
+  // The SoC tap is a full copy of the picture, so size it now: the shade
+  // covers it until the SoC wakes.
+  if (socCanvas.width !== camCanvas.width || socCanvas.height !== camCanvas.height) {
+    socCanvas.width = camCanvas.width;
+    socCanvas.height = camCanvas.height;
+  }
+}
+function fallBackToJpeg() {
+  if (switched) { switched = false; }
+  videoMode = 'jpeg';
+  camCanvas.style.display = 'none';
+  $('camImg').style.display = 'block';
+  $('mcuCanvas').style.display = 'none';
+  $('socCanvas').style.display = 'none';
+  $('mcuImg').style.display = '';
+  $('socImg').style.display = '';
+  if (!jpegFeedsOn) {
+    jpegFeedsOn = true;
+    feed('camImg', 'camera', 60);
+    feed('mcuImg', 'mcu', 400);
+    feed('socImg', 'soc', 90);
+  }
+}
+
+// Which transport the page is actually using, for the badge.
+function startCamera() {
+  startH264().then(ok => {
+    if (!ok) fallBackToJpeg();
+  });
+}
+startCamera();
 
 function cmd(line) { fetch('/cmd', { method: 'POST', body: line }); }
 function sayIt() { const v = $('say').value.trim(); if (v) { cmd(v); $('say').value = ''; } }
@@ -354,7 +593,6 @@ $('mcuImg').addEventListener('load', () => {
   $('mcuTap').style.aspectRatio = img.naturalWidth + ' / ' + img.naturalHeight;
   img.classList.toggle('pixel', img.naturalWidth < 100);
 });
-
 // The glasses keep a line up for a few seconds of simulation time.
 function renderHud() {
   const box = $('hudLines');
@@ -642,9 +880,19 @@ function status(s) {
   $('hours').textContent = s.battery_h > 0 ? s.battery_h.toFixed(1) + ' h' : '–';
   $('socShade').style.display = s.soc === 'active' ? 'none' : 'flex';
   $('socShade').textContent = s.soc === 'booting' ? 'SoC 启动中…' : 'SoC ' + (socNames[s.soc] || s.soc) + ' · CSI 关闭';
-  $('camBadge').textContent = '相机 ' + s.fps + ' fps · ' + s.source;
-  $('mcuSub').textContent = 'MCU · ' + s.mcu_fps + ' fps · ' + s.mcu_input + ' · 已收 ' + s.mcu_frames + ' 帧';
-  $('socSub').textContent = 'SoC · ' + s.soc_fps + ' fps · 仅清醒时 · 已收 ' + s.soc_frames + ' 帧';
+  socAwake = s.soc === 'active';
+  const square = /^(\d+)² RGB$/.exec(s.mcu_input || '');
+  if (square) mcuSquare = Number(square[1]);
+  if (videoMode === 'h264') {
+    // The taps are the same picture this page is showing, sampled here.
+    $('camBadge').textContent = '相机 ' + s.fps + ' fps · ' + s.source + ' · H.264 ' + videoFrames + ' 帧';
+    $('mcuSub').textContent = 'MCU · ' + s.mcu_fps + ' fps · ' + s.mcu_input + '（画面采样）';
+    $('socSub').textContent = 'SoC · ' + s.soc_fps + ' fps · 仅清醒时（画面采样）';
+  } else {
+    $('camBadge').textContent = '相机 ' + s.fps + ' fps · ' + s.source;
+    $('mcuSub').textContent = 'MCU · ' + s.mcu_fps + ' fps · ' + s.mcu_input + ' · 已收 ' + s.mcu_frames + ' 帧';
+    $('socSub').textContent = 'SoC · ' + s.soc_fps + ' fps · 仅清醒时 · 已收 ' + s.soc_frames + ' 帧';
+  }
   const icons = [];
   if (s.listening) icons.push('🎙 聆听');
   if (s.soc === 'active') icons.push('● SoC');
@@ -689,7 +937,17 @@ function status(s) {
 
 const es = new EventSource('/events');
 es.onmessage = m => {
-  const e = JSON.parse(m.data);
+  let e;
+  try {
+    e = JSON.parse(m.data);
+  } catch (err) {
+    // One malformed event must not stop the page: log it once and go on.
+    if (!window.__badEvent) {
+      window.__badEvent = true;
+      console.error('事件 JSON 解析失败（其余事件照常）', err, m.data.slice(0, 200));
+    }
+    return;
+  }
   if (e.type === 'status') status(e);
   else if (e.type === 'det') { det = e; renderBoxes(); }
   else if (e.type === 'hud') {

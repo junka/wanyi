@@ -4,6 +4,7 @@
 // are stub engines with an on/off switch.
 
 #include "actions.hpp"
+#include "app_network.hpp"
 #include "frame_source.hpp"
 #include "glasses_simulator.hpp"
 #include "hud_caption.hpp"
@@ -13,14 +14,18 @@
 #include "imu.hpp"
 #include "jpeg.hpp"
 #include "linux_adapters.hpp"
+#include "location_replay.hpp"
 #include "mini_json.hpp"
 #include "llama_server.hpp"
+#include "navigation_replay.hpp"
 #include "ocr.hpp"
 #include "person_detector.hpp"
 #include "sample_apps.hpp"
 #include "scene_taxonomy.hpp"
 #include "sensors.hpp"
+#include "session_bundle.hpp"
 #include "viewer.hpp"
+#include "video_encoder.hpp"
 #include "vlm_prompts.hpp"
 
 #include <arpa/inet.h>
@@ -399,6 +404,203 @@ bool test_camera_taps() {
     return ok;
 }
 
+// The H.264 splitter: pictures are cut at access unit delimiters, a picture
+// without SPS/PPS gets the ones cached from earlier, and one frame is held
+// until the next delimiter (so nothing is emitted truncated).
+// The session bundle: a tar with a manifest and inputs is read whole; a path
+// that escapes it or a manifest naming a missing member is refused.
+bool test_session_bundle() {
+    // tar header helpers: a ustar member with an octal size.
+    const auto member = [](const std::string& name, const std::string& body) {
+        std::string out(512, '\0');
+        std::memcpy(out.data(), name.data(), std::min<std::size_t>(name.size(), 100));
+        char size[12];
+        std::snprintf(size, sizeof(size), "%011o", static_cast<unsigned>(body.size()));
+        std::memcpy(out.data() + 124, size, 11);
+        out[156] = '0';
+        // Checksum: spaces, then the sum, written as six octal digits.
+        std::memset(out.data() + 148, ' ', 8);
+        unsigned sum = 0;
+        for (unsigned char c : out) sum += c;
+        char chk[8];
+        std::snprintf(chk, sizeof(chk), "%06o", sum);
+        std::memcpy(out.data() + 148, chk, 6);
+        const std::size_t padded = (body.size() + 511) / 512 * 512;
+        out += body;
+        out.resize(512 + padded, '\0');
+        return out;
+    };
+    const std::string manifest =
+        "{\"version\":1,\"name\":\"t\",\"duration_s\":12,\"video\":\"camera.h264\","
+        "\"location\":\"location.jsonl\"}";
+    std::string tar = member("manifest.json", manifest) +
+                      member("camera.h264", std::string("\x00\x00\x00\x01\x67", 5)) +
+                      member("location.jsonl", "{\"t\":0,\"lat\":1,\"lon\":2}\n");
+    tar += std::string(1024, '\0');  // end of archive
+
+    SessionBundle bundle;
+    std::string error;
+    bool ok = expect(parse_session_tar(tar, bundle, error), "a session tar parses");
+    ok = expect(bundle.manifest.name == "t" && bundle.manifest.duration_s == 12.0, "the manifest is read") && ok;
+    ok = expect(bundle.has("camera.h264") && bundle.file("camera.h264")->size() == 5,
+                "members keep their bytes") && ok;
+
+    // A member path that escapes the archive is refused.
+    std::string evil = member("manifest.json", manifest) + member("../etc/passwd", "x") + std::string(1024, '\0');
+    SessionBundle refused;
+    ok = expect(!parse_session_tar(evil, refused, error) && error.find("escapes") != std::string::npos,
+                "a path escaping the archive is refused") &&
+         ok;
+
+    // A manifest naming a member that is not there is refused.
+    const std::string missing =
+        "{\"version\":1,\"video\":\"camera.h264\"}";
+    std::string incomplete = member("manifest.json", missing) + std::string(1024, '\0');
+    SessionBundle none;
+    ok = expect(!parse_session_tar(incomplete, none, error) && error.find("not in the archive") != std::string::npos,
+                "a manifest naming an absent member is refused") &&
+         ok;
+
+    // No manifest at all.
+    SessionBundle bare;
+    ok = expect(!parse_session_tar(member("a.txt", "x") + std::string(1024, '\0'), bare, error) &&
+                    error.find("manifest.json is missing") != std::string::npos,
+                "a tar without a manifest is refused") &&
+         ok;
+    return ok;
+}
+
+// The JSONL inputs: app network by URL and time, location timeline, and
+// navigation route + fixes.
+bool test_session_inputs() {
+    AppNetwork network;
+    std::string error;
+    bool ok = expect(network.parse_jsonl(
+                         "# comment\n"
+                         "{\"t\":0,\"url\":\"wanyi-menu://shop?table=1\",\"body\":{\"shop\":\"A\"}}\n"
+                         "{\"t\":10,\"url\":\"wanyi-menu://shop?table=1\",\"body\":{\"shop\":\"B\"}}\n"
+                         "{\"t\":0,\"url\":\"wanyi-order://shop\",\"body\":\"ok\"}\n",
+                         error),
+                     "network.jsonl parses");
+    ok = expect(network.lookup("wanyi-menu://shop?table=1", 5000) != nullptr &&
+                    network.lookup("wanyi-menu://shop?table=1", 5000)->body == "{\"shop\":\"A\"}",
+                "the exchange at or before now wins") &&
+         ok;
+    ok = expect(network.lookup("wanyi-menu://shop?table=1", 15000)->body == "{\"shop\":\"B\"}",
+                "a later exchange replaces the earlier one") &&
+         ok;
+    // A query string that differs still matches the same page.
+    ok = expect(network.lookup("wanyi-menu://shop?table=9", 0) != nullptr,
+                "the same URL without its query still matches") &&
+         ok;
+    ok = expect(network.lookup("wanyi-menu://other", 0) == nullptr, "an unknown URL is null") && ok;
+
+    LocationReplay location;
+    SimTime now = 0;
+    location.set_clock([&now] { return now; });
+    ok = expect(location.parse_jsonl(
+                    "{\"t\":0,\"lat\":31.2,\"lon\":121.4,\"place\":\"街\",\"speed_kmh\":4}\n"
+                    "{\"t\":10,\"place\":\"店\",\"speed_kmh\":0}\n",
+                    error),
+                "location.jsonl parses");
+    link::PhoneSnapshot snap;
+    now = 5000;
+    location.read(snap);
+    ok = expect(snap.has_location && snap.place == "街" && snap.speed_kmh == 4, "the first fix applies") && ok;
+    now = 20000;
+    location.read(snap);
+    ok = expect(snap.place == "店" && snap.speed_kmh == 0 && snap.latitude == 31.2,
+                "a later line changes only the fields it names") &&
+         ok;
+
+    NavigationReplay nav;
+    ok = expect(nav.parse_jsonl(
+                    "{\"t\":0,\"type\":\"route\",\"dest\":\"店\",\"steps\":[[\"straight\",0,\"A\"], "
+                    "[\"arrive\",50,\"店\"]],\"line\":[0,0,10,10,20,20]}\n"
+                    "{\"t\":5,\"type\":\"fix\",\"x\":5,\"y\":5,\"heading\":45,\"speed_kmh\":4}\n",
+                    error),
+                "navigation.jsonl parses");
+    ok = expect(nav.routes().size() == 1 && nav.routes()[0].dest == "店", "the route is kept for apps") && ok;
+    ok = expect(nav.events().size() == 2 && nav.events()[1].kind == NavEvent::Kind::fix,
+                "a fix is a timed event") &&
+         ok;
+
+    // GPX, the surveyor's own format.
+    LocationReplay gpx;
+    gpx.set_clock([&now] { return now; });
+    ok = expect(gpx.parse_gpx(
+                    "<?xml version=\"1.0\"?><gpx><trk><trkseg>"
+                    "<trkpt lat=\"31.0\" lon=\"121.0\"><time>2026-01-01T09:00:00Z</time></trkpt>"
+                    "<trkpt lat=\"31.1\" lon=\"121.1\"><time>2026-01-01T09:00:05Z</time></trkpt>"
+                    "</trkseg></trk></gpx>",
+                    error),
+                "a GPX track parses");
+    now = 6000;
+    gpx.read(snap);
+    ok = expect(snap.has_location && snap.latitude > 31.05, "GPX fixes replay from the track start") && ok;
+    return ok;
+}
+
+// The H.264 splitter: pictures are cut at access unit delimiters, and one
+// frame is held until the next delimiter (so nothing is emitted truncated).
+bool test_h264_access_units() {
+    std::vector<std::pair<std::vector<std::uint8_t>, bool>> units;
+    H264AccessUnits splitter([&](std::vector<std::uint8_t>&& au, bool key) {
+        units.emplace_back(std::move(au), key);
+    });
+    const std::vector<std::uint8_t> aud = {0, 0, 0, 1, 0x09, 0xf0};
+    const std::vector<std::uint8_t> sps = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1e};
+    const std::vector<std::uint8_t> pps = {0, 0, 0, 1, 0x68, 0xef, 0x3c};
+    const std::vector<std::uint8_t> idr = {0, 0, 0, 1, 0x65, 0x88, 0x84};
+    const std::vector<std::uint8_t> p = {0, 0, 0, 1, 0x41, 0x9a, 0x11};
+    const auto push = [&](const std::vector<std::uint8_t>& nal) {
+        splitter.push(nal.data(), nal.size());
+    };
+    push(aud);
+    push(sps);
+    push(pps);
+    push(idr);
+    bool ok = expect(units.empty(), "a picture waits for the next delimiter");
+    push(aud);
+    ok = expect(units.size() == 1, "the first picture is emitted at the delimiter") && ok;
+    if (!units.empty()) {
+        ok = expect(units[0].second, "the first picture is a keyframe") && ok;
+        ok = expect(units[0].first.size() == aud.size() + sps.size() + pps.size() + idr.size(),
+                    "the keyframe keeps the SPS/PPS the encoder sent") && ok;
+    }
+    // A delta picture without SPS/PPS must be passed through unchanged.
+    push(p);
+    push(aud);
+    ok = expect(units.size() == 2, "the delta picture follows") && ok;
+    if (units.size() == 2) {
+        const std::vector<std::uint8_t> expected = [] {
+            std::vector<std::uint8_t> v = {0, 0, 0, 1, 0x09, 0xf0};
+            v.insert(v.end(), {0, 0, 0, 1, 0x41, 0x9a, 0x11});
+            return v;
+        }();
+        ok = expect(!units[1].second && units[1].first == expected,
+                    "a delta picture is not a keyframe and is not touched") &&
+             ok;
+    }
+    // A keyframe that arrives without SPS/PPS gets the cached ones prepended
+    // (after the access unit delimiter that starts the picture).
+    push(idr);
+    push(aud);
+    ok = expect(units.size() == 3, "the second keyframe follows") && ok;
+    if (units.size() == 3) {
+        const std::vector<std::uint8_t>& au = units[2].first;
+        std::vector<std::uint8_t> expected = aud;
+        expected.insert(expected.end(), sps.begin(), sps.end());
+        expected.insert(expected.end(), pps.begin(), pps.end());
+        expected.insert(expected.end(), idr.begin(), idr.end());
+        ok = expect(units[2].second, "it is a keyframe") && ok;
+        ok = expect(au == expected, "the cached SPS/PPS make it self-contained") && ok;
+    }
+    splitter.finish();
+    ok = expect(units.size() == 3, "finish() emits nothing when no picture is open") && ok;
+    return ok;
+}
+
 bool test_jpeg() {
     std::vector<std::uint8_t> rgb;
     SyntheticSource source(97, 61);  // Not a multiple of 8.
@@ -534,6 +736,50 @@ bool test_viewer() {
     const std::string events = http(port, "GET /events HTTP/1.1\r\n\r\n");
     ok = expect(events.find("data: {\"type\":\"log\",\"text\":\"hi\"}") != std::string::npos,
                 "events arrive over SSE") && ok;
+
+    // A status snapshot with unbalanced braces is dropped, so one bad
+    // hand-assembled snapshot cannot blank the page.
+    viewer.publish_state("{\"type\":\"status\",\"t\":1}");
+    const std::string good = http(port, "GET /events HTTP/1.1\r\n\r\n");
+    ok = expect(good.find("\"t\":1") != std::string::npos, "a well-formed state is served") && ok;
+    viewer.publish_state("{\"type\":\"status\",\"t\":2");
+    const std::string still = http(port, "GET /events HTTP/1.1\r\n\r\n");
+    ok = expect(still.find("\"t\":1") != std::string::npos && still.find("\"t\":2") == std::string::npos,
+                "a malformed state is dropped, the last good one stays") &&
+         ok;
+    viewer.publish_state("{\"type\":\"status\",\"t\":3,\"s\":\"a}\"}");
+    const std::string braces_in_string = http(port, "GET /events HTTP/1.1\r\n\r\n");
+    ok = expect(braces_in_string.find("\"t\":3") != std::string::npos,
+                "a brace inside a string does not count") &&
+         ok;
+
+    // The camera's H.264 stream: everyone gets the newest keyframe first, then
+    // every access unit in order, and it is served only while asked for.
+    std::vector<std::uint8_t> idr = {0, 0, 0, 1, 0x65, 0x88, 0x84};
+    std::vector<std::uint8_t> p1 = {0, 0, 0, 1, 0x41, 0x9a, 0x11};
+    std::vector<std::uint8_t> p2 = {0, 0, 0, 1, 0x41, 0x9a, 0x12};
+    ok = expect(!viewer.video_wanted(), "video starts unrequested") && ok;
+    // Nobody reading: the pictures are not kept.
+    viewer.publish_video(idr, true);
+    viewer.publish_video(p1, false);
+    ok = expect(!viewer.video_wanted(), "publishing does not subscribe") && ok;
+    // A reader joins: it sees the stream header and the newest keyframe first.
+    std::thread reader([&] {
+        const std::string body = http(port, "GET /stream/camera.h264 HTTP/1.1\r\n\r\n");
+        ok = expect(body.find("video/h264") != std::string::npos, "the video stream has its type") && ok;
+    });
+    for (int i = 0; i < 100 && !viewer.video_wanted(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ok = expect(viewer.video_wanted(), "a reader subscribes") && ok;
+    viewer.publish_video(p1, false);
+    viewer.publish_video(p2, false);
+    reader.join();
+    // The server notices the closed connection on its next idle wakeup.
+    for (int i = 0; i < 100 && viewer.video_wanted(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ok = expect(!viewer.video_wanted(), "the reader leaving unsubscribes") && ok;
     viewer.stop();
     return ok;
 }
@@ -938,14 +1184,32 @@ struct SensorRig {
             });
         apps.install(*sim);
         sim->set_imu(ImuScript{});
+        // The app data a session would supply: the menu behind the table code
+        // and the route the phone's maps app computed. No built-in defaults.
+        auto network = std::make_unique<AppNetwork>();
+        std::string net_error;
+        network->parse_jsonl(
+            "{\"t\":0,\"url\":\"wanyi-menu://外婆家?table=12\",\"body\":{\"shop\":\"外婆家\","
+            "\"table\":\"12 号桌\",\"items\":[[\"茶香鸡\",48],[\"西湖醋鱼\",68],[\"东坡肉\",58],"
+            "[\"麻婆豆腐\",22],[\"蒜蓉西兰花\",26],[\"酸梅汤\",12],[\"米饭\",3]]}}\n",
+            net_error);
+        sim->set_app_network(std::move(network));
+        NavigationReplay nav;
+        nav.parse_jsonl(
+            "{\"t\":0,\"type\":\"route\",\"dest\":\"星巴克\","
+            "\"steps\":[[\"straight\",0,\"南京东路\"],[\"right\",120,\"河南中路\"],"
+            "[\"left\",90,\"福州路\"],[\"slight_right\",150,\"江西中路\"],[\"arrive\",60,\"星巴克\"]],"
+            "\"line\":[0,0,2,60,0,120,45,122,90,120,92,195,90,270,111,291,132.4,312.4],"
+            "\"pois\":[[\"星巴克\",132.4,312.4],[\"地铁 2 号线\",-30,100]]}\n",
+            net_error);
+        sim->set_navigation(std::move(nav));
         std::string error;
         sim->start(error);
     }
     void play(const char* script) {
         Scenario s;
         std::string error;
-        parse_scenario(script, s, error);
-        sim->play(s);
+        parse_scenario(script, s, error);        sim->play(s);
     }
     bool shown(const char* needle) const {
         for (const ShownLine& line : sim->display().lines()) {
@@ -1117,7 +1381,12 @@ bool test_hud_apps() {
     ok = expect(!rig.sim->mcu().navigating() && top() != "nav", "结束导航 stops it") && ok;
 
     bool arrived = false;
-    const NavRoute r = demo_route("外滩");
+    // A fixed route for the nav_view arithmetic (the app no longer ships one).
+    NavRoute r;
+    r.dest = "外滩";
+    r.steps = {{Turn::straight, 0, "南京东路"}, {Turn::right, 120, "河南中路"},
+               {Turn::left, 90, "福州路"},     {Turn::slight_right, 150, "江西中路"},
+               {Turn::arrive, 60, "外滩"}};
     NavView v = nav_view(r, 0, 4.5, arrived);
     ok = expect(!arrived && v.turn == Turn::right && v.step_meters == 120 && v.left_meters == r.total_meters(),
                 "route start: the first turn and the whole distance") && ok;
@@ -1271,7 +1540,14 @@ bool test_hud_components() {
 }
 
 bool test_route_map() {
-    const NavRoute r = demo_route("星巴克");
+    // The route the map test needs, defined here: the app has no built-in one.
+    NavRoute r;
+    r.dest = "星巴克";
+    r.steps = {{Turn::straight, 0, "南京东路"}, {Turn::right, 120, "河南中路"},
+               {Turn::left, 90, "福州路"},     {Turn::slight_right, 150, "江西中路"},
+               {Turn::arrive, 60, "星巴克"}};
+    r.line = {{0, 0}, {2, 60}, {0, 120}, {45, 122}, {90, 120}, {92, 195}, {90, 270}, {111, 291}, {132.4, 312.4}};
+    r.pois = {{"星巴克", {132.4, 312.4}}, {"地铁 2 号线", {-30, 100}}};
     bool ok = expect(std::abs(route_length(r) - r.total_meters()) < 2, "the route line matches its steps");
     float heading = 0;
     MapPoint p = route_position(r, 160, &heading);
@@ -2332,6 +2608,9 @@ int main() {
     ok = test_jpeg() && ok;
     ok = test_video_source() && ok;
     ok = test_viewer() && ok;
+    ok = test_h264_access_units() && ok;
+    ok = test_session_bundle() && ok;
+    ok = test_session_inputs() && ok;
     ok = test_action_rules() && ok;
     ok = test_imu() && ok;
     ok = test_imu_in_simulator() && ok;

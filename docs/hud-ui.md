@@ -85,7 +85,7 @@ BOM 里的光机是单片全彩（省去三片合光），波导是 PVG（见 [b
           "static_mw":20,"full_white_mw":340}}
 ```
 
-未写的字段沿用参考件的默认值。示例见 `sim/scenarios/panel_1280.json`。初始化序列如果和标准 DCS 不同，实现一个新的 `IPanel` 并让 `make_panel()` 返回它，不用改模拟器。功耗同样要按新光机重测。
+未写的字段沿用参考件的默认值。示例见 `sim/configs/panel_1280.json`。初始化序列如果和标准 DCS 不同，实现一个新的 `IPanel` 并让 `make_panel()` 返回它，不用改模拟器。功耗同样要按新光机重测。
 
 JBD 的初始化序列和寄存器表不公开（要签保密协议），网上没有现成的驱动例子。所以模拟器里的驱动只用标准的 MIPI DCS 命令集，按 MCU 驱动命令模式面板的方式写：
 
@@ -205,7 +205,7 @@ JBD 的初始化序列和寄存器表不公开（要签保密协议），网上�
 - **手机端**：模拟手机按 IMU 脚本里的 GPS 速度累计距离。心率随速度变化，有约 25 秒的滞后，10 km/h 时约 150。
 - **场景命令**：`workout start|pause|resume|end`、`workout view data|nav|map`、`workout hr <bpm>|auto|off|on`。
 - **查看器**：IMU 按钮下面有一排跑步控制。
-- **演示**：`sim/scenarios/run_hud.txt`。
+- **演示**：`sim/tools/make_session.sh sim/sessions/run_hud.tar run_hud`（见 [session-bundle.md](session-bundle.md)）。
 
 ### 扫码点菜
 - **打开菜单**：看着桌上的点菜码轻触（或说“扫一下”）就会打开菜单。点菜码是 `wanyi-menu://店名?table=12`，或者带 `table=` 参数的 `/menu`、`/order` 网页。
@@ -231,8 +231,8 @@ JBD 的初始化序列和寄存器表不公开（要签保密协议），网上�
 ## 3. 在模拟器里看
 
 ```bash
-./build/wanyi_glasses_sim --scenario sim/scenarios/hud_apps.txt --view --open     # 浏览器查看器
-./build/wanyi_glasses_sim --scenario sim/scenarios/hud_apps.txt --window          # SDL 窗口
+./build/wanyi_glasses_sim --session sim/sessions/hud_apps.tar --view --open     # 浏览器查看器
+./build/wanyi_glasses_sim --session sim/sessions/hud_apps.tar --window          # SDL 窗口
 ```
 
 - **查看器**：“眼镜显示屏”区域用画布按 640×400 渲染当前屏幕，下面注明当前图层，原来的文字记录保留在下方。控制区有按钮：扫点菜码、扫收款码、前滑、后滑、说“下单”、说“确认”、说“导航到星巴克”、说“结束导航”。

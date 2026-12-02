@@ -215,8 +215,7 @@ iOS 读不到别的 App 的通知，只能让眼镜当 ANCS 配件。Android 有
 ## 6. 模拟器
 
 ```bash
-./build-strict/wanyi_glasses_sim --scenario sim/scenarios/phone_notices.txt \
-  --notify-rules sim/scenarios/notify_rules.json --fast
+./build-strict/wanyi_glasses_sim --session sim/sessions/hud_apps.tar --fast
 ```
 
 场景命令：

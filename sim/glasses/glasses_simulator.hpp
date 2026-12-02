@@ -13,6 +13,7 @@
 //   sim.run_until(scenario.end + 10000);
 
 #include "app_api.hpp"
+#include "app_network.hpp"
 #include "camera.hpp"
 #include "devices.hpp"
 #include "ipc.hpp"
@@ -20,6 +21,7 @@
 #include "microled_panel.hpp"
 #include "mcu_node.hpp"
 #include "models.hpp"
+#include "navigation_replay.hpp"
 #include "power.hpp"
 #include "scenario.hpp"
 #include "sensors.hpp"
@@ -109,10 +111,12 @@ constexpr SimTime kImuHistoryMs = 4000;
 
 class GlassesSimulator {
 public:
-    // tiny: the MCU's model; null uses the scene-annotation SimTinyModel.
+    // tiny: the MCU's model; null uses the scene-annotation SimTinyModel. It
+    // may be shared: a looped run rebuilds the simulator each round but keeps
+    // the loaded models (loading an ONNX model is slow, the state is stateless).
     GlassesSimulator(GlassesConfig config, SocBackends backends, LogSink log,
-                     std::unique_ptr<ITinyModel> tiny = nullptr,
-                     std::unique_ptr<ISceneModel> scene = nullptr);
+                     std::shared_ptr<ITinyModel> tiny = nullptr,
+                     std::shared_ptr<ISceneModel> scene = nullptr);
 
     void add_skill(McuSkill* skill) { mcu_->add_skill(skill); }
     void set_perception_observer(McuNode::PerceptionObserver observer) {
@@ -183,6 +187,13 @@ public:
     void set_imu(ImuScript script);
     const MotionState& mcu_motion() const;
 
+    // A recorded session's phone traffic and navigation (session_bundle.hpp):
+    // an app's answer by URL for menu / order lookups, and the routes and
+    // position fixes the phone's maps app sends, applied as the clock passes
+    // their times. Both are optional and independent.
+    void set_app_network(std::shared_ptr<const AppNetwork> network);
+    void set_navigation(NavigationReplay replay);
+
     // Any other sensor (sensors.hpp): attached to the MCU or the SoC by its
     // domain. The IMU is one too, attached the same way by set_imu(). A
     // sensor whose command() accepts the verb gets scenario lines first
@@ -246,8 +257,8 @@ private:
     IpcLinkPort ipc_port_;
     std::string ipc_name_;  // "UART" or "共享内存" for the report
     SimTinyModel tiny_model_;
-    std::unique_ptr<ITinyModel> custom_tiny_;
-    std::unique_ptr<ISceneModel> custom_scene_;
+    std::shared_ptr<ITinyModel> custom_tiny_;
+    std::shared_ptr<ISceneModel> custom_scene_;
     SimSceneModel scene_model_;
     SimLocalLlm local_llm_;
     std::unique_ptr<McuNode> mcu_;
@@ -295,6 +306,11 @@ private:
     bool phone_nav_on_ = false;
     double phone_walked_m_ = 0;
     SimTime next_fix_ = 0, phone_nav_at_ = 0;
+    // A session's navigation: apply events as the clock passes them.
+    void replay_navigation();
+    NavigationReplay nav_replay_;
+    std::size_t next_nav_event_ = 0;
+    std::shared_ptr<const AppNetwork> app_network_;
     // The phone during a run: distance and pace from its GPS (the IMU
     // script's speed), heart rate from a strap or watch (a model that rises
     // with speed), a workout frame to the glasses every 5 s.

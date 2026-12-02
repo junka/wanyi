@@ -196,6 +196,7 @@ endif()
 if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     add_library(glasses_sim
         sim/glasses/actions.cpp
+        sim/glasses/app_network.cpp
         sim/glasses/camera.cpp
         sim/glasses/devices.cpp
         sim/glasses/frame_source.cpp
@@ -211,9 +212,11 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/microled_panel.cpp
         sim/glasses/jpeg.cpp
         sim/glasses/llama_server.cpp
+        sim/glasses/location_replay.cpp
         sim/glasses/mcu_node.cpp
         sim/glasses/notify_center.cpp
         sim/glasses/models.cpp
+        sim/glasses/navigation_replay.cpp
         sim/glasses/ocr.cpp
         sim/glasses/person_detector.cpp
         sim/glasses/phone_sim.cpp
@@ -222,11 +225,13 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/scenario.cpp
         sim/glasses/sensors.cpp
         sim/glasses/scene_taxonomy.cpp
+        sim/glasses/session_bundle.cpp
         sim/glasses/sim_types.cpp
         sim/glasses/soc_node.cpp
         sim/glasses/tiered_inference.cpp
         sim/glasses/viewer.cpp
         sim/glasses/viewer_page.cpp
+        sim/glasses/video_encoder.cpp
         sim/glasses/vlm_prompts.cpp
     )
     target_include_directories(glasses_sim PUBLIC sim/glasses)

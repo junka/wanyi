@@ -5,23 +5,27 @@
 // receive, the micro-display, speech captions, state, power, and the log.
 //
 //   GET  /                  the page
-//   GET  /frame/<name>.jpg  newest JPEG of camera, mcu or soc (the page polls these)
+//   GET  /frame/<name>.jpg  newest JPEG of camera, mcu, soc or oled
 //   GET  /stream/<name>     the same as MJPEG (multipart/x-mixed-replace), for players
+//   GET  /stream/camera.h264  the camera view as an Annex-B H.264 stream (WebCodecs)
 //   GET  /events            Server-Sent Events, one JSON object per event
 //   POST /cmd               one console command (e.g. "/scene person 张三")
 //
-// Producers (the simulator thread) only swap in the newest JPEG or append an
-// event; each HTTP connection has its own thread. Binds 127.0.0.1 only.
+// Producers (the simulator thread) only swap in the newest JPEG, append an
+// event, or hand over one coded picture; each HTTP connection has its own
+// thread. Binds 127.0.0.1 only.
 
 #include "sim_types.hpp"
 
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace agent::glasses {
 
@@ -38,6 +42,14 @@ public:
 
     // stream: "camera", "mcu" or "soc".
     void publish_frame(const std::string& stream, std::string jpeg);
+    // One coded picture of the camera's H.264 stream. Kept until every
+    // connected /stream/camera.h264 reader has taken it, then dropped; a
+    // reader that falls behind by more than kMaxVideoQueue pictures is
+    // skipped forward to a keyframe instead of growing the queue.
+    void publish_video(std::vector<std::uint8_t> annexb, bool key);
+    // True once a page has asked for the video stream (or any frame): lets
+    // the app skip encoding when nobody is watching.
+    bool video_wanted() const;
     // One JSON object (no newlines), kept in a short history replayed to
     // pages that connect later.
     void publish_event(const std::string& json);

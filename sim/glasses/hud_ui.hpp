@@ -204,8 +204,6 @@ struct NavRoute {
     std::vector<std::pair<std::string, MapPoint>> pois;
     int total_meters() const;
 };
-NavRoute demo_route(const std::string& dest);
-// Where the wearer is after walked meters: the view to show; arrived when past the end.
 NavView nav_view(const NavRoute& route, double walked_m, double speed_kmh, bool& arrived);
 HudCard arrived_card(const std::string& dest);
 

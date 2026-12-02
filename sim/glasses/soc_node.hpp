@@ -12,11 +12,13 @@
 #include "agent/agent_core.hpp"
 #include "capabilities.hpp"
 #include "app_api.hpp"
+#include "app_network.hpp"
 #include "camera.hpp"
 #include "devices.hpp"
 #include "ipc.hpp"
 #include "linux_adapters.hpp"
 #include "hud_caption.hpp"
+#include "nav_link.hpp"
 #include "models.hpp"
 #include "notify_center.hpp"
 #include "power.hpp"
@@ -99,6 +101,12 @@ public:
     void radio_wake(SimTime busy_ms = 300);
     // Whether the glasses are worn (the MCU's proximity sensor).
     void set_notify_worn(std::function<bool()> worn) { notify_worn_ = std::move(worn); }
+    // Recorded phone traffic (app_network.hpp): an app's answer by URL, if a
+    // session supplied one. Set by the simulator when a bundle has network.jsonl.
+    void set_app_network(const AppNetwork* network) { app_network_v_ = network; }
+    // The phone's routes for apps to start navigation with (phone_route); the
+    // simulator points this at its session's route list for the whole run.
+    void set_phone_routes(const std::vector<link::NavRouteMsg>* routes) { phone_routes_ = routes; }
     // The display the MCU drives: cards the SoC sends land there (on hardware
     // as template frames over the core link).
     void set_display(Display* display) { display_ = display; }
@@ -178,6 +186,10 @@ private:
     bool hand_off(const std::string& kind, const std::string& payload) override;
     void show_card(HudLayer layer, HudCard card) override;
     void clear_card(HudLayer layer) override;
+    std::string lookup_app(const std::string& url) const override;
+    // The session's route to this destination, if a navigation replay has one
+    // (only a route line and its steps; the MCU follows fixes from there).
+    bool phone_route(const std::string& dest, NavRoute& out) const override;
     void start_navigation(const NavRoute& route) override;
     void stop_navigation() override;
     bool navigating() const override;
@@ -270,6 +282,8 @@ private:
     SimTime bt_until_ = 0;
     std::function<bool()> notify_worn_;
     Display* display_ = nullptr;
+    const AppNetwork* app_network_v_ = nullptr;
+    const std::vector<link::NavRouteMsg>* phone_routes_ = nullptr;
     NavHooks nav_;
     WorkoutHooks workout_;
     CaptionHooks captions_;

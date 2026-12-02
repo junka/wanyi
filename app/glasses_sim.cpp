@@ -3,20 +3,25 @@
 // web viewer showing what the wearer sees with the glasses display on top.
 // See docs/glasses-sim.md.
 //
-//   wanyi_glasses_sim [--video FILE] [--once] [--width N] [--mcu-fps N] [--soc-fps N]
+//   wanyi_glasses_sim --session FILE.tar [--once] [--width N] [--mcu-fps N] [--soc-fps N]
 //                     [--mcu generic|n6] [--mcu-model FILE.onnx] [--mcu-model-ms N]
 //                     [--mcu-threshold F] [--soc-model FILE.onnx] [--ocr-dir DIR]
 //                     [--ocr-ignore X0,Y0,X1,Y1]...
 //                     [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]
 //                     [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N]
-//                     [--soc-vlm-watch] [--soc-vlm-max-tokens N] [--imu FILE.json]
+//                     [--soc-vlm-watch] [--soc-vlm-max-tokens N] [--panel FILE.json]
 //                     [--phone-sim FILE.json] [--notify-rules FILE.json]
-//                     [--scenario FILE] [--fast] [--speed N] [--until SEC]
+//                     [--fast] [--speed N] [--until SEC] [--loop [N]]
 //                     [--view [PORT]] [--open] [--window] [--font FILE] [--shot SEC:FILE]...
 //                     [--phone] [--port N] [--pair-code CODE] [--no-mdns]
 //                     [--name NAME] [--state DIR]
 //                     [--cloud claude|openai] [--cloud-model M] [--cloud-url URL]
 //                     [--cloud-max-tokens N] [--prefer phone|cloud] [--seed N] [--no-apps]
+//
+// The run's data — the camera video, IMU, sensors, phone location, navigation,
+// app network, notifications and the scenario script — all comes from one
+// session bundle (session_bundle.hpp, docs/session-bundle.md); there are no
+// per-input flags.
 //
 // Interactive (default when no --fast): type to talk to the glasses
 // (wake word + words), or /scene <label> [detail], /wake, /tap, /swipe f|b, /fall,
@@ -40,6 +45,11 @@
 #include "imu.hpp"
 #include "person_detector.hpp"
 #include "sample_apps.hpp"
+#include "app_network.hpp"
+#include "location_replay.hpp"
+#include "navigation_replay.hpp"
+#include "session_bundle.hpp"
+#include "video_encoder.hpp"
 #include "viewer.hpp"
 #if defined(AGENT_HAVE_SDL3)
 #include "sdl_display.hpp"
@@ -57,7 +67,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <climits>
 #include <unistd.h>
+#include <algorithm>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -74,8 +87,14 @@ using namespace agent::glasses;
 namespace json = agent::claude::json;
 
 struct Options {
-    std::string video;
-    bool loop = true;
+    // A recorded session as one tar (session_bundle.hpp): its manifest fills
+    // the video, IMU, sensors, location, navigation, network and scenario
+    // inputs below unless the matching flag overrides one.
+    std::string session;  // required: every input comes from this bundle
+    bool loop = true;     // the camera video loops (--once plays it once)
+    // --loop N: replay the whole bundle N times (0: forever), rebuilding the
+    // simulator each round so virtual time and every node start from zero.
+    int rounds = 1;
     int width = 640;
     std::uint32_t mcu_fps = 1;
     std::uint32_t soc_fps = 10;
@@ -102,13 +121,10 @@ struct Options {
     // reasoning first, so 0 (omit) is the safe default there.
     std::uint32_t soc_vlm_max_tokens = 64;
     std::uint32_t cloud_max_tokens = 0;
-    std::string imu;  // 6-axis IMU simulation (JSON, docs/imu.md)
-    std::string sensors;  // other sensor plug-ins (JSON, docs/sensors.md)
     std::string panel;    // the micro-display part (JSON, docs/hud-ui.md)
     std::string ipc = "uart";  // uart | shm (docs/glasses-sim.md)
     std::string phone_sim;  // an in-process phone with JSON sensors (docs/phone-context.md)
     std::string notify_rules;  // ANCS notification filter rules (docs/phone-notify.md)
-    std::string scenario;
     bool fast = false;
     double speed = 1.0;
     double until_s = 0;
@@ -129,18 +145,28 @@ struct Options {
     bool prefer_phone = true;
     std::uint32_t seed = 1;
     bool apps = true;
+    // Whether the matching flag was given, so a session's manifest only fills
+    // what the command line did not say.
+    bool width_set = false, mcu_fps_set = false, soc_fps_set = false;
 };
 
 bool parse(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool v = i + 1 < argc;
-        if (a == "--video" && v) o.video = argv[++i];
+        if (a == "--session" && v) o.session = argv[++i];
         else if (a == "--once") o.loop = false;
-        else if (a == "--width" && v) o.width = std::atoi(argv[++i]);
-        else if (a == "--mcu-fps" && v) o.mcu_fps = static_cast<std::uint32_t>(std::atoi(argv[++i]));
-        else if (a == "--soc-fps" && v) o.soc_fps = static_cast<std::uint32_t>(std::atoi(argv[++i]));
-        else if (a == "--scenario" && v) o.scenario = argv[++i];
+        else if (a == "--loop") {
+            // --loop: forever; --loop N (N >= 1): that many rounds.
+            o.rounds = 0;
+            if (v && argv[i + 1][0] != '-') {
+                const int n = std::atoi(argv[++i]);
+                o.rounds = n > 0 ? n : 0;
+            }
+        }
+        else if (a == "--width" && v) o.width = std::atoi(argv[++i]), o.width_set = true;
+        else if (a == "--mcu-fps" && v) o.mcu_fps = static_cast<std::uint32_t>(std::atoi(argv[++i])), o.mcu_fps_set = true;
+        else if (a == "--soc-fps" && v) o.soc_fps = static_cast<std::uint32_t>(std::atoi(argv[++i])), o.soc_fps_set = true;
         else if (a == "--mcu" && v) o.mcu = argv[++i];
         else if (a == "--mcu-model" && v) o.mcu_model = argv[++i];
         else if (a == "--mcu-model-ms" && v) o.mcu_model_ms = std::atoi(argv[++i]);
@@ -156,8 +182,6 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--soc-vlm-watch") o.soc_vlm_watch = true;
         else if (a == "--soc-vlm-max-tokens" && v) o.soc_vlm_max_tokens = static_cast<std::uint32_t>(std::atoi(argv[++i]));
         else if (a == "--cloud-max-tokens" && v) o.cloud_max_tokens = static_cast<std::uint32_t>(std::atoi(argv[++i]));
-        else if (a == "--imu" && v) o.imu = argv[++i];
-        else if (a == "--sensors" && v) o.sensors = argv[++i];
         else if (a == "--panel" && v) o.panel = argv[++i];
         else if (a == "--ipc" && v) o.ipc = argv[++i];
         else if (a == "--phone-sim" && v) o.phone_sim = argv[++i];
@@ -200,7 +224,9 @@ bool parse(int argc, char** argv, Options& o) {
     if (o.open_browser && o.view_port < 0) o.view_port = 8090;
     return o.speed > 0 && o.width >= 64 && o.mcu_fps > 0 && o.soc_fps > 0 &&
            (o.mcu == "generic" || o.mcu == "n6") &&
-           !(o.fast && (o.view_port >= 0 || o.window));
+           !(o.fast && (o.view_port >= 0 || o.window)) &&
+           // --fast replays one run in virtual time; a loop is a live replay.
+           !(o.rounds != 1 && o.fast);
 }
 
 void print_line(SimTime t, const char* tag, const std::string& text) {
@@ -244,6 +270,114 @@ std::string device_id(const std::string& dir) {
     return id;
 }
 
+// notifications.jsonl (session_bundle.hpp) -> scenario steps for the ANCS
+// path: a notification, a call (with its end), a clock change, or a wear
+// change. `t` is seconds:
+//
+//   {"t":2,"type":"notify","app":"com.tencent.xin","category":"social",
+//    "title":"张三","message":"晚上一起吃饭吗"}
+//   {"t":14,"type":"call","name":"妈妈","seconds":7,"answered":false}
+//   {"t":30,"type":"clock","time":"23:30"}
+//   {"t":45,"type":"wear","worn":false}
+bool parse_notifications_jsonl(const std::string& text, Scenario& scenario, std::string& error) {
+    scenario = Scenario{};
+    std::istringstream in(text);
+    std::string line;
+    int line_no = 0;
+    SimTime last = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        const std::size_t begin = line.find_first_not_of(" \t\r");
+        if (begin == std::string::npos || line[begin] == '#') continue;
+        json::Value v;
+        std::string why;
+        if (!json::parse(line.substr(begin), v, why)) {
+            error = "line " + std::to_string(line_no) + ": " + why;
+            return false;
+        }
+        if (v.kind != json::Value::Kind::object) {
+            error = "line " + std::to_string(line_no) + ": not an object";
+            return false;
+        }
+        SimTime t = 0;
+        if (const json::Value* tv = v.get("t"); tv != nullptr && tv->kind == json::Value::Kind::number) {
+            t = static_cast<SimTime>(std::max(0.0, tv->number) * 1000.0 + 0.5);
+        }
+        last = std::max(last, t);
+        const std::string type = v.get("type") != nullptr ? v.get("type")->str() : "notify";
+        const auto str = [&v](const char* key) {
+            const json::Value* f = v.get(key);
+            return f != nullptr ? f->str() : std::string();
+        };
+        ScenarioStep step;
+        step.t = t;
+        step.line = line_no;
+        if (type == "notify") {
+            const std::string app = str("app");
+            const std::string category = str("category");
+            const std::string title = str("title");
+            const std::string message = str("message");
+            if (app.empty() || category.empty()) {
+                error = "line " + std::to_string(line_no) + ": notify needs app and category";
+                return false;
+            }
+            step.command = "notify";
+            step.args = app + " " + category + " " + title + " | " + message;
+        } else if (type == "call") {
+            const std::string name = str("name");
+            if (name.empty()) {
+                error = "line " + std::to_string(line_no) + ": call needs a name";
+                return false;
+            }
+            double seconds = 8;
+            if (const json::Value* s = v.get("seconds"); s != nullptr && s->kind == json::Value::Kind::number) {
+                seconds = s->number;
+            }
+            bool answered = false;
+            if (const json::Value* a = v.get("answered"); a != nullptr && a->kind == json::Value::Kind::boolean) {
+                answered = a->boolean;
+            }
+            char tail[48];
+            std::snprintf(tail, sizeof(tail), "%.1f%s", seconds, answered ? " answered" : "");
+            step.command = "call";
+            step.args = name + " " + tail;
+        } else if (type == "clock") {
+            const std::string time = str("time");
+            if (time.empty()) {
+                error = "line " + std::to_string(line_no) + ": clock needs a time (HH:MM)";
+                return false;
+            }
+            step.command = "clock";
+            step.args = time;
+        } else if (type == "wear") {
+            const json::Value* w = v.get("worn");
+            step.command = "wear";
+            step.args = (w != nullptr && w->kind == json::Value::Kind::boolean && w->boolean) ? "on" : "off";
+        } else {
+            error = "line " + std::to_string(line_no) + ": unknown type \"" + type +
+                    "\" (notify, call, clock, wear)";
+            return false;
+        }
+        scenario.steps.push_back(std::move(step));
+    }
+    scenario.end = last;
+    return true;
+}
+
+// Removes a session's temp directory and the files written into it.
+void remove_session_temp(const std::string& dir) {
+    if (dir.empty()) return;
+    if (DIR* d = ::opendir(dir.c_str())) {
+        while (dirent* e = ::readdir(d)) {
+            const std::string name = e->d_name;
+            if (name == "." || name == "..") continue;
+            ::unlink((dir + "/" + name).c_str());
+        }
+        ::closedir(d);
+    }
+    ::rmdir(dir.c_str());
+}
+
 std::string event_json(const char* type, SimTime t, const char* key, const std::string& value,
                        const char* key2 = nullptr, const std::string& value2 = {}) {
     std::string out = "{\"type\":\"";
@@ -273,18 +407,23 @@ int main(int argc, char** argv) {
     Options o;
     if (!parse(argc, argv, o)) {
         std::cerr << "usage: " << argv[0]
-                  << " [--video FILE] [--once] [--width N] [--mcu-fps N] [--soc-fps N]"
+                  << " --session FILE.tar [--once] [--width N] [--mcu-fps N] [--soc-fps N]"
                      " [--mcu generic|n6] [--mcu-model FILE.onnx] [--mcu-model-ms N] [--mcu-threshold F]"
                      " [--soc-model FILE.onnx] [--ocr-dir DIR] [--ocr-ignore X0,Y0,X1,Y1]..."
                      " [--soc-vlm [URL]] [--soc-vlm-dir DIR] [--llama-server PATH]"
                      " [--soc-vlm-vit-ms N] [--soc-vlm-prefill-tps N] [--soc-vlm-tps N] [--soc-vlm-watch]"
-                     " [--soc-vlm-max-tokens N] [--imu FILE.json] [--sensors FILE.json]"
+                     " [--soc-vlm-max-tokens N] [--panel FILE.json]"
                      " [--phone-sim FILE.json] [--notify-rules FILE.json]"
-                     " [--scenario FILE] [--fast] [--speed N] [--until SEC] [--view [PORT]] [--open]"
+                     " [--fast] [--speed N] [--until SEC] [--loop [N]] [--view [PORT]] [--open]"
                      " [--phone] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
                      " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL] [--cloud-max-tokens N]"
                      " [--prefer phone|cloud] [--seed N] [--no-apps]\n"
-                     " [--window] [--font FILE]\n(--fast cannot be combined with --view or --window)\n";
+                     " [--window] [--font FILE]\n"
+                     "The simulation's data (video, IMU, sensors, location, navigation, network,\n"
+                     "notifications, scenario) comes from the session bundle; see docs/session-bundle.md.\n"
+                     "(--fast cannot be combined with --view, --window or --loop)\n"
+                     "--loop [N]: replay the bundle N times (no N: forever); each round\n"
+                     "starts the clock and every node from zero. /quit stops it.\n";
         return 2;
     }
 
@@ -329,6 +468,128 @@ int main(int argc, char** argv) {
 #endif
     };
 
+    // A recorded session (session_bundle.hpp): the one place the run's data
+    // comes from. There is no per-input flag any more; a manifest may name
+    // only the members it has. The video and the scenario go to a temp file
+    // (ffmpeg and the scenario loader read by name); the other members are
+    // parsed straight from memory.
+    if (o.session.empty()) {
+        std::cerr << "需要 --session FILE.tar：仿真的全部输入都来自一个会话包，见 docs/session-bundle.md\n";
+        return 2;
+    }
+    SessionBundle session;
+    if (!load_session_tar(o.session, session, error)) {
+        std::cerr << "--session: " << error << '\n';
+        return 2;
+    }
+    std::shared_ptr<const AppNetwork> app_network;
+    LocationReplay location_replay;
+    NavigationReplay navigation_replay;
+    ImuScript session_imu;
+    bool have_imu = false;
+    std::vector<SensorSpec> session_sensors;
+    std::string video_path;          // where ffmpeg reads the camera from
+    std::string video_in_bundle;     // the member, for the log
+    std::string notifications_text;  // notifications.jsonl, if the session has one
+    std::string scenario_path;       // the scenario script, written out for its parser
+    std::string notify_rules_path;   // rules from the bundle, unless --notify-rules
+    std::string phone_sim_path;      // phone from the bundle, unless --phone-sim
+    std::string session_tmp_dir;
+    {
+        const SessionManifest& m = session.manifest;
+        log(0, "会话", "会话包 " + o.session + (m.name.empty() ? "" : "（" + m.name + "）"));
+        if (m.duration_s > 0 && o.until_s == 0) o.until_s = m.duration_s;
+        if (o.seed == 1) o.seed = m.seed;
+        if (!o.width_set) o.width = m.camera.width;
+        if (!o.mcu_fps_set) o.mcu_fps = m.camera.mcu_fps;
+        if (!o.soc_fps_set) o.soc_fps = m.camera.soc_fps;
+        // A helper that writes a member to the session's temp directory.
+        const auto write_member = [&](const std::string& member, const std::string& name) -> std::string {
+            const std::string* bytes = session.file(member);
+            if (bytes == nullptr) return {};
+            if (session_tmp_dir.empty()) {
+                char dir[] = "/tmp/wanyi-session-XXXXXX";
+                if (::mkdtemp(dir) == nullptr) return {};
+                session_tmp_dir = dir;
+            }
+            const std::string path = session_tmp_dir + "/" + name;
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            if (f == nullptr) return {};
+            std::fwrite(bytes->data(), 1, bytes->size(), f);
+            std::fclose(f);
+            return path;
+        };
+        if (!m.video.empty()) {
+            const std::string suffix =
+                m.video.size() > 5 && m.video.compare(m.video.size() - 5, 5, ".h264") == 0 ? ".h264" : ".bin";
+            video_path = write_member(m.video, "camera" + suffix);
+            if (video_path.empty()) {
+                std::cerr << "--session: cannot write the video member " << m.video << '\n';
+                return 2;
+            }
+            video_in_bundle = m.video;
+        }
+        if (!m.scenario.empty()) {
+            scenario_path = write_member(m.scenario, "scenario.txt");
+            if (scenario_path.empty()) {
+                std::cerr << "--session: cannot write the scenario member " << m.scenario << '\n';
+                return 2;
+            }
+        }
+        if (const std::string* bytes = session.file(m.imu)) {
+            if (!parse_imu_json(*bytes, session_imu, error)) {
+                std::cerr << "--session: " << error << '\n';
+                return 2;
+            }
+            have_imu = true;
+        }
+        if (const std::string* bytes = session.file(m.sensors)) {
+            if (!parse_sensors_json(*bytes, session_sensors, error)) {
+                std::cerr << "--session: " << error << '\n';
+                return 2;
+            }
+        }
+        if (const std::string* bytes = session.file(m.location)) {
+            if (!location_replay.parse_jsonl(*bytes, error)) {
+                std::cerr << "--session: " << error << '\n';
+                return 2;
+            }
+            log(0, "定位", "会话定位：" + std::to_string(location_replay.fixes()) + " 个位置点");
+        }
+        if (const std::string* bytes = session.file(m.navigation)) {
+            if (!navigation_replay.parse_jsonl(*bytes, error)) {
+                std::cerr << "--session: " << error << '\n';
+                return 2;
+            }
+            log(0, "导航", "会话导航：" + std::to_string(navigation_replay.events().size()) + " 条事件");
+        }
+        if (const std::string* bytes = session.file(m.network)) {
+            auto network = std::make_shared<AppNetwork>();
+            if (!network->parse_jsonl(*bytes, error)) {
+                std::cerr << "--session: " << error << '\n';
+                return 2;
+            }
+            log(0, "网络", "会话 App 网络包：" + std::to_string(network->exchanges().size()) + " 条");
+            app_network = std::move(network);
+        }
+        if (const std::string* bytes = session.file(m.notifications)) notifications_text = *bytes;
+        // Configuration members: a matching flag still wins over the bundle.
+        if (o.notify_rules.empty() && !m.notify_rules.empty()) {
+            notify_rules_path = write_member(m.notify_rules, "notify_rules.json");
+            if (notify_rules_path.empty()) {
+                std::cerr << "--session: cannot write the notify_rules member " << m.notify_rules << '\n';
+                return 2;
+            }
+        }
+        if (o.phone_sim.empty() && !m.phone.empty()) {
+            phone_sim_path = write_member(m.phone, "phone.json");
+            if (phone_sim_path.empty()) {
+                std::cerr << "--session: cannot write the phone member " << m.phone << '\n';
+                return 2;
+            }
+        }
+        if (!video_in_bundle.empty()) log(0, "会话", "视频取自会话包：" + video_in_bundle);
+    }
     // Optional phone link (the SoC's Wi-Fi).
     std::unique_ptr<link::FilePairingStore> pairings;
     std::unique_ptr<link::LinkEndpoint> endpoint;
@@ -337,6 +598,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<link::LinkTaskRouter> link_router;
     std::unique_ptr<link::LinkInferenceEngine> link_inference;
     GlassesSimulator* sim_ptr = nullptr;
+    location_replay.set_clock([&sim_ptr] { return sim_ptr != nullptr ? sim_ptr->now() : SimTime{0}; });
     SocBackends backends;
     if (o.phone) {
         ::mkdir(o.state_dir.c_str(), 0700);
@@ -461,12 +723,12 @@ int main(int argc, char** argv) {
     JsonPhoneSensors phone_sensors;
     std::unique_ptr<linux_port::StubInferenceEngine> phone_stub;
     std::unique_ptr<link::PhoneContextEngine> phone_sim;
-    if (!o.phone_sim.empty()) {
-        if (o.phone) {
-            std::cerr << "--phone-sim and --phone are exclusive\n";
-            return 2;
-        }
-        if (!phone_sensors.load(o.phone_sim, error)) {
+    // --phone links a real iPhone; a simulated phone (flag or bundle) is then
+    // not used, so the two never fight over `backends.phone`.
+    const std::string phone_path = o.phone ? std::string()
+                                           : (o.phone_sim.empty() ? phone_sim_path : o.phone_sim);
+    if (!phone_path.empty()) {
+        if (!phone_sensors.load(phone_path, error)) {
             std::cerr << error << '\n';
             return 2;
         }
@@ -486,7 +748,27 @@ int main(int argc, char** argv) {
         phone_sim->set_lookup(&phone_sensors);  // calendar / reminders / contacts from the JSON
         backends.phone = phone_sim.get();
         backends.phone_up = [] { return true; };
-        log(0, "手机", "仿真手机：" + o.phone_sim + (cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));
+        log(0, "手机", "仿真手机：" + phone_path + (cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));
+    } else if (location_replay.fixes() > 0 && !o.phone) {
+        // A session with location but no phone-sim: the place, GPS speed and
+        // course still reach the glasses' prompts through a phone context
+        // engine (the clock comes from the location replay's own clock).
+        // With --phone the linked iPhone speaks for itself, so none is made.
+        IInferenceEngine* inner = cloud.get();
+        if (inner == nullptr) {
+            phone_stub = std::make_unique<linux_port::StubInferenceEngine>();
+            inner = phone_stub.get();
+        }
+        phone_sim = std::make_unique<link::PhoneContextEngine>(
+            *inner, location_replay, [&log, &sim_ptr](const std::string& what) {
+                std::string line = what;
+                while (!line.empty() && line.back() == '\n') line.pop_back();
+                for (std::size_t at; (at = line.find('\n')) != std::string::npos;) line.replace(at, 1, "；");
+                log(sim_ptr != nullptr ? sim_ptr->now() : 0, "手机", line);
+            });
+        backends.phone = phone_sim.get();
+        backends.phone_up = [] { return true; };
+        log(0, "手机", "会话定位作为手机上下文（" + std::to_string(location_replay.fixes()) + " 个位置点）");
     }
 
     // The SoC's own vision-language model, served by llama.cpp with the
@@ -600,7 +882,7 @@ int main(int argc, char** argv) {
     }
 
     // The MCU's tiny model: a real detector on the pixels, or annotations.
-    std::unique_ptr<ITinyModel> tiny;
+    std::shared_ptr<ITinyModel> tiny;  // shared: a looped run keeps it across rounds
     std::string mcu_input = "64×48 灰度";
     if (!o.mcu_model.empty()) {
         auto detector = std::make_unique<OnnxPersonDetector>();
@@ -618,7 +900,7 @@ int main(int argc, char** argv) {
         log(0, "MCU", "小模型 " + o.mcu_model + "（输入 " + std::to_string(size) + "×" +
                          std::to_string(size) + " RGB，阈值 " + std::to_string(vision.threshold).substr(0, 4) +
                          "，虚拟延迟 " + std::to_string(vision.latency_ms) + " ms）：人来自画面像素，其余类别来自标注");
-        tiny = std::make_unique<VisionTinyModel>(std::move(detector), o.seed, vision, config.tiny_model);
+        tiny = std::make_shared<VisionTinyModel>(std::move(detector), o.seed, vision, config.tiny_model);
         mcu_input = std::to_string(size) + "² RGB";
     } else {
         apply_mcu_profile(config, o.mcu == "n6" ? McuProfile::stm32n6 : McuProfile::generic);
@@ -629,7 +911,7 @@ int main(int argc, char** argv) {
     if (o.mcu == "n6") {
         log(0, "MCU", "STM32N6 配置：DCMIPP NN 通路 + Neural-ART 功耗估算（见 docs/mcu-perception.md）");
     }
-    std::unique_ptr<ISceneModel> scene;
+    std::shared_ptr<ISceneModel> scene;
     if (!o.soc_model.empty()) {
         auto detector = std::make_unique<OnnxPersonDetector>();
         if (!detector->open(o.soc_model, error)) {
@@ -649,7 +931,7 @@ int main(int argc, char** argv) {
         log(0, "SoC", "中模型 " + o.soc_model + "（输入 " + std::to_string(detector->input_size()) +
                          "，" + std::to_string(detector->spec().num_classes) + " 类）" +
                          (ocr ? "+ PP-OCRv4 读字" : "，文字来自标注") + "；认脸仍来自标注");
-        auto vision = std::make_unique<VisionSceneModel>(std::move(detector), config.scene_model_ms,
+        auto vision = std::make_shared<VisionSceneModel>(std::move(detector), config.scene_model_ms,
                                                          0.5f, std::move(ocr));
         for (const auto& r : o.ocr_ignore) {
             vision->add_ocr_ignore(r[0], r[1], r[2], r[3]);
@@ -663,103 +945,130 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    GlassesSimulator sim(config, backends, log, std::move(tiny), std::move(scene));
-    sim_ptr = &sim;
+    // A run is one round; --loop replays it, rebuilding the simulator each
+    // round on the same loaded models so virtual time and every node start
+    // from zero. rounds == 1 (the default) runs once.
+    for (int round = 0; round < (o.rounds > 0 ? o.rounds : INT_MAX); ++round) {
+    if (round > 0) log(0, "循环", "第 " + std::to_string(round + 1) + " 轮");
+    auto sim = std::make_unique<GlassesSimulator>(config, backends, log, std::move(tiny), std::move(scene));
+    sim_ptr = sim.get();
     if (endpoint) {
         // "开始跑步" said to the glasses: the connected phone records the run.
         link::LinkEndpoint* e = endpoint.get();
         link::LinkRemote* r = remote.get();
-        sim.set_workout_remote([e, r, log, &sim](const std::string& command) {
+        sim->set_workout_remote([e, r, log, &sim](const std::string& command) {
             if (!r->connected() || !e->send(link::soc_action_frame("workout", command))) return false;
-            log(sim.now(), "眼镜→手机", "跑步命令：" + command);
+            log(sim->now(), "眼镜→手机", "跑步命令：" + command);
             return true;
         });
     }
-    if (!o.notify_rules.empty()) {
-        std::ifstream in(o.notify_rules);
+    const std::string rules_path = o.notify_rules.empty() ? notify_rules_path : o.notify_rules;
+    if (!rules_path.empty()) {
+        std::ifstream in(rules_path);
         std::stringstream text;
         text << in.rdbuf();
         claude::json::Value v;
         link::NotifyRules rules = link::NotifyRules::defaults();
         if (!in || !claude::json::parse(text.str(), v, error) || !link::read_notify_rules(v, rules)) {
-            std::cerr << "--notify-rules: cannot read " << o.notify_rules << " " << error << '\n';
+            std::cerr << "--notify-rules: cannot read " << rules_path << " " << error << '\n';
             return 2;
         }
-        sim.set_notify_rules(rules);
-        log(0, "通知", "过滤规则：" + o.notify_rules);
+        sim->set_notify_rules(rules);
+        log(0, "通知", "过滤规则：" + rules_path);
     }
-    if (!o.imu.empty()) {
-        ImuScript imu;
-        if (!load_imu_json(o.imu, imu, error)) {
-            std::cerr << error << '\n';
-            return 2;
-        }
-        log(0, "IMU", "6 轴 IMU 仿真：" + o.imu + "（" + std::to_string(imu.rate_hz) + " Hz，" +
-                         std::to_string(imu.segments.size()) + " 段，" + std::to_string(imu.samples.size()) +
-                         " 个录制采样）");
-        sim.set_imu(std::move(imu));
+    if (have_imu) {
+        log(0, "IMU", "6 轴 IMU：" + std::to_string(session_imu.rate_hz) + " Hz，" +
+                         std::to_string(session_imu.segments.size()) + " 段，" +
+                         std::to_string(session_imu.samples.size()) + " 个录制采样");
+        sim->set_imu(session_imu);  // copied: a looped run reuses it each round
     }
-    if (!o.sensors.empty()) {
-        std::vector<SensorSpec> specs;
-        if (!load_sensors_json(o.sensors, specs, error)) {
-            std::cerr << error << '\n';
+    for (const SensorSpec& spec : session_sensors) {
+        if (sim->add_sensor(spec, error) == nullptr) {
+            std::cerr << "--session: 传感器 " << spec.id << "：" << error << '\n';
             return 2;
         }
-        for (const SensorSpec& spec : specs) {
-            if (sim.add_sensor(spec, error) == nullptr) {
-                std::cerr << "--sensors: " << error << '\n';
-                return 2;
-            }
-            log(0, "传感器", std::string(sensor_domain_zh(spec.domain)) + " 传感器：" + spec.id + "（" + spec.name +
-                             "，" + std::to_string(spec.period_ms) + " ms）");
-        }
+        log(0, "传感器", std::string(sensor_domain_zh(spec.domain)) + " 传感器：" + spec.id + "（" + spec.name +
+                         "，" + std::to_string(spec.period_ms) + " ms）");
     }
 
     // Camera input: a video file, or the synthetic picture.
     std::string source_name = "合成画面";
-    if (!o.video.empty()) {
-        auto video = VideoFileSource::open(o.video, o.width, config.camera.fps, o.loop, error);
+    if (!video_path.empty()) {
+        auto video = VideoFileSource::open(video_path, o.width, config.camera.fps, o.loop, error);
         if (!video) {
             std::cerr << error << '\n';
             return 2;
         }
-        log(0, "相机", "视频 " + o.video + "（" + std::to_string(video->width()) + "×" +
-                           std::to_string(video->height()) + "，" +
-                           (o.loop ? "循环" : "播放一次") + "）");
+        log(0, "相机", "视频 " + (video_in_bundle.empty() ? video_path : o.session + ":" + video_in_bundle) +
+                           "（" + std::to_string(video->width()) + "×" +
+                           std::to_string(video->height()) + "，" + (o.loop ? "循环" : "播放一次") + "）");
         source_name = "视频";
-        sim.camera_mut().set_source(std::move(video));
+        sim->camera_mut().set_source(std::move(video));
     }
 
-    // Viewer feeds: frames from each tap, the display, the speaker.
+    // Viewer feeds: the camera as H.264 (the page decodes it; MCU and SoC
+    // taps are sampled from that picture in the browser), JPEG frames for
+    // the micro-display and as the fallback, the display, the speaker.
     SimTime listening_since = 0;
-    SimTime next_camera = 0;
+    std::unique_ptr<VideoEncoder> video_encoder;
     std::unique_ptr<FrameEncoder> encoder;
     if (view != nullptr) {
         encoder = std::make_unique<FrameEncoder>(*view);
+        VideoEncoderOptions options;
+        // Same size the camera runs at: the video's, or 16:9 synthetic.
+        options.width = sim->camera().width() > 0 ? sim->camera().width() : o.width;
+        options.height = sim->camera().height() > 0 ? sim->camera().height() : 360;
+        options.fps = static_cast<int>(config.camera.fps);
+        auto video = std::make_unique<VideoEncoder>();
+        if (video->start(options, [view](std::vector<std::uint8_t>&& au, bool key) {
+                view->publish_video(std::move(au), key);
+            })) {
+            log(0, "查看器", "相机画面用 H.264（" + video->backend() + " 编码），页面用 WebCodecs 解");
+            video_encoder = std::move(video);
+        } else {
+            log(0, "查看器", "H.264 编码不可用（ffmpeg），相机画面仍用 JPEG");
+        }
     }
     FrameEncoder* enc = encoder.get();
-    sim.camera_mut().set_observer([&, enc](const FramePtr& frame, CameraTap tap) {
+    VideoEncoder* vid = video_encoder.get();
+    Viewer* const page = view;
+    SimTime next_camera_jpeg = 0;
+    sim->camera_mut().set_observer([&, enc, vid, page](const FramePtr& frame, CameraTap tap) {
 #if defined(AGENT_HAVE_SDL3)
         if (win != nullptr) win->set_frame(tap, frame);
 #endif
+        const bool h264_page = vid != nullptr && page != nullptr && page->video_wanted();
+        if (tap == CameraTap::sensor && vid != nullptr) {
+            // Only while a page reads the H.264 stream: the browser asks for
+            // it before the first frame is encoded, so nothing is wasted on a
+            // page that fell back to JPEG.
+            if (h264_page) {
+                vid->submit(frame);
+                return;
+            }
+            if (enc == nullptr) return;
+            // The JPEG fallback page polls at 60 ms, so 15 fps is enough.
+            if (frame->t >= next_camera_jpeg) {
+                next_camera_jpeg = frame->t + 66;
+                enc->submit("camera", frame, false);
+            }
+            return;
+        }
         if (enc == nullptr) return;
         switch (tap) {
             case CameraTap::sensor:
-                // The page does not need all 30 fps.
-                if (frame->t >= next_camera) {
-                    next_camera = frame->t + 66;
-                    enc->submit("camera", frame, false);
-                }
                 break;
             case CameraTap::mcu:
-                enc->submit("mcu", frame, true);
+                // The page whose H.264 stream is running samples the taps
+                // from the picture it draws, so only fallback pages need these.
+                if (!h264_page) enc->submit("mcu", frame, true);
                 break;
             case CameraTap::soc:
-                enc->submit("soc", frame, false);
+                if (!h264_page) enc->submit("soc", frame, false);
                 break;
         }
     });
-    sim.display_mut().set_observer([&](const ShownLine& line) {
+    sim->display_mut().set_observer([&](const ShownLine& line) {
         if (line.text.find("聆听") != std::string::npos) {
             listening_since = line.t;
         } else if (line.source == Core::soc) {
@@ -773,14 +1082,14 @@ int main(int argc, char** argv) {
                                            "text", line.text));
         }
     });
-    sim.speaker_mut().set_observer([&](SimTime t, const std::string& text) {
+    sim->speaker_mut().set_observer([&](SimTime t, const std::string& text) {
 #if defined(AGENT_HAVE_SDL3)
         if (win != nullptr) win->set_speech(t, text);
 #endif
         if (view != nullptr) view->publish_event(event_json("speech", t, "text", text));
     });
 
-    sim.set_perception_observer([&](const PerceptionResult& result) {
+    sim->set_perception_observer([&](const PerceptionResult& result) {
 #if defined(AGENT_HAVE_SDL3)
         if (win != nullptr) win->set_perception(result);
 #endif
@@ -801,29 +1110,53 @@ int main(int argc, char** argv) {
                             ",\"boxes\":" + boxes + "}");
     });
 
+    if (app_network != nullptr) sim->set_app_network(app_network);
+    if (!navigation_replay.events().empty()) {
+        // The routes become what the phone's maps app has (phone_route), so a
+        // "导航到…" starts with the session's route; fixes replay by time.
+        sim->set_navigation(navigation_replay);  // copied: a looped run reuses it
+    }
+
     SampleApps apps = SampleApps::create();
     if (o.apps) {
-        apps.install(sim);
+        apps.install(*sim);
     }
-    if (!sim.start(error)) {
+    if (!sim->start(error)) {
         std::cerr << error << '\n';
         return 1;
     }
 
     Scenario scenario;
-    if (!o.scenario.empty()) {
-        if (!sim.load_scenario(o.scenario, scenario, error)) {
-            std::cerr << error << '\n';
+    if (!scenario_path.empty()) {
+        if (!sim->load_scenario(scenario_path, scenario, error)) {
+            std::cerr << "--session: " << error << '\n';
             return 2;
         }
-        sim.play(scenario);
+    }
+    // A session's notifications.jsonl becomes extra scenario steps, so they
+    // run through the same ANCS path (filter, ringing, removal on a call end).
+    Scenario notification_steps;
+    if (!notifications_text.empty() &&
+        !parse_notifications_jsonl(notifications_text, notification_steps, error)) {
+        std::cerr << "--session: " << error << '\n';
+        return 2;
+    }
+    for (const ScenarioStep& step : notification_steps.steps) {
+        scenario.steps.push_back(step);
+        scenario.end = std::max(scenario.end, step.t);
+    }
+    if (!scenario.steps.empty()) {
+        std::stable_sort(scenario.steps.begin(), scenario.steps.end(),
+                         [](const ScenarioStep& a, const ScenarioStep& b) { return a.t < b.t; });
+        sim->play(scenario);
     }
 
     if (o.fast) {
         const SimTime until = o.until_s > 0 ? static_cast<SimTime>(o.until_s * 1000)
                                             : scenario.end + 8000;
-        sim.run_until(until);
-        std::printf("\n%s\n", sim.report().c_str());
+        sim->run_until(until);
+        std::printf("\n%s\n", sim->report().c_str());
+        remove_session_temp(session_tmp_dir);
         return 0;
     }
 
@@ -840,7 +1173,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("交互模式：输入文字＝唤醒词+说话；/scene <none|person|text|hazard|hand_gesture|object> "
-                "[细节]、/wake、/tap、/fall、/status、/report、/play 文件、/quit\n");
+                "[细节]、/wake、/tap、/swipe f|b、/fall、/status、/report、/quit\n");
 
     bool quit = false;
     const auto handle = [&](const std::string& line) {
@@ -848,27 +1181,20 @@ int main(int argc, char** argv) {
         if (line == "/quit") {
             quit = true;
         } else if (line == "/status") {
-            log(sim.now(), "状态", sim.status());
+            log(sim->now(), "状态", sim->status());
         } else if (line == "/report") {
-            std::printf("%s\n", sim.report().c_str());
-            if (view != nullptr) view->publish_event(event_json("log", sim.now(), "tag", "报告", "text", sim.report()));
-        } else if (line.compare(0, 6, "/play ") == 0) {
-            Scenario s;
-            if (sim.load_scenario(line.substr(6), s, error)) {
-                sim.play(s);
-            } else {
-                log(sim.now(), "场景", error);
-            }
+            std::printf("%s\n", sim->report().c_str());
+            if (view != nullptr) view->publish_event(event_json("log", sim->now(), "tag", "报告", "text", sim->report()));
         } else if (line[0] == '/') {
             ScenarioStep step;
             const std::size_t space = line.find(' ');
             step.command = line.substr(1, space == std::string::npos ? std::string::npos : space - 1);
             step.args = space == std::string::npos ? "" : line.substr(space + 1);
-            if (!sim.apply(step, error)) {
-                log(sim.now(), "命令", error);
+            if (!sim->apply(step, error)) {
+                log(sim->now(), "命令", error);
             }
         } else {
-            sim.say(line);
+            sim->say(line);
         }
     };
 
@@ -884,8 +1210,8 @@ int main(int argc, char** argv) {
         const double wall_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - start)
                                    .count();
-        sim.run_until(static_cast<SimTime>(wall_ms * o.speed));
-        if (o.until_s > 0 && sim.now() >= static_cast<SimTime>(o.until_s * 1000)) {
+        sim->run_until(static_cast<SimTime>(wall_ms * o.speed));
+        if (o.until_s > 0 && sim->now() >= static_cast<SimTime>(o.until_s * 1000)) {
             break;
         }
         std::string link_label = "未开启";
@@ -894,33 +1220,33 @@ int main(int argc, char** argv) {
             link_label = st.state == link::LinkState::connected ? "已连接" : "等待配对 " + st.pair_code;
             if (st.state != last_link) {
                 last_link = st.state;
-                log(sim.now(), "链路",
+                log(sim->now(), "链路",
                     st.state == link::LinkState::connected
                         ? "已连接手机：" + st.peer_name
                         : "等待手机连接，配对码 " + st.pair_code +
                               (st.detail.empty() ? "" : "（" + st.detail + "）"));
             }
-            if (endpoint->connected() && sim.now() - last_link_status > 10000) {
-                endpoint->send(link::soc_status_frame(soc_power_name(sim.soc().power()), 80, ""));
-                last_link_status = sim.now();
+            if (endpoint->connected() && sim->now() - last_link_status > 10000) {
+                endpoint->send(link::soc_status_frame(soc_power_name(sim->soc().power()), 80, ""));
+                last_link_status = sim->now();
             }
             // Per-app notification counts for the phone's settings, when they change.
-            if (endpoint->connected() && sim.now() - last_notify_stats > 5000 && sim.take_notify_stats_changed()) {
-                endpoint->send(link::notify_stats_frame(sim.notify().filter()));
-                last_notify_stats = sim.now();
+            if (endpoint->connected() && sim->now() - last_notify_stats > 5000 && sim->take_notify_stats_changed()) {
+                endpoint->send(link::notify_stats_frame(sim->notify().filter()));
+                last_notify_stats = sim->now();
             }
         }
 #if defined(AGENT_HAVE_SDL3)
         if (win != nullptr) {
             for (auto it = o.shots.begin(); it != o.shots.end();) {
-                if (static_cast<double>(sim.now()) >= it->first * 1000) {
+                if (static_cast<double>(sim->now()) >= it->first * 1000) {
                     win->request_shot(it->second);
                     it = o.shots.erase(it);
                 } else {
                     ++it;
                 }
             }
-            win->set_status(sim.snapshot(), link_label, source_name);
+            win->set_status(sim->snapshot(), link_label, source_name);
             std::vector<std::string> commands;
             if (!win->pump(commands)) {
                 quit = true;
@@ -930,14 +1256,14 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        if (view != nullptr && sim.now() - last_view_status >= 250) {
-            last_view_status = sim.now();
-            const McuStats& m = sim.mcu().stats();
-            const SocStats& s = sim.soc().stats();
-            const TieredInferenceEngine& tiers = sim.soc().inference();
-            const PowerMeter& p = sim.power();
-            const SimTime now = sim.now();
-            const SceneTruth& truth = sim.camera().scene();
+        if (view != nullptr && sim->now() - last_view_status >= 250) {
+            last_view_status = sim->now();
+            const McuStats& m = sim->mcu().stats();
+            const SocStats& s = sim->soc().stats();
+            const TieredInferenceEngine& tiers = sim->soc().inference();
+            const PowerMeter& p = sim->power();
+            const SimTime now = sim->now();
+            const SceneTruth& truth = sim->camera().scene();
             char numbers[640];
             std::snprintf(
                 numbers, sizeof(numbers),
@@ -945,8 +1271,8 @@ int main(int argc, char** argv) {
                 "\"mcu_inferences\":%u,\"mcu_cpu\":%.2f,\"triggers\":%u,\"boots\":%u,\"resumes\":%u,"
                 "\"scenes\":%u,\"awake_pct\":%.1f,\"avg_mw\":%.1f,\"battery_h\":%.2f,"
                 "\"listening\":%s,\"tiers\":{\"soc\":%u,\"phone\":%u,\"cloud\":%u,\"offline\":%u}",
-                config.camera.fps, o.mcu_fps, o.soc_fps, sim.camera().mcu_frames(),
-                sim.camera().soc_frames(), m.inferences,
+                config.camera.fps, o.mcu_fps, o.soc_fps, sim->camera().mcu_frames(),
+                sim->camera().soc_frames(), m.inferences,
                 now > 0 ? 100.0 * static_cast<double>(m.busy_ms) / static_cast<double>(now) : 0.0,
                 m.triggers, s.boots, s.resumes, s.scenes,
                 now > 0 ? 100.0 * static_cast<double>(s.awake_ms) / static_cast<double>(now) : 0.0,
@@ -955,8 +1281,8 @@ int main(int argc, char** argv) {
                 tiers.count(Escalation::local), tiers.count(Escalation::phone),
                 tiers.count(Escalation::cloud), tiers.count(Escalation::automatic));
             std::string status = "{\"type\":\"status\",\"t\":" + std::to_string(now) + ",\"soc\":\"" +
-                                 soc_power_name(sim.soc().power()) + "\",\"agent\":\"" +
-                                 to_string(sim.soc().agent_state()) + "\",\"link\":";
+                                 soc_power_name(sim->soc().power()) + "\",\"agent\":\"" +
+                                 to_string(sim->soc().agent_state()) + "\",\"link\":";
             json::append_string(status, link_label);
             status += ",\"mcu_input\":";
             json::append_string(status, mcu_input);
@@ -978,11 +1304,12 @@ int main(int argc, char** argv) {
             json::append_string(status, std::string(label_name(truth.label)) +
                                             (truth.detail.empty() ? "" : " " + truth.detail));
             status += numbers;
-            const SimSnapshot snap = sim.snapshot();
+            const SimSnapshot snap = sim->snapshot();
             if (snap.imu) {
                 // The IMU panel: verdict, features, and the last 4 s of samples
                 // thinned to ~25 Hz (flat [x, y, z, x, y, z, ...] per sensor).
-                status.pop_back();  // reopen the top-level object
+                // (numbers already closed "tiers"; the top-level object is
+                // still open, so this is just another member of it.)
                 char head[320];
                 std::snprintf(head, sizeof(head),
                               ",\"imu\":{\"activity\":\"%s\",\"zh\":\"%s\",\"conf\":%u,\"gps\":%.1f,"
@@ -1019,11 +1346,13 @@ int main(int argc, char** argv) {
                     ts += sep + std::to_string(static_cast<long long>(snap.t) - static_cast<long long>(x.t));
                     first = false;
                 }
-                status += head + std::string(extra) + a + "]" + g + "]" + ts + "]}}";
+                // The imu object closes here; the top-level object stays open.
+                status += head + std::string(extra) + a + "]" + g + "]" + ts + "]}";
             }
             // The notification panel (ANCS on the SoC, docs/phone-notify.md).
-            status.pop_back();
-            status += ",\"notify\":" + sim.notify_json() + ",\"ui\":" + sim.display().screen_json();
+            // (The top-level object stays open: the panel, the sensors and the
+            // closing brace come after these.)
+            status += ",\"notify\":" + sim->notify_json() + ",\"ui\":" + sim->display().screen_json();
             // Every sensor plug-in's latest reading (sensors.hpp): the
             // non-IMU ones; the IMU panel above already has its details.
             status += ",\"sensors\":[";
@@ -1047,10 +1376,10 @@ int main(int argc, char** argv) {
             }
             status += "]";
             // The micro-display: its pixels as the "oled" stream when they change, and the driver.
-            const IPanel& panel = sim.panel();
-            if (enc != nullptr && panel.stats().version != published_panel && sim.panel_frame()) {
+            const IPanel& panel = sim->panel();
+            if (enc != nullptr && panel.stats().version != published_panel && sim->panel_frame()) {
                 published_panel = panel.stats().version;
-                enc->submit("oled", sim.panel_frame(), false);
+                enc->submit("oled", sim->panel_frame(), false);
             }
             const IPanel::Stats& ps = panel.stats();
             char pnum[400];
@@ -1060,7 +1389,7 @@ int main(int argc, char** argv) {
                           "\"font\":%s,\"name\":",
                           panel.on() ? "true" : "false", panel.apl(), panel.power_mw(), ps.presents, ps.windows, ps.full,
                           static_cast<double>(ps.bytes) / 1024.0, ps.link_ms, ps.last_x, ps.last_y, ps.last_w, ps.last_h,
-                          ps.version, sim.rasterizer().has_font() ? "true" : "false");
+                          ps.version, sim->rasterizer().has_font() ? "true" : "false");
             status += pnum;
             json::append_string(status, panel.spec().name);
             status += ",\"trace\":[";
@@ -1081,23 +1410,30 @@ int main(int argc, char** argv) {
         while (reader.next(line)) {
             handle(line);
         }
-        if (sim.camera().ended()) {
-            log(sim.now(), "相机", "视频播放结束");
+        if (sim->camera().ended()) {
+            log(sim->now(), "相机", "视频播放结束");
             break;
         }
         // Piped input ends the run once the scenario has played out.
-        const bool played = o.scenario.empty() || (sim.scenario_done() &&
-                                                   sim.now() > scenario.end + 8000);
+        const bool played = scenario.steps.empty() || (sim->scenario_done() &&
+                                                       sim->now() > scenario.end + 8000);
         if (reader.eof() && played && o.until_s == 0 && !o.phone && view == nullptr && !o.window) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    std::printf("\n%s\n", sim.report().c_str());
+    // End of one round: the report, then release what holds the simulation
+    // thread (observers, the H.264 encoder) so the next round starts clean.
+    std::printf("\n%s\n", sim->report().c_str());
+    sim->camera_mut().set_observer({});
+    video_encoder.reset();
+    encoder.reset();
+    if (quit) break;  // /quit: stop looping
+    if (o.rounds == 1) break;  // a single run
+    }  // for (round)
     if (advertiser) advertiser->stop();
     if (endpoint) endpoint->stop();
-    sim.camera_mut().set_observer({});
-    encoder.reset();
     if (viewer) viewer->stop();
+    remove_session_temp(session_tmp_dir);
     return 0;
 }

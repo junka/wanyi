@@ -37,14 +37,14 @@
 
 ### 视频作为相机
 
-`--video 文件` 用 ffmpeg 命令行把任意视频解码成相机帧：缩放到工作分辨率（`--width`，默认 640，保持宽高比），按传感器帧率 30 fps 输出，默认循环播放（`--once` 播完即停）。同一帧缓冲同时给两个核：MCU 每秒取 1 帧并缩成 64×48 灰度图（小模型的真实输入），SoC 清醒时每秒取 5 或 10 帧全帧。没有视频时，用按场景标签绘制的合成画面。
+会话包里的 `video` 成员（H.264 裸流或任意 ffmpeg 能读的文件）用 ffmpeg 命令行解码成相机帧：缩放到工作分辨率（`--width`，默认 640，保持宽高比），按传感器帧率 30 fps 输出，默认循环播放（`--once` 播完即停）。同一帧缓冲同时给两个核：MCU 每秒取 1 帧并缩成 64×48 灰度图（小模型的真实输入），SoC 清醒时每秒取 5 或 10 帧全帧。没有视频时，用按场景标签绘制的合成画面。
 
 模拟模型不看像素，靠标注知道画面里是什么。给视频配一份场景脚本（时间与视频时间对齐），或在查看器里随手标注当前画面（“标注”按钮，等同于 `/scene person 张三`）。接入真实模型后，标注就不需要了。
 
 ### 查看器
 
 ```bash
-./build-strict/wanyi_glasses_sim --video walk.mp4 --scenario walk.txt --view --open
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --view --open
 ```
 
 `--view [端口]`（默认 8090，只监听 127.0.0.1）启动本地网页，`--open` 自动打开浏览器。页面内容：
@@ -55,14 +55,20 @@
 - **控制**：对眼镜说话、唤醒词、轻触、跌倒、标注画面。
 - **统计和日志**：MCU 推理与 CPU 占用、触发次数、SoC 清醒比例、各级回答次数、各电源轨能耗，以及按虚拟时间排序的日志。
 
-页面通过 `/events`（SSE）接收事件，按虚拟时间淡出显示行；画面通过 `/frame/<camera|mcu|soc>.jpg` 轮询最新帧。`/stream/<名字>` 提供同样内容的 MJPEG 流，可以用 `ffplay http://127.0.0.1:8090/stream/camera` 播放。JPEG 由内置的基线编码器在单独线程里生成，只编码最新帧，模拟线程从不等待编码。ASan 调试构建下画面帧率会低一些，看画面建议用 Release 构建（`build-strict/`）。
+页面通过 `/events`（SSE）接收事件，按虚拟时间淡出显示行。相机画面走 `/stream/camera.h264`：模拟器把已经解码好的帧编码成一路 Annex-B H.264（同一个流给所有页面，只编码一次），页面用 WebCodecs `VideoDecoder` 解码后画到 canvas 上，满 30 fps，没有逐帧请求。MCU 和 SoC 两个小窗不再单独推流，而是从这张 canvas 里采样：MCU 每秒一次、缩成 64×48（N6 的 NN 通路是边长 nn_size 的方形）并转灰度，SoC 清醒时每 100 ms 一次全帧。微显示屏（`/frame/oled.jpg`）仍然走 JPEG——它是面板自己的像素，不是相机画面。
+
+没有 WebCodecs 的浏览器（或 H.264 编码器起不来时）自动退回旧路径：`/frame/<camera|mcu|soc>.jpg` 轮询，相机 15 fps。`/stream/<名字>` 仍是 MJPEG，可以用 `ffplay http://127.0.0.1:8090/stream/camera` 播放。JPEG 由内置的基线编码器在单独线程里生成，只编码最新帧，模拟线程从不等待编码。H.264 流里每个关键帧都自带 SPS/PPS（编码器本来就每个 IDR 前重发一次，切分器再缓存一份、缺了就补），所以中途打开的页面在下一个关键帧（最多 0.5 s）就能开始解码。
+
+编码默认先试 VAAPI（`h264_vaapi`，本机 Intel/AMD 核显），不行就用 x264 `superfast -tune zerolatency -g 15`。实测 640×360 下，H.264 路径整机 CPU 约 24%（模拟器 2%，解码 ffmpeg 15%，编码 ffmpeg 6%），JPEG 路径约 27%；1280 宽下差距更大（36% vs 51%），因为内置 JPEG 编码器是纯软件、没有 SIMD。带宽也从 480 KB/s 降到约 70 KB/s（640 宽）。
+
+只有页面真的在读 `/stream/camera.h264` 时才编码：没有读者时帧根本不送进编码器（在 observer 里丢掉），所有页面关掉后开销归零；页面中途断开，服务端在空闲的那次唤醒（最多 0.5 s）发现连接已关，随即停止。ffmpeg 和模拟器在同一个进程组里，所以 Ctrl-C 和 SIGTERM 都能传到它；模拟器正常退出时先关编码器的输入（EOF），等它最多 1 秒，还不退就 SIGKILL，不会留下占着端口的孤儿进程。ASan 调试构建下画面帧率会低一些，看画面建议用 Release 构建（`build-strict/`）。
 
 ### 原生窗口（SDL3）
 
 ```bash
 brew install sdl3 sdl3_ttf          # Linux：libsdl3-dev libsdl3-ttf-dev
 cmake --preset strict && cmake --build --preset strict
-./build-strict/wanyi_glasses_sim --video walk.mp4 --scenario walk.txt --window
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --window
 ```
 
 `--window` 打开一个桌面窗口，内容和网页查看器一样：带眼镜显示叠加的相机画面和底部字幕、两个核各自收到的画面、微显示屏、状态和日志。窗口在主线程里随模拟循环一起刷新（约 30 fps），直接上传像素，不经过 JPEG 编码，可以和 `--view` 同时使用。
@@ -90,8 +96,8 @@ node sim/tools/screenshot.mjs http://127.0.0.1:8090/ view.png 3000
 ```bash
 sim/tools/fetch_models.sh --accept-st-license --ocr   # ST 模型为 SLA0044 许可，都不进仓库
 sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4     # 两张公共领域 / CC0 照片拼成的视频
-./build-strict/wanyi_glasses_sim --video /tmp/glasses_demo.mp4 --once \
-  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+SESSION_VIDEO=/tmp/glasses_demo.mp4 sim/tools/make_session.sh sim/sessions/real_vision.tar pov_taps
+./build-strict/wanyi_glasses_sim --session sim/sessions/real_vision.tar --once --mcu n6 \
   --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
   --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models --window
 ```
@@ -105,8 +111,8 @@ sim/tools/make_demo_video.sh /tmp/glasses_demo.mp4     # 两张公共领域 / CC
 ```bash
 brew install llama.cpp
 sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
-./build-strict/wanyi_glasses_sim --video sim/media/pov/walk_nanjing_road.mp4 --once \
-  --scenario sim/scenarios/real_vision.txt --mcu n6 \
+SESSION_VIDEO=sim/media/pov/walk_nanjing_road.mp4 sim/tools/make_session.sh sim/sessions/real_vision.tar pov_taps
+./build-strict/wanyi_glasses_sim --session sim/sessions/real_vision.tar --once --mcu n6 \
   --mcu-model sim/models/st_yoloxn_d033_w025_192.onnx \
   --soc-model sim/models/st_yoloxn_d100_w025_480.onnx --ocr-dir sim/models \
   --soc-vlm --window
@@ -126,7 +132,7 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 
 ### IMU（6 轴）
 
-`--imu FILE.json` 给 MCU 接上一颗 6 轴 IMU。JSON 可以按时段写运动模式（由模拟器合成信号），也可以给录制的原始采样，还可以给 GPS 速度和跌倒时刻。MCU 据此判断静止、步行、跑步、骑行、乘车，并检测跌倒。运动状态随 trigger 传给 SoC，作为场景分类的证据。例如骑行时画面里看不出车把，也能直接判为“出行 › 骑行”。查看器和 SDL 窗口都会显示 IMU 的运动状态、特征和最近 4 秒的加速度与陀螺仪曲线；查看器上还有切换运动模式的按钮。格式、算法和实测见 [imu.md](imu.md)，示例在 `sim/scenarios/imu_commute.json`。
+会话包的 `imu` 成员给 MCU 接上一颗 6 轴 IMU。JSON 可以按时段写运动模式（由模拟器合成信号），也可以给录制的原始采样，还可以给 GPS 速度和跌倒时刻。MCU 据此判断静止、步行、跑步、骑行、乘车，并检测跌倒。运动状态随 trigger 传给 SoC，作为场景分类的证据。例如骑行时画面里看不出车把，也能直接判为“出行 › 骑行”。查看器和 SDL 窗口都会显示 IMU 的运动状态、特征和最近 4 秒的加速度与陀螺仪曲线；查看器上还有切换运动模式的按钮。格式、算法和实测见 [imu.md](imu.md)，示例在 `make_session.sh` 生成的 `imu.json`。
 
 ### 佩戴检测、声音、陀螺仪
 
@@ -136,23 +142,22 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 - 环境声：作为场景大类的证据；
 - 头部动作：转头时跳过模糊帧，低头盯着看时主动读字。
 
-说明见 [sensors.md](sensors.md)，示例在 `sim/scenarios/sensors_day.json`。
+说明见 [sensors.md](sensors.md)，示例在 `make_session.sh` 生成的 `sensors.tar`。
 
 ### 其他传感器（插件）
 
-传感器是可插拔组件（`sim/glasses/sensors.hpp`）：`--sensors FILE.json` 按 `kind` 建出传感器，按 `domain`（`mcu` 常开 / `soc` 仅清醒时读）挂到对应核心的总线。每条读数固定形状（至多 4 个数值、单位、可选文本），应用用 `McuContext::sensor(id)` / `SocContext::sensor(id)` 读最新值。传感器自己的场景命令以它的 id 开头（`temperature set 36.5`），由模拟器按 id 派发——核心不认识它的类型，加一种新传感器只动 `sensors.cpp`。示例（MCU 镜腿温度 + SoC 片内温度）：
+传感器是可插拔组件（`sim/glasses/sensors.hpp`）：会话包的 `sensors` 成员按 `kind` 建出传感器，按 `domain`（`mcu` 常开 / `soc` 仅清醒时读）挂到对应核心的总线。每条读数固定形状（至多 4 个数值、单位、可选文本），应用用 `McuContext::sensor(id)` / `SocContext::sensor(id)` 读最新值。传感器自己的场景命令以它的 id 开头（`temperature set 36.5`），由模拟器按 id 派发——核心不认识它的类型，加一种新传感器只动 `sensors.cpp`。示例（MCU 镜腿温度 + SoC 片内温度，`make_session.sh … sensors` 生成）：
 
 ```bash
-./build-strict/wanyi_glasses_sim --sensors sim/scenarios/sensors_plugins.json \
-    --scenario sim/scenarios/sensor_commands.txt --fast
+./build-strict/wanyi_glasses_sim --session sim/sessions/sensors.tar --fast
 ```
 
 报告、网页查看器和 SDL 窗口都会显示插件传感器的读数；SoC 的传感器在休眠时不读，读数停在最后一次。说明见 [sensors.md](sensors.md) 第 0 节。
 
 ### 仿真手机（手机传感器）
 
-`--phone-sim FILE.json` 在进程内放一部手机，不用真 iPhone。
-- 它的地点、运动、气压、时间来自 JSON 时间线（示例 `sim/scenarios/phone_day.json`）。
+`--phone-sim FILE.json` 在进程内放一部手机，不用真 iPhone（会话包的 `phone` 成员会代替它）。
+- 它的地点、运动、气压、时间来自 JSON 时间线（示例 `sim/configs/phone_day.json`）。
 - 眼镜交给手机的问题，会带上眼镜的场景，手机再按场景附加自己的传感器数据。
 - 模型用 `--cloud` 配置的引擎，没有配置时用本地桩回显。
 
@@ -160,7 +165,7 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 
 手机通知（ANCS）：场景命令 `notify <App ID> <类别> <标题> | <正文>`、`call <名字> [秒数] [answered]`、`clock HH:MM`，过滤规则用 `--notify-rules FILE.json`，或者由连接的手机 App 下发。查看器有“手机通知”面板，可以推送通知，并查看 ANCS 状态、处理结果和各 App 统计；运行报告里有通知和蓝牙唤醒的汇总。见 [phone-notify.md](phone-notify.md)。
 
-全彩显示屏（640×400）上有待机表盘、通知横幅、来电卡、导航、扫码点菜和付款确认等界面，场景见 `sim/scenarios/hud_apps.txt`，各场景的显示方式（通知排队、回答滚动字幕、翻译跟随原文、聆听和危险提醒）见 `sim/scenarios/hud_scenes.txt`，跑步屏（配速、心率区间、距离，导航时背景可选调暗的地图、转向提示或只看数据）见 `sim/scenarios/run_hud.txt`。说明见 [hud-ui.md](hud-ui.md)。
+全彩显示屏（640×400）上有待机表盘、通知横幅、来电卡、导航、扫码点菜和付款确认等界面，场景见 `sim/sessions/hud_apps.tar`，各场景的显示方式（通知排队、回答滚动字幕、翻译跟随原文、聆听和危险提醒）见 `hud_scenes`，跑步屏（配速、心率区间、距离，导航时背景可选调暗的地图、转向提示或只看数据）见 `sim/sessions/run_hud.tar`（都用 `sim/tools/make_session.sh` 生成）。说明见 [hud-ui.md](hud-ui.md)。
 
 ### 第一视角素材
 
@@ -249,29 +254,40 @@ sim.add_app(&app);
 +10s     end
 ```
 
-时间可以写成 `2s`、`1500ms`、`2.5s`，或 `+3s`（相对上一行）。`scene` 的标签有 `none`、`person`、`text`、`hazard`、`hand_gesture`、`object`，后面跟的细节由中模型“读出来”（人名、文字内容等）。示例脚本见 `sim/scenarios/day_walk.txt`。
+时间可以写成 `2s`、`1500ms`、`2.5s`，或 `+3s`（相对上一行）。`scene` 的标签有 `none`、`person`、`text`、`hazard`、`hand_gesture`、`object`，后面跟的细节由中模型“读出来”（人名、文字内容等）。示例脚本见 `sim/sessions/nanjing_walk.tar` 的 `scenario.txt`（`make_session.sh` 生成）。
+
+### 会话包（一次运行的全部输入）
+
+视频、IMU、传感器、定位、导航、网络请求、通知和场景脚本可以打成一个 tar，运行时用 `--session` 一个路径加载：
+
+```bash
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --view
+sim/tools/make_session.sh sim/sessions/nanjing_walk.tar   # 生成示例包
+```
+
+包内是 `manifest.json` 加各份输入：视频用 H.264 裸流，定位/导航/网络/通知用 JSONL（一行一个对象，便于 diff、追加和流式记录），IMU 和传感器沿用各自的 JSON。**仿真数据只从会话包读**，没有单独的 `--video`、`--scenario`、`--imu` 等开关；`--width`、`--mcu-fps`、`--soc-fps` 仍可覆盖包里的相机参数。格式、各 JSONL 的字段和样例见 [session-bundle.md](session-bundle.md)。
 
 ## 6. 命令行
 
 ```bash
 # 快速回放场景并输出报告
-./build/wanyi_glasses_sim --scenario sim/scenarios/day_walk.txt --fast
+./build/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --fast
 
-# 交互：输入文字＝唤醒词+说话；/scene person 张三、/wake、/tap、/fall、/status、/report、/play 文件、/quit
-./build/wanyi_glasses_sim
+# 交互：输入文字＝唤醒词+说话；/scene person 张三、/wake、/tap、/swipe f|b、/fall、/status、/report、/quit
+./build/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar
 
 # 视频 + 浏览器查看器（SoC 5 fps）
-./build-strict/wanyi_glasses_sim --video walk.mp4 --scenario walk.txt --soc-fps 5 --view --open
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --soc-fps 5 --view --open
 
 # 与手机互联（手机：设置 → AI 眼镜，输入配对码）；复杂问题交给手机 Agent
-./build/wanyi_glasses_sim --phone --pair-code 246802 --scenario sim/scenarios/day_walk.txt
+./build/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --phone --pair-code 246802
 
 # SoC 直连云端大模型（不经过手机）；--prefer cloud 时云端优先
 ANTHROPIC_API_KEY=… ./build/wanyi_glasses_sim --cloud claude
 OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://api.deepseek.com/v1 --cloud-model deepseek-chat
 ```
 
-视频相关：`--video`、`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`、`--imu FILE.json`、`--sensors FILE.json`（其他传感器插件，见 [sensors.md](sensors.md)）、`--panel FILE.json`（微显示光机，见 [hud-ui.md](hud-ui.md)）、`--phone-sim FILE.json`、`--notify-rules FILE.json`。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
+会话包：`--session FILE.tar`（必需，见 [session-bundle.md](session-bundle.md)）。相机覆盖：`--once`、`--width`、`--mcu-fps`（默认 1）、`--soc-fps`（默认 10）。查看器：`--view [端口]`、`--open`；原生窗口：`--window`、`--font`、`--shot 秒:文件`（这些都不能和 `--fast` 同时用）。真实模型：`--mcu generic|n6`、`--mcu-model`、`--mcu-model-ms`、`--mcu-threshold`、`--soc-model`、`--ocr-dir`、`--ocr-ignore x0,y0,x1,y1`、`--soc-vlm [URL]`、`--soc-vlm-dir`、`--llama-server`、`--soc-vlm-vit-ms`、`--soc-vlm-prefill-tps`、`--soc-vlm-tps`、`--soc-vlm-watch`、`--panel FILE.json`（微显示光机，见 [hud-ui.md](hud-ui.md)）、`--phone-sim FILE.json`（或用包内的 `phone` 成员）、`--notify-rules FILE.json`（或用包内的 `notify_rules` 成员）。循环：`--loop [N]` 把整个会话反复回放（不给 N 就无限循环），每一轮重建模拟器，虚拟时钟和所有节点从零开始，视频从头播；`/quit` 或关闭页面结束。`--fast` 不能和 `--loop` 同用。其他选项：`--seed N`（随机种子）、`--until 秒`、`--speed N`、`--no-apps`（不装示例应用）、`--port`、`--no-mdns`、`--name`、`--state 目录`。
 
 ## 7. 走向真机
 

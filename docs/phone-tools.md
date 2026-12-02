@@ -80,7 +80,7 @@ iPhone 14（iOS 18.6.2）实测：
 
 ## 6. 模拟器
 
-`--phone-sim` 的 JSON 可以带 `calendar`、`reminders`、`contacts`（格式见 `sim/glasses/phone_sim.hpp`，示例在 `sim/scenarios/phone_day.json`）。仿真手机的 `PhoneContextEngine` 会把 `phone_lookup` 提供给模型，用 `--cloud` 接一个能调工具的模型就能看到完整流程。本地的 InternVL 1B 不会调工具，会直接编答案，所以不能用它验证这条路径。
+`--phone-sim` 的 JSON 可以带 `calendar`、`reminders`、`contacts`（格式见 `sim/glasses/phone_sim.hpp`，示例在 `sim/configs/phone_day.json`）。仿真手机的 `PhoneContextEngine` 会把 `phone_lookup` 提供给模型，用 `--cloud` 接一个能调工具的模型就能看到完整流程。本地的 InternVL 1B 不会调工具，会直接编答案，所以不能用它验证这条路径。
 
 ## 7. 局限与后续
 

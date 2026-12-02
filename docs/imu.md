@@ -91,7 +91,7 @@
 **命令行与场景脚本**：
 
 ```bash
-./build-strict/wanyi_glasses_sim --imu sim/scenarios/imu_commute.json --video … --soc-vlm
+./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --soc-vlm   # 包内 IMU：静止→步行→骑行…
 ```
 
 场景脚本里可以临时切换：`+5s motion ride 18`（模式和可选的 GPS 速度）、`+2s imu_fall`（经 IMU 信号合成一次跌倒，区别于直接注入传感器事件的 `fall`）。
@@ -109,7 +109,7 @@
 
 ## 5. 实测
 
-**整段通勤**（`sim/scenarios/imu_commute.json`，无视频）：
+**整段通勤**（`sim/tools/make_session.sh` 生成的 `nanjing_walk.tar` 里的 `imu.json`，无视频）：
 
 | 脚本 | MCU 判定 |
 | --- | --- |

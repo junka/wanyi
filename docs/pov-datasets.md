@@ -41,7 +41,7 @@ sim/tools/fetch_models.sh --accept-st-license --ocr
 sim/tools/eval_pov.sh                 # 每条片段一行 Markdown 结果
 ```
 
-每条片段都用真实模型跑：MCU 用 STM32N6 配置和 192 人体检测模型（每秒 1 帧），SoC 用 COCO 80 类 480 模型加 PP-OCRv4。场景脚本 `sim/scenarios/pov_taps.txt` 里只有“每 15 秒轻触一次”（相当于问“前面是什么”），其余全部由画面决定。片段目录里的 `<名字>.ocr_ignore` 记录了视频自带叠加层的位置，评估时作为 `--ocr-ignore` 传入。
+每条片段都用真实模型跑：MCU 用 STM32N6 配置和 192 人体检测模型（每秒 1 帧），SoC 用 COCO 80 类 480 模型加 PP-OCRv4。场景脚本（`make_session.sh … pov_taps` 生成的包里的 `scenario.txt`）里只有“每 15 秒轻触一次”（相当于问“前面是什么”），其余全部由画面决定。片段目录里的 `<名字>.ocr_ignore` 记录了视频自带叠加层的位置，评估时作为 `--ocr-ignore` 传入。
 
 ## 3. 结果
 

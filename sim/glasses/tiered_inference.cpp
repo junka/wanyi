@@ -152,9 +152,15 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
         if (local_engine_ != nullptr && local_engine_->submit(request, slot->inner)) {
             slot->kind = Kind::local_engine;
             slot->engine = local_engine_;
+            ++health_.requests;
             // The target's caches change in submission order, as on the SoC.
             slot->cost = vlm_.admit(plan, frames);
             if (cost_note_) cost_note_(event_id, slot->cost);
+        } else if (local_engine_ != nullptr) {
+            // The engine refused the request: the simulated model answers.
+            ++health_.requests;
+            ++health_.failed;
+            ++health_.fell_back;
         }
     } else if (tier == Escalation::automatic) {
         slot->kind = Kind::offline;
@@ -192,8 +198,13 @@ PollStatus TieredInferenceEngine::poll(RequestId id, AgentDecision& decision) no
                 if (status == PollStatus::ready) {
                     slot->result = decision_out;
                 } else {
-                    // The host model failed: the simulated answer stands in.
+                    // The host model failed: the simulated answer stands in,
+                    // and the failure is counted so the run can report it.
+                    // Nothing extra is shown: the wearer sees a normal reply,
+                    // which is exactly why the count has to be readable later.
                     local_error_ = "local model failed";
+                    ++health_.failed;
+                    ++health_.fell_back;
                     slot->result = local_.answer(slot->request);
                 }
                 // Target timing: first token, then the reply's tokens.

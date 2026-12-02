@@ -145,6 +145,22 @@ public:
         (void)x;
         (void)y;
     }
+    // The phone's answer to an app's internet request (a menu behind a table
+    // code, an order confirmation), from the session's recorded traffic
+    // (app_network.hpp). Null when nothing recorded matches: the app falls
+    // back to its own data.
+    virtual std::string lookup_app(const std::string& url) const {
+        (void)url;
+        return {};
+    }
+    // The route the phone's maps app has for this destination (a session's
+    // navigation.jsonl, navigation_replay.hpp): the app starts navigation
+    // with it instead of inventing one. False when the phone has none.
+    virtual bool phone_route(const std::string& dest, NavRoute& out) const {
+        (void)dest;
+        (void)out;
+        return false;
+    }
     virtual void start_navigation(const NavRoute& route) { (void)route; }
     virtual void stop_navigation() {}
     virtual bool navigating() const { return false; }

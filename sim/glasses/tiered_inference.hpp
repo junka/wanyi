@@ -62,6 +62,18 @@ public:
     // True: phone before cloud (the phone has the user's context and pays
     // for the model); false: cloud first (lower latency without the phone).
     void set_prefer_phone(bool prefer) { prefer_phone_ = prefer; }
+    // The local engine's failures, and how many of them were covered by the
+    // simulated answer. Not reported live: a degraded reply looks like any
+    // other reply on the display, so the count is read after the run (report,
+    // trace) instead of interrupting the wearer. failed == fell_back means
+    // every local failure was hidden behind SimLocalLlm's answer.
+    struct LocalHealth {
+        std::uint32_t requests = 0;   // local-engine submits
+        std::uint32_t failed = 0;     // submissions that failed or errored
+        std::uint32_t fell_back = 0;  // failures answered by the simulated model
+        bool degraded() const noexcept { return fell_back != 0; }
+    };
+    const LocalHealth& local_health() const noexcept { return health_; }
     void set_hint_lookup(HintLookup lookup) { hints_ = std::move(lookup); }
     // A real model for the local tier (async, e.g. an OpenAI-compatible
     // llama.cpp server); the simulated ILocalLlm still decides what is local.
@@ -138,6 +150,7 @@ private:
     SimTime npu_ms_ = 0;
     SimTime cpu_ms_ = 0;
     std::string local_error_;
+    LocalHealth health_;
 };
 
 // Rough token count of a reply for the timing model: one per CJK character,
