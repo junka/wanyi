@@ -34,8 +34,27 @@ struct ChatConfig {
     bool per_request_tools = false;
     // Sent when set: an output cap (0 omits it) and the sampling
     // temperature (negative omits it; 0 is greedy, matching on-device builds).
+    //
+    // max_tokens means different things per model family, so the cap belongs
+    // to the engine, not to a shared default:
+    //   - a reasoning model (cloud: DeepSeek-V4, o-series, ...) spends
+    //     max_tokens on its reasoning first. A cap sized for the answer cuts
+    //     the reasoning off and the reply arrives empty
+    //     ("empty reply (finish_reason length)"). Leave it 0 (omitted) or
+    //     large for these.
+    //   - a small on-device model that answers directly (InternVL3.5-1B on
+    //     the SoC) finishes in a handful of tokens (measured 2-12, and the
+    //     same at caps from 32 to 512). There the cap only stops a runaway,
+    //     so a small value is safe and bounds a bad prompt's cost.
     std::uint32_t max_tokens = 0;
     double temperature = -1;
+    // Sent as "stop". A small on-device model can fall into exact repetition
+    // when the prompt invites it (a repeated question, a long OCR line); a
+    // sentence terminator plus a newline ends the turn before the loop
+    // starts. Measured on InternVL3.5-1B: without it, "这是汽车？" x12 loops
+    // for 14 passes; with it the answer is 3 tokens. Do not combine with a
+    // repeat penalty: it changed a loop from period 6 to period 12.
+    std::vector<std::string> stop;
     // Replaces the shared agent system prompt when set.
     std::string system_prompt;
     // Appended to the shared agent system prompt (not to system_prompt): the

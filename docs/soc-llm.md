@@ -148,7 +148,7 @@ Qwen3.5-0.8B 的几个特点：
 | 输入 | 固定 1 块 448×448 = 256 个视觉 token | 模拟器把帧缩放到 448×448 再发送，实测提示中只有一块 |
 | 上下文 | 2k，KV fp16 | `-c 2048`，KV f16 |
 | 解码 | 贪心 | `temperature 0` |
-| 回答长度 | 64 token 上限 | `max_tokens 64` |
+| 回答长度 | 不设软上限，靠停止序列 | `max_tokens 64`（只防失控，不限定回答长度），`stop: ["。", "\n"]` |
 | 执行位置 | Hexagon NPU | Mac 的 Metal GPU；与真机执行位置无关，只看模型效果 |
 | 延迟 | 待真机实测 | 按目标计时与缓存折算：首字 = 固定开销 + ViT（`--soc-vlm-vit-ms`，默认 800）× 未缓存帧数 + 未缓存 token ÷ `--soc-vlm-prefill-tps`（默认 700），之后按 `--soc-vlm-tps`（默认 20）生成；见 [soc-prompts.md](soc-prompts.md) |
 
@@ -156,7 +156,17 @@ Qwen3.5-0.8B 的几个特点：
 
 提示设计和前缀 / ViT 缓存见 [soc-prompts.md](soc-prompts.md)。1B 模型带上“近期对话”记忆时会照抄上一轮的回答（三个不同问题都答“这是一个商业区，可能位于中国。”），不看图也不看问题。去掉记忆、换成简短的中文专用系统提示后，回答能对上问题（“前面有人吗”→“是的，前面有行人。”）。所以本地层只发送当前问题和一张图，不带记忆和任务上下文；需要上下文的追问交给手机或云端。生产编译时应使用同样的提示。
 
-### 7.7 补充来源
+### 7.7 输出长度与退化（实测，2026-12-01）
+
+在真模型上（ModelScope 的 `bartowski/OpenGVLab_InternVL3_5-1B-GGUF` Q4_K_M + f16 mmproj，llama.cpp b12887，同一套提示）：
+
+- **`max_tokens` 不限定回答长度**。cap 从 32 到 512，`ask`/`describe`/`translate` 的输出完全一样（4 / 12 / 2 token），因为模型自己就停了（`finish_reason stop`）。所以 64 是"防失控的上限"，不是"回答预算"。带 reasoning 的云端模型正相反：cap 先被 reasoning 吃满，回答变成空串——**两类的 cap 必须分开配置**（模拟器：`--soc-vlm-max-tokens` 与 `--cloud-max-tokens`，云端默认 0 即不发送）。
+- **退化的形态是复读，不是变长**。重复的问题（`这是汽车？` ×12）会输出 14 遍同样的话；超长 OCR 行会回显并复读。调 cap 治不了。
+- **停止序列是零成本的控制**。加 `stop: ["。", "\n"]` 后，上面两例分别变成 3 token 和 10 token 且不再复读；正常回答只在末尾少一个句号。**不要同时开 `repeat_penalty`**：它把长 OCR 的复读周期从 6 变成 12，更糟。
+- **约束解码比省 token 更强**。`classify_domain` 用 `response_format: json_schema` 后，输出从带 Markdown 和中文字段名的 14–17 token，变成恒合法的 `{"domain": "indoor"}`（14–15 token）——正确性由语法保证，不靠提示词。
+- **本地模型失败目前会被模拟回答掩盖**（`SimLocalLlm` 兜底）。这在日志里看不出差别，所以模拟器的运行报告新增一行 `SoC 本地模型：请求 N，失败 M（其中 M 次由模拟回答代替）`。不上报给用户：眼镜上看到的就是一句正常回答，事后看报告即可。
+
+### 7.8 补充来源
 
 - [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B)，[Qwen3-VL-2B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct)，[InternVL3.5-1B](https://huggingface.co/OpenGVLab/InternVL3_5-1B)，[SmolVLM2-500M](https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct)，[LFM2-VL-450M](https://huggingface.co/LiquidAI/LFM2-VL-450M)
 - GGUF 版本（模拟器用）：[bartowski/OpenGVLab_InternVL3_5-1B-GGUF](https://huggingface.co/bartowski/OpenGVLab_InternVL3_5-1B-GGUF)（InternVL3.5 为 Apache-2.0 许可）

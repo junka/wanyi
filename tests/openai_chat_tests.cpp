@@ -91,6 +91,29 @@ bool test_custom_prompt() {
     return ok;
 }
 
+bool test_stop_and_cap() {
+    // The cap is per model family (ChatConfig::max_tokens): omitted at 0,
+    // sent when set. Stop sequences are sent only when configured.
+    openai::ChatConfig config = sample_config();
+    json::Value v;
+    std::string error;
+    bool ok = expect(json::parse(openai::build_chat_body(config, sample_request()), v, error),
+                     "default body is valid JSON");
+    ok = expect(v.get("max_tokens") == nullptr && v.get("stop") == nullptr,
+                "no cap and no stop are sent by default") && ok;
+
+    config.max_tokens = 64;
+    config.stop = {"。", "\n"};
+    ok = expect(json::parse(openai::build_chat_body(config, sample_request()), v, error),
+                "stop body is valid JSON") && ok;
+    const json::Value* stop = v.get("stop");
+    ok = expect(v.get("max_tokens") != nullptr && stop != nullptr &&
+                    stop->kind == json::Value::Kind::array && stop->array.size() == 2 &&
+                    stop->array.at(0).str() == "。" && stop->array.at(1).str() == "\n",
+                "the cap and both stop sequences are sent when set") && ok;
+    return ok;
+}
+
 bool test_user_parts_order() {
     openai::ChatConfig config = sample_config();
     config.vision = true;
@@ -240,6 +263,7 @@ int main() {
     bool ok = test_url();
     ok = test_body() && ok;
     ok = test_custom_prompt() && ok;
+    ok = test_stop_and_cap() && ok;
     ok = test_user_parts_order() && ok;
     ok = test_images() && ok;
     ok = test_tool_steps() && ok;

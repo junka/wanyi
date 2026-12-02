@@ -154,6 +154,16 @@ std::string build_chat_body(const ChatConfig& config, const InferenceRequest& re
         std::snprintf(t, sizeof(t), ",\"temperature\":%.2f", config.temperature);
         body += t;
     }
+    if (!config.stop.empty()) {
+        body += ",\"stop\":[";
+        for (std::size_t i = 0; i < config.stop.size(); ++i) {
+            if (i != 0) {
+                body += ',';
+            }
+            json::append_string(body, config.stop[i]);
+        }
+        body += ']';
+    }
     if (config.response_format) {
         const std::string format = config.response_format(request);
         if (!format.empty()) {
