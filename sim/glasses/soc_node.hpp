@@ -81,7 +81,7 @@ struct SocStats {
 
 class SocNode : private SocContext {
 public:
-    SocNode(SocConfig config, MipiCamera& camera, IIpcLink& ipc, ISceneModel& scene_model,
+    SocNode(SocConfig config, ICamera& camera, IIpcLink& ipc, ISceneModel& scene_model,
             SimLocalLlm& local_llm, ISpeaker& speaker, PowerMeter& power, SocBackends backends,
             LogSink log);
     ~SocNode() override;
@@ -201,7 +201,7 @@ private:
     void deliver_reply(const AgentResponse& response);
 
     SocConfig config_;
-    MipiCamera& camera_;
+    ICamera& camera_;
     IIpcLink& ipc_;
     ISceneModel& scene_model_;
     SimLocalLlm& local_llm_;

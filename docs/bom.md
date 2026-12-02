@@ -155,10 +155,10 @@ PDM 麦克风 ×4 ──(同一 PDM 时钟)──> STM32N6 MDF1（6 路串行通
 | --- | --- | --- |
 | MEMS 麦克风阵列（2–4 颗） | [sensors.md](sensors.md) 声音事件 | BOM 已列“声学”一行；具体型号接入方式见 4a 节 |
 | 开放式扬声器单体 | `Display` 的播报、TTS | BOM “声学”一行已包含扬声器，型号与声压待实测 |
-| 线性振动马达 + 驱动 | `McuSkill::haptic()`、`app_api.hpp` 的 `haptic()` | 危险提醒和跌倒都靠它 |
+| 线性振动马达 + 驱动 | `IHaptics`（[glasses-sim.md](glasses-sim.md) 第 7 节） | 危险提醒和跌倒都靠它；若最终决定不装这颗件，用 `DetachedHaptics`，振动调用变成空操作 |
 | 镜腿触控板 / 触摸 IC | `temple touchpad`、轻触确认付款 | 付款的二次确认入口 |
 | 鼻托佩戴检测（红外接近或电容） | [sensors.md](sensors.md) 佩戴检测 | 摘下要关相机、停跌倒检测 |
-| 天线与射频匹配、共存滤波 | `Rail::radio` 的功耗假设 | Wi-Fi/BLE 内置不等于天线免费 |
+| 天线与射频匹配、共存滤波 | `rail::kRadio` 的功耗假设 | Wi-Fi/BLE 内置不等于天线免费 |
 | 显示驱动桥 / 光机驱动与温控 | [hud-ui.md](hud-ui.md) DCS 驱动 | 取决于光机接口，可能需要桥接芯片 |
 | 电池保护板、FPC 连接器 | — | 通常并入结构件与组装的报价，需确认 |
 | 闪光灯 / IR-cut（若主摄要拍照） | — | 低照度拍摄和白天色彩都需要 |

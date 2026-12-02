@@ -4,6 +4,10 @@
 
 namespace agent::glasses {
 
+std::unique_ptr<ICamera> make_camera(const CameraConfig& config) {
+    return std::make_unique<MipiCamera>(config);
+}
+
 MipiCamera::MipiCamera(CameraConfig config)
     : config_(config), source_(std::make_unique<SyntheticSource>(config.width, config.height)) {}
 

@@ -192,7 +192,9 @@ sim/tools/fetch_models.sh --internvl          # 约 1.1 GB，不进仓库
 | 部分 | 运行在 | 约束 | 能做什么 |
 | --- | --- | --- | --- |
 | `McuSkill` | MCU 感知/传感任务 | 有界、无堆分配、不阻塞（将来按 FreeRTOS 编译） | 看每个小模型结果和传感器事件；`show()`、`haptic()`；填写 `Trigger` 唤醒 SoC |
-| `SocApp` | SoC（Linux） | 普通 C++ | 声明要哪些触发（`wants`），是否需要中模型分析（`needs_scene`）；`show`、`speak`、`ask`（可指定 `Escalation`）、`keep_awake`、`take_utterance`；在 `on_reply` 里处理 Agent 的回答 |
+| `SocApp` | SoC（Linux） | 普通 C++ | 声明要哪些触发（`wants`），是否需要中模型分析（`needs_scene`）；`show`、`speak`、`ask`（可指定 `Escalation`）、`keep_awake`、`take_utterance`、`sensor(id)`；在 `on_reply` 里处理 Agent 的回答 |
+
+两个上下文都能读传感器：`McuContext::sensor(id)` 读 MCU 上常开的传感器，`SocContext::sensor(id)` 读 SoC 清醒时读的那些（[sensors.md](sensors.md) 第 0 节）。不认识的返回 null。
 
 最小例子：看到“二维码”时唤醒 SoC，并把识别结果交给手机处理：
 
@@ -278,11 +280,13 @@ OPENAI_API_KEY=… ./build/wanyi_glasses_sim --cloud openai --cloud-url https://
 | `SimTinyModel` / `VisionTinyModel` | STM32N6 上由 ST Edge AI Core 编译的同一个 int8 模型（Neural-ART NPU），输入是 ISP 的 NN 通路 |
 | `SimSceneModel`、`SimLocalLlm`（或 `--soc-vlm` 的 llama.cpp） | SoC 上的中等视觉模型和 InternVL3.5-1B（QAIRT 编译，只在 NPU 上运行） |
 | `IPanel`（`MicroLedPanel` 是参考光机驱动） | 另一颗光机的驱动：`--panel` 给出尺寸和功耗，或用 `set_panel()` 换一个 `IPanel` 实现 |
-| `MipiCamera` + `VideoFileSource` | 真实传感器：SoC 侧 V4L2，MCU 侧 DCMI/CSI 驱动；分路由硬件完成，MCU 侧缩略图由 ISP 或硬件缩放产生 |
+| `ICamera`（`MipiCamera` 是参考实现，`VideoFileSource` 是其像素来源） | 真实传感器：SoC 侧 V4L2，MCU 侧 DCMI/CSI 驱动；实现 `ICamera`，用 `set_camera()` 换掉 |
 | `IIpcLink`（`IpcLink` 是模拟 UART） | UART/SPI 驱动：实现 `IIpcLink` 的五个方法，用 `set_ipc_link()` 换掉模拟链路；帧格式（`encode_ipc` / `decode_ipc`）不变，MCU 侧没有 JSON、没有堆分配 |
 | `McuNode` 的各个“任务” | FreeRTOS 任务和队列（帧队列深度 2、传感器队列深度 8），`McuSkill` 原样编译 |
 | SoC 电源状态 | 真实的挂起/恢复（suspend-to-RAM）与 GPIO 唤醒线 |
 | `ISpeaker`（`Speaker` 是参考实现） | 真实音频通路：实现 `ISpeaker`，用 `set_speaker()` 换掉 |
+| `IHaptics`（`HapticMotor` 是参考实现，`DetachedHaptics` 是没装马达） | 真实马达驱动；设计里没有这颗件（[bom.md](bom.md)），代码已有的振动调用按插件建模，`set_haptics()` 换实现 |
+| `link::IPhoneLink`（`AncsGattPhone` 是模拟 iPhone） | 手机侧链路的另一个实现（桥接真机、回放日志）：实现 `IPhoneLink`，用 `set_phone_link()` 换掉；会话（`AncsSession`）和通知中心不变 |
 | 手机、云端 | 已有的 `platform/link`（局域网链路）与 curl 版 Claude / OpenAI 兼容引擎 |
 
 ## 8. 当前限制

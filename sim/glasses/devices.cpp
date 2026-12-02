@@ -43,4 +43,11 @@ void Speaker::say(SimTime t, const std::string& text) {
     }
 }
 
+void HapticMotor::pulse(SimTime t) {
+    ++pulses_;
+    if (log_) {
+        log_(t, "MCU", "振动");
+    }
+}
+
 }  // namespace agent::glasses

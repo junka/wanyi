@@ -47,7 +47,8 @@ struct McuStats {
 
 class McuNode : private McuContext {
 public:
-    McuNode(ITinyModel& model, IIpcLink& ipc, Display& display, PowerMeter& power, LogSink log);
+    McuNode(ITinyModel& model, IIpcLink& ipc, Display& display, IHaptics& haptics, PowerMeter& power,
+            LogSink log);
     ~McuNode() override;
 
     void add_skill(McuSkill* skill);
@@ -79,7 +80,7 @@ public:
     void set_perception_observer(PerceptionObserver observer) { observer_ = std::move(observer); }
     const McuStats& stats() const { return stats_; }
     bool soc_awake() const override { return soc_awake_; }
-    std::uint32_t haptics() const { return haptics_; }
+    std::uint32_t haptics() const { return haptics_.pulses(); }
     // A call the SoC asked the MCU to ring for (pulses run here, the SoC sleeps).
     bool ringing() const { return ring_until_ != 0; }
     // Turn-by-turn guidance: the route comes once from the SoC; progress
@@ -147,6 +148,7 @@ private:
     ITinyModel& model_;
     IIpcLink& ipc_;
     Display& display_;
+    IHaptics& haptics_;
     PowerMeter& power_;
     LogSink log_;
     std::vector<McuSkill*> skills_;
@@ -166,7 +168,6 @@ private:
     FramePtr in_model_;
     SimTime model_done_at_ = 0;
     bool soc_awake_ = false;
-    std::uint32_t haptics_ = 0;
     SimTime ring_until_ = 0, next_ring_ = 0;
     int ring_pulses_ = 0;
     std::string ring_caller_, ring_via_;

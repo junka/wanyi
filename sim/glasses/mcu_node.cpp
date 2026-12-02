@@ -85,8 +85,9 @@ private:
     McuNode& mcu_;
 };
 
-McuNode::McuNode(ITinyModel& model, IIpcLink& ipc, Display& display, PowerMeter& power, LogSink log)
-    : model_(model), ipc_(ipc), display_(display), power_(power), log_(std::move(log)) {
+McuNode::McuNode(ITinyModel& model, IIpcLink& ipc, Display& display, IHaptics& haptics,
+                 PowerMeter& power, LogSink log)
+    : model_(model), ipc_(ipc), display_(display), haptics_(haptics), power_(power), log_(std::move(log)) {
     rules_ = std::make_unique<Rules>();
     tools_ = std::make_unique<Tools>(*this);
     output_ = std::make_unique<Output>(*this);
@@ -264,12 +265,7 @@ void McuNode::run_ui() {
     display_.set_card(now_, HudLayer::caption, std::move(card));
 }
 
-void McuNode::haptic() {
-    ++haptics_;
-    if (log_) {
-        log_(now_, "MCU", "振动");
-    }
-}
+void McuNode::haptic() { haptics_.pulse(now_); }
 
 void McuNode::send_trigger(const Trigger& trigger, const char* skill_name) {
     IpcMessage message;

@@ -114,4 +114,47 @@ private:
     std::unique_ptr<ISpeaker> speaker_;
 };
 
+// The haptic motor (a coin or LRA driver hanging off the MCU). The design
+// has no such part (docs/bom.md), but the code that buzzes for falls, calls
+// and alerts already exists, so it is modelled as a plug-in: a port can
+// supply a real driver, and DetachedHaptics makes "no motor fitted" an
+// explicit, silent implementation.
+class IHaptics {
+public:
+    virtual ~IHaptics() = default;
+    virtual void pulse(SimTime t) = 0;
+    virtual std::uint32_t pulses() const = 0;
+};
+
+class HapticMotor final : public IHaptics {
+public:
+    explicit HapticMotor(LogSink log) : log_(std::move(log)) {}
+    void pulse(SimTime t) override;
+    std::uint32_t pulses() const override { return pulses_; }
+
+private:
+    LogSink log_;
+    std::uint32_t pulses_ = 0;
+};
+
+// No motor fitted: accepts pulses, counts nothing, logs nothing.
+class DetachedHaptics final : public IHaptics {
+public:
+    void pulse(SimTime t) override { (void)t; }
+    std::uint32_t pulses() const override { return 0; }
+};
+
+// A stable handle like SpeakerPort: the MCU keeps a reference while the
+// simulator swaps the motor in or out (set_haptics).
+class HapticsPort final : public IHaptics {
+public:
+    explicit HapticsPort(std::unique_ptr<IHaptics> motor) : motor_(std::move(motor)) {}
+    void pulse(SimTime t) override { motor_->pulse(t); }
+    std::uint32_t pulses() const override { return motor_->pulses(); }
+    IHaptics* get() const { return motor_.get(); }
+
+private:
+    std::unique_ptr<IHaptics> motor_;
+};
+
 }  // namespace agent::glasses

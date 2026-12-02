@@ -33,7 +33,7 @@ private:
     SocNode& soc_;
 };
 
-SocNode::SocNode(SocConfig config, MipiCamera& camera, IIpcLink& ipc, ISceneModel& scene_model,
+SocNode::SocNode(SocConfig config, ICamera& camera, IIpcLink& ipc, ISceneModel& scene_model,
                  SimLocalLlm& local_llm, ISpeaker& speaker, PowerMeter& power, SocBackends backends,
                  LogSink log)
     : config_(config),

@@ -35,8 +35,9 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
       log_(std::move(log)),
       display_(log_),
       speaker_(std::make_unique<Speaker>(log_)),
+      haptics_(std::make_unique<HapticMotor>(log_)),
       power_(config_.power),
-      camera_(config_.camera),
+      camera_(make_camera(config_.camera)),
       ipc_port_(make_ipc_link(config_.ipc)),
       tiny_model_(config_.seed, config_.tiny_model),
       scene_model_(config_.scene_model_ms),
@@ -44,7 +45,7 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
       panel_(make_panel(config_.panel)) {
     custom_tiny_ = std::move(tiny);
     ITinyModel& model = custom_tiny_ ? *custom_tiny_ : static_cast<ITinyModel&>(tiny_model_);
-    mcu_ = std::make_unique<McuNode>(model, ipc_port_, display_, power_, log_);
+    mcu_ = std::make_unique<McuNode>(model, ipc_port_, display_, haptics_, power_, log_);
     custom_scene_ = std::move(scene);
     ISceneModel& scene_model =
         custom_scene_ ? *custom_scene_ : static_cast<ISceneModel&>(scene_model_);
@@ -94,10 +95,39 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
         spk->account_power(&power_, config_.power.amp_mw);
     }
     // The SoC's BlueZ side of ANCS, and an iPhone in range that connects.
-    ancs_ = std::make_unique<link::AncsSession>(phone_gatt_, soc_->notify().listener());
+    auto gatt = std::make_unique<link::AncsGattPhone>(phone_ancs_);
+    phone_ = std::move(gatt);
+    ancs_ = std::make_unique<link::AncsSession>(phone_->ble(), soc_->notify().listener());
     soc_->set_notify_worn([mcu] { return mcu->worn(); });
     ancs_->start(0);
-    phone_gatt_.connect();
+    phone_->connect();
+}
+
+void GlassesSimulator::set_phone_link(std::unique_ptr<link::IPhoneLink> phone) {
+    if (!phone) return;
+    // The session drives the new backend; restart the connection so it
+    // re-advertises and picks up whatever the phone already has.
+    phone_ = std::move(phone);
+    ancs_ = std::make_unique<link::AncsSession>(phone_->ble(), soc_->notify().listener());
+    ancs_->start(static_cast<std::uint32_t>(now_));
+    phone_->connect();
+}
+
+void GlassesSimulator::set_camera(std::unique_ptr<ICamera> camera) {
+    if (!camera) return;
+    // Carry the scenario's current annotation over to the replacement.
+    const SceneTruth truth = camera_.scene();
+    camera_ = CameraPort(std::move(camera));
+    camera_.set_scene(truth);
+    // Rewire what the old camera held: both receivers and the gyro probe.
+    McuNode* mcu = mcu_.get();
+    SocNode* soc = soc_.get();
+    camera_.set_mcu_sink([mcu](const FramePtr& frame) { mcu->on_frame(frame); });
+    camera_.set_soc_sink([soc](const FramePtr& frame) { soc->on_frame(frame); });
+    camera_.set_gyro_probe([this] {
+        const ImuSimulator* imu = this->imu();
+        return imu != nullptr ? imu->gyro_rate() : 0.0f;
+    });
 }
 
 void GlassesSimulator::set_speaker(std::unique_ptr<ISpeaker> speaker) {
@@ -515,7 +545,7 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
             error = "notify takes <app id> <other|social|schedule|email|news|...> <title> | <text>";
             return false;
         }
-        phone_ancs_.post(post);
+        phone_->post(post);
     } else if (step.command == "call") {
         // call <name> [seconds] [answered]
         std::istringstream args(step.args);
@@ -533,7 +563,7 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         post.flags = link::kAncsPositiveAction | link::kAncsNegativeAction;
         post.title = end.caller;
         post.message = "来电";
-        end.uid = phone_ancs_.post(post);
+        end.uid = phone_->post(post);
         end.at = now_ + static_cast<SimTime>(seconds * 1000);
         end.answered = answered == "answered";
         call_ends_.push_back(end);
@@ -553,9 +583,9 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         swipe(step.args == "f");
     } else if (step.command == "phone_ble") {
         if (step.args == "off") {
-            phone_gatt_.drop();
+            phone_->drop();
         } else if (step.args == "on") {
-            phone_gatt_.connect();
+            phone_->connect();
         } else {
             error = "phone_ble takes off|on";
             return false;
@@ -640,21 +670,21 @@ void GlassesSimulator::step(SimTime t) {
         }
         const CallEnd end = call_ends_[i];
         call_ends_.erase(call_ends_.begin() + static_cast<std::ptrdiff_t>(i));
-        phone_ancs_.remove(end.uid);
+        phone_->remove(end.uid);
         if (!end.answered) {
             link::AncsPhoneModel::Post missed;
             missed.app_id = "com.apple.mobilephone";
             missed.category = link::AncsCategory::missed_call;
             missed.title = end.caller;
             missed.message = "未接来电";
-            phone_ancs_.post(missed);
+            phone_->post(missed);
         }
     }
     // Bluetooth: the iPhone's GATT events and ANCS packets to the SoC; each
     // burst wakes a sleeping SoC briefly (host wake).
-    if (phone_gatt_.has_pending()) {
+    if (phone_->has_pending()) {
         soc_->radio_wake();
-        phone_gatt_.pump(*ancs_);
+        phone_->pump(*ancs_);
     }
     ancs_->tick(static_cast<std::uint32_t>(now_));
     if (ancs_->state() != ancs_state_) {
@@ -840,7 +870,7 @@ std::string GlassesSimulator::notify_json() const {
     std::snprintf(head, sizeof(head),
                   "{\"state\":\"%s\",\"in_range\":%s,\"connections\":%u,\"bt_wakes\":%u,\"bt_awake_ms\":%llu,"
                   "\"received\":%u,\"shown\":%u,\"rings\":%u,\"ringing\":%s,\"clock\":\"%02d:%02d\"",
-                  link::AncsSession::state_name(ancs_->state()), phone_gatt_.connected() ? "true" : "false",
+                  link::AncsSession::state_name(ancs_->state()), phone_->in_range() ? "true" : "false",
                   ancs_->connections(), s.bt_wakes, static_cast<unsigned long long>(s.bt_awake_ms), n.received(),
                   n.shown(), n.rings(), mcu_->ringing() ? "true" : "false", minute / 60, minute % 60);
     std::string out = head;

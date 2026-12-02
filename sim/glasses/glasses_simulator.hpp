@@ -154,7 +154,7 @@ public:
     const McuNode& mcu() const { return *mcu_; }
     const SocNode& soc() const { return *soc_; }
     const IIpcLink& ipc() const { return ipc_port_; }
-    const MipiCamera& camera() const { return camera_; }
+    const ICamera& camera() const { return camera_; }
     const PowerMeter& power() const { return power_; }
     IIpcLink& ipc_mut() { return ipc_port_; }
     // Replace the MCU <-> SoC link (ipc.hpp): a real UART/SPI driver on a
@@ -162,9 +162,17 @@ public:
     // the nodes start using it (right after construction).
     void set_ipc_link(std::unique_ptr<IIpcLink> link);
     // For viewers: camera source and taps, display and speaker observers.
-    MipiCamera& camera_mut() { return camera_; }
+    ICamera& camera_mut() { return camera_; }
+    // Replace the camera (camera.hpp): a port's V4L2/DCMI sensor, or a test
+    // source. The splitter rates and the sinks are wired by the simulator at
+    // construction, so swap before start-ish use.
+    void set_camera(std::unique_ptr<ICamera> camera);
     Display& display_mut() { return display_; }
     ISpeaker& speaker_mut() { return speaker_; }
+    IHaptics& haptics_mut() { return haptics_; }
+    // Fit or remove the haptic motor (devices.hpp); DetachedHaptics is no
+    // motor at all, which is the design's case (docs/bom.md).
+    void set_haptics(std::unique_ptr<IHaptics> motor) { if (motor) haptics_ = HapticsPort(std::move(motor)); }
     // Replace the speaker (devices.hpp): a real audio path on a port.
     void set_speaker(std::unique_ptr<ISpeaker> speaker);
     SensorBus& mcu_sensors() { return mcu_->sensors(); }
@@ -193,7 +201,7 @@ public:
     // and sends lines / pulses to the MCU. Scenarios: "notify <app id>
     // <category> <title> | <text>", "call <name> [seconds] [answered]",
     // "clock HH:MM", "phone_ble off|on" (out of / back in range).
-    std::uint32_t post_notice(const link::AncsPhoneModel::Post& post) { return phone_ancs_.post(post); }
+    std::uint32_t post_notice(const link::AncsPhoneModel::Post& post) { return phone_->post(post); }
     // A notification the phone pushed over the Wi-Fi link instead of ANCS
     // (Android's NotificationListenerService; notify_center.hpp).
     void remote_notice(const link::PhoneNotice& notice, link::AncsEvent event) {
@@ -213,7 +221,9 @@ public:
     const HudRasterizer& rasterizer() const { return raster_; }
     // The panel's pixels as a frame (shared; a new one after each change).
     const FramePtr& panel_frame() const { return panel_shot_; }
-    bool phone_in_range() const { return phone_gatt_.connected(); }
+    bool phone_in_range() const { return phone_->in_range(); }
+    // Replace the phone side of the ANCS link (platform/link/ancs_session.hpp).
+    void set_phone_link(std::unique_ptr<link::IPhoneLink> phone);
     // The viewer's notification panel: ANCS state, counts, Bluetooth wakes,
     // the last decisions and per-app statistics, as one JSON object.
     std::string notify_json() const;
@@ -230,8 +240,9 @@ private:
     SimTime now_ = 0;
     Display display_;
     SpeakerPort speaker_;
+    HapticsPort haptics_;
     PowerMeter power_;
-    MipiCamera camera_;
+    CameraPort camera_;
     IpcLinkPort ipc_port_;
     SimTinyModel tiny_model_;
     std::unique_ptr<ITinyModel> custom_tiny_;
@@ -255,9 +266,11 @@ private:
     int camera_state_ = 1;  // 0 off (not worn), 1 MCU only, 2 SoC streaming
     Scenario scenario_;
     std::size_t next_step_ = 0;
-    // The iPhone's side of ANCS, and calls waiting to end.
+    // The iPhone's side of ANCS (a plug-in: IPhoneLink), and calls waiting to end.
+    // The default AncsGattPhone holds a reference to phone_ancs_, so it must
+    // outlive phone_.
     link::AncsPhoneModel phone_ancs_{20};
-    link::AncsGattPhone phone_gatt_{phone_ancs_};
+    std::unique_ptr<link::IPhoneLink> phone_;
     std::unique_ptr<link::AncsSession> ancs_;
     link::AncsSession::State ancs_state_ = link::AncsSession::State::stopped;
     struct CallEnd {

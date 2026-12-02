@@ -1688,8 +1688,160 @@ bool test_ipc_link_is_pluggable() {
     return ok;
 }
 
-bool test_sound_events() {
-    SensorRig rig;
+// The battery of hardware plug-ins: a camera that is not the MIPI one, a
+// haptic motor that is the "not fitted" one, a speaker that is silent, and
+// the phone side of the link. Each is swapped through the simulator and the
+// wiring keeps working.
+class FrameCamera final : public ICamera {
+public:
+    explicit FrameCamera(CameraConfig config) : config_(config) {}
+    void set_source(std::unique_ptr<IFrameSource>) override {}
+    void set_mcu_sink(Sink sink) override { mcu_sink_ = std::move(sink); }
+    void set_soc_sink(Sink sink) override { soc_sink_ = std::move(sink); }
+    void set_observer(Observer observer) override { observer_ = std::move(observer); }
+    void set_soc_stream(bool on) override { soc_stream_ = on; }
+    bool soc_stream() const override { return soc_stream_; }
+    void set_powered(bool on) override { powered_ = on; }
+    bool powered() const override { return powered_; }
+    void set_gyro_probe(std::function<float()> probe) override { gyro_ = std::move(probe); }
+    void set_nn_size(int) override {}
+    void set_scene(SceneTruth truth) override { truth_ = std::move(truth); }
+    void set_scene_position(float x, float y) override { truth_.at = true, truth_.x = x, truth_.y = y; }
+    const SceneTruth& scene() const override { return truth_; }
+    void tick(SimTime now) override {
+        if (now - last_tick_ < 1000 || !powered_) return;
+        last_tick_ = now;
+        auto frame = std::make_shared<Frame>();
+        frame->seq = ++frames_;
+        frame->t = now;
+        frame->width = config_.width;
+        frame->height = config_.height;
+        frame->rgb.assign(static_cast<std::size_t>(frame->width) * frame->height * 3, 0);
+        frame->truth = truth_;
+        frame->gyro_rate = gyro_ ? gyro_() : 0.0f;
+        ++mcu_frames_;
+        if (observer_) observer_(frame, CameraTap::mcu);
+        if (mcu_sink_) mcu_sink_(frame);
+        if (soc_stream_) {
+            ++soc_frames_;
+            if (soc_sink_) soc_sink_(frame);
+        }
+    }
+    const CameraConfig& config() const override { return config_; }
+    int width() const override { return config_.width; }
+    int height() const override { return config_.height; }
+    std::uint32_t frames() const override { return frames_; }
+    std::uint32_t mcu_frames() const override { return mcu_frames_; }
+    std::uint32_t soc_frames() const override { return soc_frames_; }
+    bool ended() const override { return false; }
+
+private:
+    CameraConfig config_;
+    Sink mcu_sink_, soc_sink_;
+    Observer observer_;
+    std::function<float()> gyro_;
+    SceneTruth truth_;
+    bool soc_stream_ = false, powered_ = true;
+    SimTime last_tick_ = 0;
+    std::uint32_t frames_ = 0, mcu_frames_ = 0, soc_frames_ = 0;
+};
+
+class SilentSpeaker final : public ISpeaker {
+public:
+    void set_observer(Observer) override {}
+    void say(SimTime t, const std::string& text) override { last = text, last_t = t; }
+    const std::vector<std::string>& spoken() const override { return empty; }
+    std::string last;
+    SimTime last_t = 0;
+    std::vector<std::string> empty;
+};
+
+// A phone link that records what it is asked to do and never connects: the
+// simulator's scenario commands and post_notice() must go through it.
+class RecordingPhone final : public link::IAncsBle, public link::IPhoneLink {
+public:
+    link::IAncsBle& ble() override { return *this; }
+    std::uint32_t post(const link::AncsPhoneModel::Post& p) override { ++posts, last_title = p.title; return 1; }
+    void remove(std::uint32_t) override {}
+    void connect() override { ++connects; }
+    void drop() override {}
+    bool in_range() const override { return false; }
+    bool has_pending() const override { return false; }
+    bool pump(link::AncsSession&) override { return false; }
+    // IAncsBle: nothing starts, so the session stays in advertising.
+    bool advertise(bool) override { return true; }
+    bool pair() override { return false; }
+    bool discover() override { return false; }
+    bool subscribe(link::AncsChar) override { return false; }
+    bool write_control(const std::uint8_t*, std::size_t) override { return false; }
+    bool disconnect() override { return false; }
+    std::uint32_t posts = 0, connects = 0;
+    std::string last_title;
+};
+
+bool test_hardware_plugins() {
+    bool ok = true;
+    // The camera: a non-MIPI implementation still feeds the MCU (its frames
+    // reach the tiny model) with the sinks the simulator rewires.
+    {
+        SensorRig rig;
+        auto cam = std::make_unique<FrameCamera>(CameraConfig{});
+        FrameCamera* raw = cam.get();
+        rig.sim->set_camera(std::move(cam));
+        rig.play("1s scene person 张三\n+4s end\n");
+        rig.sim->run_until(5000);
+        ok = expect(raw->mcu_frames() > 0 && rig.sim->camera().mcu_frames() > 0,
+                    "a custom ICamera delivers frames to the MCU through set_camera") && ok;
+        // Setting the scene after the swap reaches the new camera.
+        ok = expect(rig.sim->camera().scene().label == Label::person,
+                    "the current scene is carried to the swapped-in camera") && ok;
+    }
+    // The haptic motor: "not fitted" accepts the pulses the code sends and
+    // counts nothing, so a horn no longer reports a buzz.
+    {
+        SensorRig rig;
+        rig.sim->set_haptics(std::make_unique<DetachedHaptics>());
+        rig.play("1s sound horn front 90\n+3s end\n");
+        rig.sim->run_until(4000);
+        ok = expect(rig.shown("⚠ 前方喇叭") && rig.sim->mcu().haptics() == 0,
+                    "without a motor the warning still shows, with no haptic count") && ok;
+    }
+    // The speaker: a silent implementation receives what is said, and the
+    // run is silent (no lines recorded by the reference speaker).
+    {
+        SensorRig rig;
+        auto silent = std::make_unique<SilentSpeaker>();
+        SilentSpeaker* raw = silent.get();
+        rig.sim->set_speaker(std::move(silent));
+        rig.play("1s sound horn left_back 85\n+3s end\n");  // the SoC says where it came from
+        rig.sim->run_until(5000);
+        ok = expect(!raw->last.empty() && raw->last.find("喇叭") != std::string::npos &&
+                        rig.sim->speaker().spoken().empty(),
+                    "a swapped-in speaker hears the line; no reference log") && ok;
+    }
+    // The phone link: scenarios and post_notice() go through the installed
+    // IPhoneLink, not the default simulated iPhone.
+    {
+        SensorRig rig;
+        auto phone = std::make_unique<RecordingPhone>();
+        RecordingPhone* raw = phone.get();
+        rig.sim->set_phone_link(std::move(phone));
+        rig.play("1s notify com.tencent.xin social 张三 | 在吗\n+2s end\n");
+        rig.sim->run_until(4000);
+        ok = expect(raw->posts == 1 && raw->last_title == "张三" && raw->connects == 1 &&
+                        !rig.sim->phone_in_range(),
+                    "a scenario notification goes to the installed phone link") && ok;
+        link::AncsPhoneModel::Post post;
+        post.app_id = "com.apple.MobileSMS";
+        post.title = "李四";
+        rig.sim->post_notice(post);
+        ok = expect(raw->posts == 2 && raw->last_title == "李四",
+                    "post_notice() reaches the installed phone link") && ok;
+    }
+    return ok;
+}
+
+bool test_sound_events() {    SensorRig rig;
     rig.play("1s sound horn left_back 85\n+5s wear off\n+1s sound siren\n+3s end\n");
     rig.sim->run_until(5000);
     bool ok = expect(rig.shown("⚠ 左后方喇叭") && rig.sim->mcu().haptics() >= 1,
@@ -2165,6 +2317,7 @@ int main() {
     ok = test_wear_detection() && ok;
     ok = test_sensor_plugins() && ok;
     ok = test_ipc_link_is_pluggable() && ok;
+    ok = test_hardware_plugins() && ok;
     ok = test_sound_events() && ok;
     ok = test_phone_notices() && ok;
     ok = test_phone_pushed_notices() && ok;

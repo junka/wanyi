@@ -101,13 +101,36 @@ private:
     std::uint32_t connections_ = 0;
 };
 
+// The phone's side of the link as the simulator drives it: the GATT backend
+// the session talks to, plus what a scenario does to the phone (push a
+// notification, drop out of range) and what the viewer shows. AncsGattPhone
+// below is the simulated iPhone; a port can plug in another IPhoneLink (a
+// bridge to a real phone, a replay log) and the simulator does not change.
+class IPhoneLink {
+public:
+    virtual ~IPhoneLink() = default;
+    // The BLE stack the ANCS session drives.
+    virtual IAncsBle& ble() = 0;
+    // The console's / scenario's phone controls.
+    virtual std::uint32_t post(const AncsPhoneModel::Post& post) = 0;
+    virtual void remove(std::uint32_t uid) = 0;
+    virtual void connect() = 0;    // in range (or back in range)
+    virtual void drop() = 0;       // out of range
+    virtual bool in_range() const = 0;
+    // Radio work waiting for the glasses? (a sleeping SoC is woken for it)
+    virtual bool has_pending() const = 0;
+    // Moves the phone's queued events and packets into the session; true
+    // if it moved anything (a caller may loop until it stops).
+    virtual bool pump(AncsSession& session) = 0;
+};
+
 // The iPhone as a BLE stack sees it, for the simulator and tests (host only;
 // allocates). Wraps AncsPhoneModel: ANCS is hidden until the link is paired,
 // and until the user shares notifications; subscribing before pairing fails
 // with insufficient authentication; a Control Point write for a uid that is
 // gone fails with 0xA2. Events wait in a queue the caller pumps into the
 // session (never re-entrant). connect() is the iPhone connecting.
-class AncsGattPhone final : public IAncsBle {
+class AncsGattPhone final : public IAncsBle, public IPhoneLink {
 public:
     explicit AncsGattPhone(AncsPhoneModel& phone) : phone_(phone) {}
 
@@ -115,13 +138,16 @@ public:
     bool accept_pairing = true;
     bool silent = false;              // stops answering GATT requests (a hung link)
 
-    void connect();                   // the iPhone connects (if advertising)
-    void drop();                      // out of range
+    IAncsBle& ble() override { return *this; }
+    std::uint32_t post(const AncsPhoneModel::Post& post) override { return phone_.post(post); }
+    void remove(std::uint32_t uid) override { phone_.remove(uid); }
+    void connect() override;                   // the iPhone connects (if advertising)
+    void drop() override;                      // out of range
+    bool in_range() const override { return connected_; }
+    bool has_pending() const override { return !events_.empty() || phone_.pending() > 0; }
     // Moves queued events and phone packets into the session; true if any.
-    bool pump(AncsSession& session);
+    bool pump(AncsSession& session) override;
 
-    // Something is waiting for the glasses (the radio would wake the SoC).
-    bool has_pending() const { return !events_.empty() || phone_.pending() > 0; }
     bool advertising() const { return advertising_; }
     bool connected() const { return connected_; }
     bool paired() const { return paired_; }
