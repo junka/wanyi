@@ -40,6 +40,7 @@
 #include "pairing_store.hpp"
 #include "ocr.hpp"
 #include "phone_context.hpp"
+#include "phone_agent.hpp"
 #include "phone_sim.hpp"
 #include "vlm_prompts.hpp"
 #include "imu.hpp"
@@ -134,6 +135,9 @@ struct Options {
     std::string font;
     std::vector<std::pair<double, std::string>> shots;  // --shot SEC:FILE
     bool phone = false;
+    // A simulated phone service in this process: its own endpoint answers the
+    // SoC over the real link protocol (docs/session-bundle.md).
+    bool phone_service = false;
     std::uint16_t port = link::kDefaultPort;
     std::string pair_code;
     bool mdns = true;
@@ -208,6 +212,7 @@ bool parse(int argc, char** argv, Options& o) {
             o.shots.emplace_back(std::atof(spec.substr(0, colon).c_str()), spec.substr(colon + 1));
         }
         else if (a == "--phone") o.phone = true;
+        else if (a == "--phone-service") o.phone_service = true;
         else if (a == "--port" && v) o.port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
         else if (a == "--pair-code" && v) o.pair_code = argv[++i];
         else if (a == "--no-mdns") o.mdns = false;
@@ -226,7 +231,9 @@ bool parse(int argc, char** argv, Options& o) {
            (o.mcu == "generic" || o.mcu == "n6") &&
            !(o.fast && (o.view_port >= 0 || o.window)) &&
            // --fast replays one run in virtual time; a loop is a live replay.
-           !(o.rounds != 1 && o.fast);
+           !(o.rounds != 1 && o.fast) &&
+           // One phone at a time: a real one, a JSON one, or the service.
+           !(o.phone_service && (o.phone || !o.phone_sim.empty()));
 }
 
 void print_line(SimTime t, const char* tag, const std::string& text) {
@@ -415,7 +422,7 @@ int main(int argc, char** argv) {
                      " [--soc-vlm-max-tokens N] [--panel FILE.json]"
                      " [--phone-sim FILE.json] [--notify-rules FILE.json]"
                      " [--fast] [--speed N] [--until SEC] [--loop [N]] [--view [PORT]] [--open]"
-                     " [--phone] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
+                     " [--phone | --phone-service] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
                      " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL] [--cloud-max-tokens N]"
                      " [--prefer phone|cloud] [--seed N] [--no-apps]\n"
                      " [--window] [--font FILE]\n"
@@ -717,16 +724,108 @@ int main(int argc, char** argv) {
 #endif
     backends.cloud = cloud.get();
 
+    // A simulated phone service: the SoC talks to it over the real link
+    // protocol (its own endpoint), and the phone answers as its own agent --
+    // phone sensors by scene, the phone's tools, local or cloud, and a
+    // preprocessing hook. Nothing here is a direct function call between the
+    // two sides, so a run exercises the protocol a real phone uses.
+    std::unique_ptr<link::MemoryPairingStore> svc_soc_store;
+    std::unique_ptr<link::MemoryPairingStore> svc_phone_store;
+    std::unique_ptr<link::LinkEndpoint> svc_soc_link;    // the glasses' side
+    std::unique_ptr<link::LinkEndpoint> svc_phone_link;  // the phone service's side
+    std::unique_ptr<link::LinkRemote> svc_remote;
+    std::unique_ptr<link::LinkTaskRouter> svc_router;
+    std::unique_ptr<link::LinkInferenceEngine> svc_inference;
+    std::unique_ptr<link::PhoneContextEngine> svc_context;  // unused; PhoneAgent owns it
+    std::unique_ptr<link::PhoneAgent> svc_agent;
+    std::unique_ptr<link::PhoneRouter> svc_phone_router;
+    std::unique_ptr<link::PhoneEngine> svc_phone_engine;
+    std::unique_ptr<link::LinkService> svc_service;
+    linux_port::StubInferenceEngine svc_local;
+    if (o.phone_service) {
+        // The glasses' side listens; the phone service connects to it, exactly
+        // as a real phone would.
+        svc_soc_store = std::make_unique<link::MemoryPairingStore>();
+        svc_phone_store = std::make_unique<link::MemoryPairingStore>();
+        link::LinkConfig soc_cfg;
+        soc_cfg.role = link::LinkRole::soc;
+        soc_cfg.device_id = "glasses-sim";
+        soc_cfg.device_name = o.name;
+        soc_cfg.port = 0;  // any free port on loopback
+        soc_cfg.pairings = svc_soc_store.get();
+        svc_soc_link = std::make_unique<link::LinkEndpoint>(soc_cfg);
+        if (!svc_soc_link->start(error)) {
+            std::cerr << error << '\n';
+            return 1;
+        }
+        link::LinkConfig phone_cfg;
+        phone_cfg.role = link::LinkRole::phone;
+        phone_cfg.device_id = "phone-service";
+        phone_cfg.device_name = "模拟手机";
+        phone_cfg.host = "127.0.0.1";
+        phone_cfg.port = svc_soc_link->status().port;
+        phone_cfg.pairings = svc_phone_store.get();
+        phone_cfg.pair_code = svc_soc_link->status().pair_code;
+        svc_phone_link = std::make_unique<link::LinkEndpoint>(phone_cfg);
+        if (!svc_phone_link->start(error)) {
+            std::cerr << error << '\n';
+            return 1;
+        }
+        // The phone's agent: local model now, the cloud model when configured.
+        svc_agent = std::make_unique<link::PhoneAgent>(
+            svc_local, cloud.get(), &location_replay, nullptr,
+            [&log, &sim_ptr](const std::string& what) {
+                log(sim_ptr != nullptr ? sim_ptr->now() : SimTime{0}, "手机服务", what);
+            },
+            [] { return std::string("模拟手机模型不可用"); });
+        svc_phone_router = std::make_unique<link::PhoneRouter>(*svc_agent);
+        svc_phone_engine = std::make_unique<link::PhoneEngine>(*svc_agent);
+        svc_service = std::make_unique<link::LinkService>(*svc_phone_link, *svc_phone_router,
+                                                          *svc_phone_engine);
+        // The glasses: routing and inference forwarded over the link.
+        svc_remote = std::make_unique<link::LinkRemote>(*svc_soc_link, 60000);
+        svc_router = std::make_unique<link::LinkTaskRouter>(*svc_remote);
+        svc_inference = std::make_unique<link::LinkInferenceEngine>(*svc_remote);
+        backends.router = svc_router.get();
+        backends.phone = svc_inference.get();
+        backends.phone_up = [r = svc_remote.get()] { return r->connected(); };
+        // pump runs on the SoC's millisecond tick: it drains the SoC side,
+        // then the phone side answers and its results go back.
+        backends.pump = [r = svc_remote.get(), service = svc_service.get(),
+                         phone = svc_phone_link.get(), &sim_ptr, log] {
+            r->pump([&sim_ptr, log](const link::LinkMessage& message) {
+                if (message.type == "soc_input" && sim_ptr != nullptr) {
+                    AgentEvent event;
+                    std::string input_error;
+                    if (link::read_soc_input(message.json, event, input_error)) {
+                        log(sim_ptr->now(), "手机服务→眼镜", event.text.c_str());
+                        sim_ptr->remote_input(event);
+                    }
+                }
+            });
+            link::LinkMessage message;
+            while (phone->receive(message)) {
+                service->handle(message);
+            }
+            service->poll();
+        };
+        backends.mirror = [e = svc_phone_link.get()](const std::string& frame) { e->send(frame); };
+        log(0, "手机服务", "模拟手机服务已启动（回环链路，端口 " +
+                               std::to_string(svc_soc_link->status().port) + "）");
+    }
+
     // A phone in the process (no iPhone needed): its sensors from JSON, its
     // model the cloud engine when there is one (else the stub), with the
     // phone's sensor context added to every request the glasses delegate.
     JsonPhoneSensors phone_sensors;
     std::unique_ptr<linux_port::StubInferenceEngine> phone_stub;
     std::unique_ptr<link::PhoneContextEngine> phone_sim;
-    // --phone links a real iPhone; a simulated phone (flag or bundle) is then
-    // not used, so the two never fight over `backends.phone`.
-    const std::string phone_path = o.phone ? std::string()
-                                           : (o.phone_sim.empty() ? phone_sim_path : o.phone_sim);
+    // --phone links a real iPhone and --phone-service runs the simulated one
+    // over the link; a JSON-only phone (flag or bundle) is then not used, so
+    // the three never fight over `backends.phone`.
+    const std::string phone_path =
+        (o.phone || o.phone_service) ? std::string()
+                                     : (o.phone_sim.empty() ? phone_sim_path : o.phone_sim);
     if (!phone_path.empty()) {
         if (!phone_sensors.load(phone_path, error)) {
             std::cerr << error << '\n';
@@ -749,7 +848,7 @@ int main(int argc, char** argv) {
         backends.phone = phone_sim.get();
         backends.phone_up = [] { return true; };
         log(0, "手机", "仿真手机：" + phone_path + (cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));
-    } else if (location_replay.fixes() > 0 && !o.phone) {
+    } else if (location_replay.fixes() > 0 && !o.phone && !o.phone_service) {
         // A session with location but no phone-sim: the place, GPS speed and
         // course still reach the glasses' prompts through a phone context
         // engine (the clock comes from the location replay's own clock).
@@ -1156,6 +1255,11 @@ int main(int argc, char** argv) {
                                             : scenario.end + 8000;
         sim->run_until(until);
         std::printf("\n%s\n", sim->report().c_str());
+        if (svc_agent) {
+            std::printf("  手机服务：本地 %u，云端 %u，失败 %u（%u 次回退），工具调用 %u\n",
+                        svc_agent->local_count(), svc_agent->cloud_count(), svc_agent->failed(),
+                        svc_agent->fell_back(), svc_agent->phone_tool_calls());
+        }
         remove_session_temp(session_tmp_dir);
         return 0;
     }
@@ -1425,6 +1529,11 @@ int main(int argc, char** argv) {
     // End of one round: the report, then release what holds the simulation
     // thread (observers, the H.264 encoder) so the next round starts clean.
     std::printf("\n%s\n", sim->report().c_str());
+    if (svc_agent) {
+        std::printf("  手机服务：本地 %u，云端 %u，失败 %u（%u 次回退），工具调用 %u\n",
+                    svc_agent->local_count(), svc_agent->cloud_count(), svc_agent->failed(),
+                    svc_agent->fell_back(), svc_agent->phone_tool_calls());
+    }
     sim->camera_mut().set_observer({});
     video_encoder.reset();
     encoder.reset();

@@ -66,6 +66,7 @@ add_library(agent_link
     platform/link/link_endpoint.cpp
     platform/link/link_rpc.cpp
     platform/link/pairing_store.cpp
+    platform/link/phone_agent.cpp
     platform/link/phone_context.cpp
     platform/link/phone_lookup.cpp
     platform/link/ancs.cpp

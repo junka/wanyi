@@ -14,6 +14,7 @@
 #include "nav_link.hpp"
 #include "notify_filter.hpp"
 #include "workout_link.hpp"
+#include "phone_agent.hpp"
 #include "phone_context.hpp"
 #include "phone_notice.hpp"
 
@@ -546,6 +547,69 @@ public:
 };
 
 bool expect_s(bool ok, const std::string& what) { return expect(ok, what.c_str()); }
+
+// The phone's agent: answers an infer locally, sends a cloud-synced request to
+// the cloud engine, runs the preprocessing hook (split + merge), and counts a
+// failed local request as a fallback.
+bool test_phone_agent() {
+    linux_port::StubInferenceEngine local;
+    linux_port::StubInferenceEngine cloud;
+    FakePhoneSensors sensors;
+    link::PhoneAgent agent(local, &cloud, &sensors, nullptr);
+    link::PhoneEngine engine(agent);
+
+    // Local by default: the stub answers, the phone's context is attached.
+    InferenceRequest request;
+    request.event.text.assign("这家店叫什么");
+    request.device_context.assign("glasses scene: commerce/dining (消费 › 用餐)\n");
+    RequestId id = 0;
+    bool ok = expect(engine.submit(request, id), "the phone accepts an infer request");
+    AgentDecision decision;
+    PollStatus status = PollStatus::pending;
+    for (int i = 0; i < 8 && status == PollStatus::pending; ++i) status = engine.poll(id, decision);
+    ok = expect(status == PollStatus::ready && decision.kind == DecisionKind::reply,
+                "the local model answers") &&
+         ok;
+    ok = expect(agent.local_count() == 1 && agent.cloud_count() == 0, "answered locally") && ok;
+
+    // Cloud when the task opted into cloud sync.
+    InferenceRequest cloud_request = request;
+    cloud_request.task.sync = SyncScope::cloud;
+    ok = expect(engine.submit(cloud_request, id), "the phone accepts a cloud request") && ok;
+    status = PollStatus::pending;
+    for (int i = 0; i < 8 && status == PollStatus::pending; ++i) status = engine.poll(id, decision);
+    ok = expect(status == PollStatus::ready && agent.cloud_count() == 1,
+                "a cloud-synced task goes to the cloud engine") &&
+         ok;
+
+    // The preprocessing hook splits one request into two and merges the answers.
+    int calls = 0;
+    agent.set_preprocessor([&calls](const InferenceRequest& whole, link::PhoneTask& task, std::string&) {
+        ++calls;
+        task.parts.push_back(whole);
+        task.parts.push_back(whole);
+        task.merge = [](const std::vector<std::string>& answers) {
+            std::string out;
+            for (const std::string& a : answers) out += "[" + a + "]";
+            return out;
+        };
+        return true;
+    });
+    InferenceRequest split = request;
+    split.event.sync = SyncScope::local_only;
+    split.task.sync = SyncScope::local_only;
+    ok = expect(engine.submit(split, id), "the phone accepts a split request") && ok;
+    status = PollStatus::pending;
+    for (int i = 0; i < 12 && status == PollStatus::pending; ++i) status = engine.poll(id, decision);
+    ok = expect(calls == 1 && status == PollStatus::ready,
+                "the preprocessor ran and the parts finished") &&
+         ok;
+    const std::string merged(decision.text.c_str(), decision.text.size());
+    ok = expect(merged.find('[') != std::string::npos && merged.find("][") != std::string::npos,
+                "the parts' answers are merged") &&
+         ok;
+    return ok;
+}
 
 bool test_phone_lookup() {
     using link::LookupSource;
@@ -1140,6 +1204,7 @@ int main() {
     ok = test_remote_core() && ok;
     ok = test_phone_context() && ok;
     ok = test_phone_lookup() && ok;
+    ok = test_phone_agent() && ok;
     ok = test_ancs() && ok;
     ok = test_notify_filter() && ok;
     ok = test_phone_notice_mapping() && ok;

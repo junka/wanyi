@@ -156,12 +156,44 @@ SESSION_VIDEO=sim/media/pov/walk_nanjing_road.mp4 sim/tools/make_session.sh sim/
 
 ### 仿真手机（手机传感器）
 
-`--phone-sim FILE.json` 在进程内放一部手机，不用真 iPhone（会话包的 `phone` 成员会代替它）。
+`--phone-sim FILE.json` 在进程内放一部手机，不用真 iPhone（会话包的 `phone` 成员会代替它）；它只提供传感器数据，不经过链路协议，完整的手机服务见下一节。
 - 它的地点、运动、气压、时间来自 JSON 时间线（示例 `sim/configs/phone_day.json`）。
 - 眼镜交给手机的问题，会带上眼镜的场景，手机再按场景附加自己的传感器数据。
 - 模型用 `--cloud` 配置的引擎，没有配置时用本地桩回显。
 
 见 [phone-context.md](phone-context.md)。
+
+### 手机服务（`--phone-service`）
+
+`--phone-service` 在同一个进程里跑一部**完整的模拟手机**，它和眼镜之间走真实链路协议（回环上的两个 `LinkEndpoint`，配对、心跳、`route`/`infer` 帧一个不少），而不是进程内直接调用。所以一条运行里经过的就是真机那条代码路径。
+
+手机服务自己是一个 agent，对每个请求：
+
+1. 从请求里读出眼镜的场景，按场景附加手机传感器（地点、运动、高度、时间）；
+2. 把手机自己的工具（`phone_sensors`、`phone_lookup`）交给模型，并在手机上执行，不占链路往返；
+3. **选择本地还是云端**：任务或事件标了云端同步、且配置了 `--cloud-*` 时走云端，否则在手机上本地回答；每次选择都计数并写进报告；
+4. 本地失败时回退到模拟回答并计数，报告里能看到降级。
+
+报告末尾会多一行：
+
+```
+  手机服务：本地 3，云端 1，失败 0（0 次回退），工具调用 2
+```
+
+**预处理钩子**（拆分/合并等）已经留好接口：
+
+```cpp
+agent.set_preprocessor([](const InferenceRequest& whole, link::PhoneTask& task, std::string& error) {
+    task.parts.push_back(whole);          // 拆成几段
+    task.parts.push_back(whole);
+    task.merge = [](const std::vector<std::string>& answers) { /* 合并 */ };
+    return true;
+});
+```
+
+默认没有预处理，请求整段通过；具体拆法加在钩子里，链路和 SoC 不用改。
+
+`--phone`（真 iPhone）、`--phone-service`（模拟手机服务）、`--phone-sim`（只有传感器的 JSON 手机）三选一。
 
 手机通知（ANCS）：场景命令 `notify <App ID> <类别> <标题> | <正文>`、`call <名字> [秒数] [answered]`、`clock HH:MM`，过滤规则用 `--notify-rules FILE.json`，或者由连接的手机 App 下发。查看器有“手机通知”面板，可以推送通知，并查看 ANCS 状态、处理结果和各 App 统计；运行报告里有通知和蓝牙唤醒的汇总。见 [phone-notify.md](phone-notify.md)。
 
