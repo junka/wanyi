@@ -232,6 +232,17 @@ bool PhoneSensors::read(link::PhoneSnapshot& snapshot) {
     }
 }
 
+bool PhoneSensors::last_location(double& latitude, double& longitude) {
+    @autoreleasepool {
+        [impl_->delegate start];
+        const link::PhoneSnapshot snapshot = [impl_->delegate snapshot];
+        if (!snapshot.has_location) return false;
+        latitude = snapshot.latitude;
+        longitude = snapshot.longitude;
+        return true;
+    }
+}
+
 PhoneSensors& shared_phone_sensors() {
     static PhoneSensors sensors;
     return sensors;
@@ -258,6 +269,8 @@ bool PhoneSensors::read(link::PhoneSnapshot& snapshot) {
         return true;
     }
 }
+
+bool PhoneSensors::last_location(double&, double&) { return false; }
 
 PhoneSensors& shared_phone_sensors() {
     static PhoneSensors sensors;

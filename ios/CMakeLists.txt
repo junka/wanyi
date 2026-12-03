@@ -121,6 +121,7 @@ target_link_libraries(WanyiAgent PRIVATE
     "-framework Contacts"
     "-framework Network"
     "-framework HealthKit"
+    "-framework MediaPlayer"
     "-framework CoreBluetooth"
 )
 set_target_properties(WanyiAgent PROPERTIES

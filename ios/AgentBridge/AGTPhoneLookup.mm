@@ -6,6 +6,7 @@
 #include <sys/sysctl.h>
 
 #include <atomic>
+#include <utility>
 #include <string>
 
 namespace {
@@ -34,8 +35,13 @@ std::string thermal_zh(NSProcessInfoThermalState t) {
 #if TARGET_OS_IOS
 #import <Contacts/Contacts.h>
 #import <EventKit/EventKit.h>
+#import <HealthKit/HealthKit.h>
+#import <MapKit/MapKit.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <Network/Network.h>
 #import <UIKit/UIKit.h>
+
+#import "AGTPhoneSensors.h"
 
 #include <algorithm>
 
@@ -71,6 +77,31 @@ NSString* clock_text(NSDate* date) {
 
 bool matches(NSString* haystack, NSString* needle) {
     return needle.length == 0 || (haystack != nil && [haystack localizedCaseInsensitiveContainsString:needle]);
+}
+
+// MKLocalSearch's point-of-interest category is an English identifier
+// ("MKPOICategoryCafe"); a tool result the model reads is better in Chinese.
+// Matched by string so a constant that does not exist on an older SDK is
+// simply unknown rather than a compile error.
+std::string poi_category_zh(NSString* category) {
+    if (category == nil) return {};
+    static const std::pair<const char*, const char*> kNames[] = {
+        {"MKPOICategoryCafe", "咖啡店"},          {"MKPOICategoryRestaurant", "餐厅"},
+        {"MKPOICategoryBakery", "面包店"},        {"MKPOICategoryFoodMarket", "超市"},
+        {"MKPOICategoryPharmacy", "药店"},        {"MKPOICategoryHospital", "医院"},
+        {"MKPOICategoryBank", "银行"},            {"MKPOICategoryATM", "取款机"},
+        {"MKPOICategoryHotel", "酒店"},           {"MKPOICategoryGasStation", "加油站"},
+        {"MKPOICategoryParking", "停车场"},       {"MKPOICategoryPublicTransport", "车站"},
+        {"MKPOICategoryPark", "公园"},            {"MKPOICategoryMuseum", "博物馆"},
+        {"MKPOICategoryStore", "商店"},           {"MKPOICategorySchool", "学校"},
+        {"MKPOICategoryUniversity", "大学"},      {"MKPOICategoryFireStation", "消防站"},
+        {"MKPOICategoryPolice", "派出所"},        {"MKPOICategoryPostOffice", "邮局"},
+    };
+    NSString* key = category;
+    for (const auto& entry : kNames) {
+        if ([key isEqualToString:[NSString stringWithUTF8String:entry.first]]) return entry.second;
+    }
+    return utf8(category);
 }
 
 }  // namespace
@@ -121,6 +152,11 @@ struct agent::apple::PhoneLookup::Impl {
             default: return LookupAccess::denied;  // denied, restricted, write-only
         }
     }
+
+    // HealthKit read access. iOS does not reveal whether read access was
+    // granted (it would leak who has health data), so an empty query means
+    // "no data or not allowed"; the caller reports what it found.
+    HKHealthStore* health = [[HKHealthStore alloc] init];
 
     LookupAccess contact_access() {
         const CNAuthorizationStatus status = [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts];
@@ -282,6 +318,196 @@ link::LookupAccess PhoneLookup::device(link::PhoneDevice& out) {
     }
 }
 
+link::LookupAccess PhoneLookup::music(link::PhoneMusic& out) {
+    @autoreleasepool {
+        out = link::PhoneMusic{};
+        // The media remote's now-playing metadata is readable without any
+        // permission; it carries titles, never audio.
+        NSDictionary* info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+        if (info == nil || info[MPMediaItemPropertyTitle] == nil) return LookupAccess::ok;  // nothing playing
+        out.title = utf8(info[MPMediaItemPropertyTitle]);
+        out.artist = utf8(info[MPMediaItemPropertyArtist]);
+        out.album = utf8(info[MPMediaItemPropertyAlbumTitle]);
+        out.playing = [MPNowPlayingInfoCenter defaultCenter].playbackState !=
+                      MPNowPlayingPlaybackStatePaused;
+        return LookupAccess::ok;
+    }
+}
+
+link::LookupAccess PhoneLookup::health(link::PhoneHealth& out) {
+    @autoreleasepool {
+        out = link::PhoneHealth{};
+        HKHealthStore* store = impl_->health;
+        if (![HKHealthStore isHealthDataAvailable]) return LookupAccess::unavailable;
+        // Ask once for the read types the tool uses; iOS shows the read
+        // sheet only the first time, and never reveals the outcome.
+        NSSet<HKObjectType*>* read = [NSSet setWithObjects:
+            [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierStepCount],
+            [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierDistanceWalkingRunning],
+            [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierHeartRate],
+            [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierRestingHeartRate],
+            [HKObjectType workoutType], nil];
+        static std::atomic<bool> asked{false};
+        if (!asked.exchange(true)) {
+            [store requestAuthorizationToShareTypes:nil readTypes:read completion:^(BOOL, NSError*){}];
+        }
+        // iOS does not reveal read authorization (it would leak who has
+        // health data), and authorizationStatusForType reports write access
+        // only. So answer "ok" and let empty results mean "no data or not
+        // allowed"; the formatter says "健康数据暂时没有可读的" in that case.
+
+        NSCalendar* cal = [NSCalendar currentCalendar];
+        NSDate* start = [cal startOfDayForDate:[NSDate date]];
+        NSPredicate* today = [HKQuery predicateForSamplesWithStartDate:start endDate:[NSDate date]
+                                                               options:HKQueryOptionStrictStartDate];
+        // Bounded: each query waits at most ~1.2 s, the whole call under 2 s.
+        const auto sum_today = [&](HKQuantityTypeIdentifier identifier, HKUnit* unit) -> double {
+            HKQuantityType* type = [HKQuantityType quantityTypeForIdentifier:identifier];
+            __block double value = -1;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            HKStatisticsQuery* query = [[HKStatisticsQuery alloc]
+                initWithQuantityType:type
+                quantitySamplePredicate:today
+                options:HKStatisticsOptionCumulativeSum
+                completionHandler:^(HKStatisticsQuery*, HKStatistics* result, NSError*) {
+                    if (result != nil) {
+                        HKQuantity* sum = [result sumQuantity];
+                        if (sum != nil) value = [sum doubleValueForUnit:unit];
+                    }
+                    dispatch_semaphore_signal(done);
+                }];
+            [store executeQuery:query];
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC)) != 0) {
+                [store stopQuery:query];
+                return -1;
+            }
+            return value;
+        };
+        const double steps = sum_today(HKQuantityTypeIdentifierStepCount, [HKUnit countUnit]);
+        if (steps >= 0) out.steps_today = static_cast<int>(steps + 0.5);
+        const double km = sum_today(HKQuantityTypeIdentifierDistanceWalkingRunning,
+                                    [HKUnit meterUnitWithMetricPrefix:HKMetricPrefixKilo]);
+        if (km >= 0) out.walking_distance_km = km;
+
+        // The latest heart-rate sample.
+        const auto latest = [&](HKQuantityTypeIdentifier identifier, HKUnit* unit) -> double {
+            HKQuantityType* type = [HKQuantityType quantityTypeForIdentifier:identifier];
+            __block double value = -1;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            NSSortDescriptor* by_end = [NSSortDescriptor sortDescriptorWithKey:HKSampleSortIdentifierEndDate
+                                                                     ascending:NO];
+            HKSampleQuery* q = [[HKSampleQuery alloc]
+                initWithSampleType:type
+                predicate:nil
+                limit:1
+                sortDescriptors:@[ by_end ]
+                resultsHandler:^(HKSampleQuery*, NSArray<HKSample*>* samples, NSError*) {
+                    if (samples.count > 0) {
+                        HKQuantitySample* s = (HKQuantitySample*)samples.firstObject;
+                        value = [s.quantity doubleValueForUnit:unit];
+                    }
+                    dispatch_semaphore_signal(done);
+                }];
+            [store executeQuery:q];
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC)) != 0) {
+                [store stopQuery:q];
+                return -1;
+            }
+            return value;
+        };
+        HKUnit* bpm = [HKUnit unitFromString:@"count/min"];
+        const double hr = latest(HKQuantityTypeIdentifierHeartRate, bpm);
+        if (hr >= 0) out.heart_rate_bpm = static_cast<int>(hr + 0.5);
+        const double resting = latest(HKQuantityTypeIdentifierRestingHeartRate, bpm);
+        if (resting >= 0) out.resting_hr_bpm = static_cast<int>(resting + 0.5);
+
+        // A workout still in progress.
+        __block NSString* workout = nil;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        NSPredicate* running = [HKQuery predicateForObjectsFromDate:[NSDate dateWithTimeIntervalSinceNow:-6 * 3600]
+                                                                 toDate:[NSDate date]];
+        HKSampleQuery* wq = [[HKSampleQuery alloc]
+            initWithSampleType:[HKObjectType workoutType]
+            predicate:running
+            limit:1
+            sortDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:HKSampleSortIdentifierEndDate ascending:NO] ]
+            resultsHandler:^(HKSampleQuery*, NSArray<HKSample*>* samples, NSError*) {
+                for (HKWorkout* w in samples) {
+                    if (w.endDate != nil && [w.endDate compare:[NSDate dateWithTimeIntervalSinceNow:-120]] == NSOrderedAscending) {
+                        continue;  // finished more than two minutes ago
+                    }
+                    NSString* kind = @"运动";
+                    if (w.workoutActivityType == HKWorkoutActivityTypeRunning) kind = @"跑步";
+                    else if (w.workoutActivityType == HKWorkoutActivityTypeCycling) kind = @"骑行";
+                    else if (w.workoutActivityType == HKWorkoutActivityTypeWalking) kind = @"步行";
+                    NSDateComponentsFormatter* f = [[NSDateComponentsFormatter alloc] init];
+                    f.allowedUnits = NSCalendarUnitHour | NSCalendarUnitMinute;
+                    f.unitsStyle = NSDateComponentsFormatterUnitsStyleAbbreviated;
+                    NSString* duration = [f stringFromTimeInterval:[NSDate date].timeIntervalSinceDate:w.startDate] ?: @"";
+                    workout = [NSString stringWithFormat:@"%@ %@", kind, duration];
+                    break;
+                }
+                dispatch_semaphore_signal(done);
+            }];
+        [store executeQuery:wq];
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC)) == 0) {
+            if (workout != nil) out.workout = utf8(workout);
+        } else {
+            [store stopQuery:wq];
+        }
+        out.available = true;
+        return LookupAccess::ok;
+    }
+}
+
+link::LookupAccess PhoneLookup::nearby(const std::string& text, std::size_t cap,
+                                       std::vector<link::PhoneNearby>& out) {
+    @autoreleasepool {
+        out.clear();
+        double latitude = 0, longitude = 0;
+        // The fix the phone already has (the sensors read it, so this needs no
+        // extra permission); no fix yet: nothing to search around.
+        if (!shared_phone_sensors().last_location(latitude, longitude)) {
+            return LookupAccess::unavailable;
+        }
+        CLLocation* here = [[CLLocation alloc] initWithLatitude:latitude longitude:longitude];
+        NSString* needle = [NSString stringWithUTF8String:text.c_str()] ?: @"";
+        // Objective-C names this MKLocalSearchRequest; the Swift nesting
+        // (MKLocalSearch.Request) is the same class.
+        MKLocalSearchRequest* request = [[MKLocalSearchRequest alloc] init];
+        request.naturalLanguageQuery = needle.length > 0 ? needle : @"附近";
+        request.region = MKCoordinateRegionMakeWithDistance(here.coordinate, 1200, 1200);
+        __block NSArray<MKMapItem*>* found = nil;
+        __block bool failed = false;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        MKLocalSearch* search = [[MKLocalSearch alloc] initWithRequest:request];
+        [search startWithCompletionHandler:^(MKLocalSearchResponse* response, NSError* error) {
+            if (response != nil) found = response.mapItems;
+            failed = error != nil;
+            dispatch_semaphore_signal(done);
+        }];
+        // A tool call is synchronous: wait a bounded time, then give up.
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 1800 * NSEC_PER_MSEC)) != 0) {
+            [search cancel];
+            return LookupAccess::unavailable;
+        }
+        if (failed && found == nil) return LookupAccess::unavailable;
+        const std::size_t limit = std::max<std::size_t>(1, cap / 24);  // a few fit a tool result
+        for (MKMapItem* item in found) {
+            link::PhoneNearby p;
+            p.name = utf8(item.name);
+            if (item.placemark.thoroughfare != nil && p.name.empty()) p.name = utf8(item.placemark.thoroughfare);
+            p.category = poi_category_zh(item.pointOfInterestCategory);
+            const double meters = [item.placemark.location distanceFromLocation:here];
+            if (meters >= 0) p.distance_m = static_cast<int>(meters + 0.5);
+            if (p.name.empty()) continue;
+            out.push_back(std::move(p));
+            if (out.size() >= limit) break;
+        }
+        return LookupAccess::ok;
+    }
+}
+
 }  // namespace agent::apple
 
 #else  // !TARGET_OS_IOS: the macOS host check of the bridge; only the device.
@@ -314,6 +540,18 @@ link::LookupAccess PhoneLookup::device(link::PhoneDevice& out) {
         out.thermal = thermal_zh([NSProcessInfo processInfo].thermalState);
         return link::LookupAccess::ok;
     }
+}
+link::LookupAccess PhoneLookup::music(link::PhoneMusic& out) {
+    out = link::PhoneMusic{};
+    return link::LookupAccess::unavailable;
+}
+link::LookupAccess PhoneLookup::health(link::PhoneHealth& out) {
+    out = link::PhoneHealth{};
+    return link::LookupAccess::unavailable;
+}
+link::LookupAccess PhoneLookup::nearby(const std::string&, std::size_t, std::vector<link::PhoneNearby>& out) {
+    out.clear();
+    return link::LookupAccess::unavailable;
 }
 
 }  // namespace agent::apple

@@ -25,6 +25,9 @@ public:
     PhoneSensors();
     ~PhoneSensors() override;
     bool read(link::PhoneSnapshot& snapshot) override;
+    // The last fix, for callers that need coordinates (the nearby search).
+    // False until a location has arrived.
+    bool last_location(double& latitude, double& longitude);
 
     struct Impl;
 
