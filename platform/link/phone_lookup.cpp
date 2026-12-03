@@ -52,6 +52,9 @@ const char* source_name(LookupSource s) {
         case LookupSource::reminders: return "提醒事项";
         case LookupSource::contacts: return "通讯录";
         case LookupSource::device: return "设备信息";
+        case LookupSource::music: return "音乐";
+        case LookupSource::health: return "健康";
+        case LookupSource::nearby: return "附近地点";
         case LookupSource::none: break;
     }
     return "";
@@ -164,6 +167,55 @@ std::string device(IPhoneLookup& lookup, const LookupQuery& q, std::size_t cap) 
     return out.substr(0, utf8_cut(out, cap));
 }
 
+// Now playing.
+std::string music(IPhoneLookup& lookup, const LookupQuery& q, std::size_t cap) {
+    PhoneMusic m;
+    const LookupAccess a = lookup.music(m);
+    if (a != LookupAccess::ok) return access_text(a, q.source);
+    if (m.title.empty()) return "现在没有在播放音乐";
+    std::string out = (m.playing ? "正在播放：" : "暂停：") + m.title;
+    if (!m.artist.empty()) out += " — " + m.artist;
+    if (!m.album.empty()) out += "（" + m.album + "）";
+    return out.substr(0, utf8_cut(out, cap));
+}
+
+// Today's activity and the current workout.
+std::string health(IPhoneLookup& lookup, const LookupQuery& q, std::size_t cap) {
+    PhoneHealth h;
+    const LookupAccess a = lookup.health(h);
+    if (a != LookupAccess::ok) return access_text(a, q.source);
+    std::vector<std::string> parts;
+    if (h.steps_today >= 0) parts.push_back("今天 " + std::to_string(h.steps_today) + " 步");
+    if (h.walking_distance_km >= 0) {
+        char d[40];
+        std::snprintf(d, sizeof(d), "步行 %.1f km", h.walking_distance_km);
+        parts.push_back(d);
+    }
+    if (h.heart_rate_bpm > 0) parts.push_back("心率 " + std::to_string(h.heart_rate_bpm) + " bpm");
+    if (h.resting_hr_bpm > 0) parts.push_back("静息 " + std::to_string(h.resting_hr_bpm) + " bpm");
+    if (!h.workout.empty()) parts.push_back("运动中：" + h.workout);
+    if (parts.empty()) return "健康数据暂时没有可读的";
+    std::string out;
+    for (const std::string& p : parts) out += (out.empty() ? "" : "，") + p;
+    return out.substr(0, utf8_cut(out, cap));
+}
+
+// Places near the wearer.
+std::string nearby(IPhoneLookup& lookup, const LookupQuery& q, std::size_t cap) {
+    std::vector<PhoneNearby> list;
+    const LookupAccess a = lookup.nearby(q.text, cap, list);
+    if (a != LookupAccess::ok) return access_text(a, q.source);
+    if (list.empty()) return q.text.empty() ? "附近没有找到地点" : "附近没有找到“" + q.text + "”";
+    std::vector<std::string> items;
+    for (const PhoneNearby& p : list) {
+        std::string item = p.name;
+        if (!p.category.empty()) item += "（" + p.category + "）";
+        if (p.distance_m >= 0) item += " " + std::to_string(p.distance_m) + " m";
+        items.push_back(item);
+    }
+    return fit("附近 " + std::to_string(list.size()) + " 处：", items, cap);
+}
+
 }  // namespace
 
 std::size_t utf8_cut(const std::string& s, std::size_t n) {
@@ -199,6 +251,13 @@ LookupQuery parse_lookup(const std::string& arg) {
         q.text = s;
     } else if (take_prefix(s, {"device", "battery", "storage", "network", "设备", "电量", "存储", "网络"})) {
         q.source = LookupSource::device;
+    } else if (take_prefix(s, {"music", "song", "now playing", "playing", "音乐", "歌", "在放", "正在放"})) {
+        q.source = LookupSource::music;
+    } else if (take_prefix(s, {"health", "steps", "heart", "workout", "健康", "步数", "心率", "运动"})) {
+        q.source = LookupSource::health;
+    } else if (take_prefix(s, {"nearby", "near", "places", "附近", "周围", "周边"})) {
+        q.source = LookupSource::nearby;
+        q.text = s;
     }
     return q;
 }
@@ -210,9 +269,13 @@ std::string run_phone_lookup(IPhoneLookup& lookup, const std::string& arg, std::
         case LookupSource::reminders: return reminders(lookup, q, cap);
         case LookupSource::contacts: return contacts(lookup, q, cap);
         case LookupSource::device: return device(lookup, q, cap);
+        case LookupSource::music: return music(lookup, q, cap);
+        case LookupSource::health: return health(lookup, q, cap);
+        case LookupSource::nearby: return nearby(lookup, q, cap);
         case LookupSource::none: break;
     }
-    return "用法：calendar today|tomorrow|week|next|<关键词>；reminders [关键词]；contacts <名字> [phone]；device";
+    return "用法：calendar today|tomorrow|week|next|<关键词>；reminders [关键词]；contacts <名字> [phone]；"
+           "device；music；health；nearby [关键词]";
 }
 
 }  // namespace agent::link

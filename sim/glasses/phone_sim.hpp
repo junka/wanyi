@@ -46,6 +46,12 @@ public:
     link::LookupAccess contacts(const std::string& name, bool with_phone,
                                 std::vector<link::PhoneContact>& out) override;
     link::LookupAccess device(link::PhoneDevice& out) override;
+    // The newer sources come from the JSON's "music" / "health" / "nearby"
+    // blocks when present; without one the phone answers unavailable.
+    link::LookupAccess music(link::PhoneMusic& out) override;
+    link::LookupAccess health(link::PhoneHealth& out) override;
+    link::LookupAccess nearby(const std::string& text, std::size_t cap,
+                              std::vector<link::PhoneNearby>& out) override;
 
 private:
     struct Event {
@@ -61,6 +67,12 @@ private:
     std::vector<Event> events_;
     std::vector<link::PhoneReminder> reminders_;
     std::vector<link::PhoneContact> contacts_;
+    // Optional blocks; has_* says whether the JSON carried one.
+    link::PhoneMusic music_;
+    bool has_music_ = false;
+    link::PhoneHealth health_;
+    bool has_health_ = false;
+    std::vector<link::PhoneNearby> nearby_;
     Clock clock_;
 };
 

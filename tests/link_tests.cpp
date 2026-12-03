@@ -521,6 +521,32 @@ public:
         out.thermal = "正常";
         return access;
     }
+    link::LookupAccess music(link::PhoneMusic& out) override {
+        if (access != link::LookupAccess::ok) return access;
+        out = link::PhoneMusic{};
+        out.title = "晴天";
+        out.artist = "周杰伦";
+        out.album = "叶惠美";
+        out.playing = true;
+        return access;
+    }
+    link::LookupAccess health(link::PhoneHealth& out) override {
+        if (access != link::LookupAccess::ok) return access;
+        out = link::PhoneHealth{};
+        out.available = true;
+        out.steps_today = 4210;
+        out.walking_distance_km = 3.2;
+        out.heart_rate_bpm = 78;
+        out.workout = "跑步 3.2 km 18:40";
+        return access;
+    }
+    link::LookupAccess nearby(const std::string& text, std::size_t, std::vector<link::PhoneNearby>& out) override {
+        if (access != link::LookupAccess::ok) return access;
+        out.clear();
+        if (text.empty() || text == "咖啡") out.push_back({"星巴克", "咖啡店", 120});
+        if (text.empty()) out.push_back({"地铁 2 号线", "地铁站", 300});
+        return access;
+    }
 };
 
 // Asks phone_lookup once, then replies.
@@ -647,6 +673,15 @@ bool test_phone_lookup() {
     ok = expect_s(r == "找到 1 位：林晓（设计部） 138 0000 1234" && lookup.last_with_phone, "number when asked: " + r) && ok;
     r = link::run_phone_lookup(lookup, "device", cap);
     ok = expect_s(r == "iPhone14,7 iOS 26.1，电量 95%（充电中），可用存储 40 GB，网络 Wi-Fi，温度正常", r) && ok;
+    r = link::run_phone_lookup(lookup, "music", cap);
+    ok = expect_s(r == "正在播放：晴天 — 周杰伦（叶惠美）", r) && ok;
+    r = link::run_phone_lookup(lookup, "health", cap);
+    ok = expect_s(r.find("今天 4210 步") == 0 && r.find("心率 78 bpm") != std::string::npos &&
+                    r.find("运动中：跑步 3.2 km 18:40") != std::string::npos, r) && ok;
+    r = link::run_phone_lookup(lookup, "nearby", cap);
+    ok = expect_s(r.find("附近 2 处：星巴克（咖啡店） 120 m") == 0, r) && ok;
+    r = link::run_phone_lookup(lookup, "nearby 咖啡", cap);
+    ok = expect_s(r.find("星巴克") != std::string::npos && r.find("地铁") == std::string::npos, r) && ok;
     lookup.access = link::LookupAccess::requested;
     r = link::run_phone_lookup(lookup, "calendar", cap);
     ok = expect_s(r == "已请求日历权限，用户允许后再查一次", r) && ok;

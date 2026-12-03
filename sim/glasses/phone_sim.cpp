@@ -3,6 +3,7 @@
 #include "mini_json.hpp"
 
 #include <algorithm>
+#include <type_traits>
 #include <cctype>
 #include <cmath>
 #include <fstream>
@@ -130,6 +131,45 @@ bool JsonPhoneSensors::parse(const std::string& text, std::string& error) {
             contacts_.push_back({text_of(e, "name"), text_of(e, "org"), text_of(e, "phone")});
         }
     }
+    // Optional: now playing, today's health, places near the keep.
+    music_ = link::PhoneMusic{};
+    has_music_ = false;
+    if (const json::Value* m = root.get("music"); m != nullptr && m->kind == json::Value::Kind::object) {
+        music_.title = text_of(*m, "title");
+        music_.artist = text_of(*m, "artist");
+        music_.album = text_of(*m, "album");
+        const json::Value* playing = m->get("playing");
+        music_.playing = playing == nullptr || playing->kind != json::Value::Kind::boolean || playing->boolean;
+        has_music_ = !music_.title.empty();
+    }
+    health_ = link::PhoneHealth{};
+    has_health_ = false;
+    if (const json::Value* h = root.get("health"); h != nullptr && h->kind == json::Value::Kind::object) {
+        const auto num = [h](const char* key, auto& out) {
+            if (const json::Value* v = h->get(key); v != nullptr && v->kind == json::Value::Kind::number) {
+                out = static_cast<std::remove_reference_t<decltype(out)>>(v->number);
+            }
+        };
+        health_.available = true;
+        num("steps", health_.steps_today);
+        num("distance_km", health_.walking_distance_km);
+        num("heart_rate", health_.heart_rate_bpm);
+        num("resting_hr", health_.resting_hr_bpm);
+        health_.workout = text_of(*h, "workout");
+        has_health_ = true;
+    }
+    nearby_.clear();
+    if (const json::Value* list = root.get("nearby"); list != nullptr && list->kind == json::Value::Kind::array) {
+        for (const json::Value& e : list->array) {
+            link::PhoneNearby p;
+            p.name = text_of(e, "name");
+            p.category = text_of(e, "category");
+            if (const json::Value* d = e.get("distance_m"); d != nullptr && d->kind == json::Value::Kind::number) {
+                p.distance_m = static_cast<int>(d->number);
+            }
+            nearby_.push_back(std::move(p));
+        }
+    }
     return true;
 }
 
@@ -194,6 +234,32 @@ link::LookupAccess JsonPhoneSensors::device(link::PhoneDevice& out) {
     out.battery_percent = now.battery_percent;
     out.network = "Wi-Fi";
     out.thermal = "正常";
+    return link::LookupAccess::ok;
+}
+
+link::LookupAccess JsonPhoneSensors::music(link::PhoneMusic& out) {
+    if (!has_music_) return link::LookupAccess::unavailable;
+    out = music_;
+    return link::LookupAccess::ok;
+}
+
+link::LookupAccess JsonPhoneSensors::health(link::PhoneHealth& out) {
+    if (!has_health_) return link::LookupAccess::unavailable;
+    out = health_;
+    return link::LookupAccess::ok;
+}
+
+link::LookupAccess JsonPhoneSensors::nearby(const std::string& text, std::size_t cap,
+                                            std::vector<link::PhoneNearby>& out) {
+    if (nearby_.empty()) return link::LookupAccess::unavailable;
+    out.clear();
+    std::size_t used = 0;
+    for (const link::PhoneNearby& p : nearby_) {
+        if (!text.empty() && !contains(p.name, text) && !contains(p.category, text)) continue;
+        if (used >= cap / 8) break;  // a handful fit a tool result
+        out.push_back(p);
+        ++used;
+    }
     return link::LookupAccess::ok;
 }
 

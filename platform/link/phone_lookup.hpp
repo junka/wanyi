@@ -25,10 +25,11 @@ namespace agent::link {
 constexpr const char* kPhoneLookupTool = "phone_lookup";
 // Within kToolDescriptionCapacity (128 bytes) / kToolArgHintCapacity (64).
 constexpr const char* kPhoneLookupDescription =
-    "只读查询手机：日程、提醒事项、联系人、设备状态（电量、存储、网络）";
-constexpr const char* kPhoneLookupHint = "calendar today|week|<词>, reminders, contacts <名>, device";
+    "只读查询手机：日程、提醒、联系人、设备、音乐、健康、附近";
+constexpr const char* kPhoneLookupHint =
+    "calendar,reminders,contacts,device,music,health,nearby";
 
-enum class LookupSource { none, calendar, reminders, contacts, device };
+enum class LookupSource { none, calendar, reminders, contacts, device, music, health, nearby };
 
 struct LookupQuery {
     LookupSource source = LookupSource::none;
@@ -54,6 +55,33 @@ struct PhoneContact {
     std::string org;       // may be empty
     std::string phone;     // filled only when asked for
 };
+// Now playing (MPNowPlayingInfoCenter): no permission on iOS; empty title when
+// nothing is playing.
+struct PhoneMusic {
+    std::string title;
+    std::string artist;   // may be empty
+    std::string album;    // may be empty
+    bool playing = false;
+};
+
+// Today's activity and the workout in progress (HealthKit read access). Zero
+// steps with `available` false means the permission was not granted.
+struct PhoneHealth {
+    bool available = false;
+    int steps_today = -1;
+    double walking_distance_km = -1;
+    int heart_rate_bpm = -1;    // the latest sample, -1 when none
+    int resting_hr_bpm = -1;
+    std::string workout;        // "跑步 3.2 km 18:40", empty when none
+};
+
+// A place near the wearer (MapKit search around the last fix).
+struct PhoneNearby {
+    std::string name;
+    std::string category;   // "咖啡店", "地铁站"
+    int distance_m = -1;
+};
+
 struct PhoneDevice {
     std::string model;     // "iPhone14,7"
     std::string os;        // "iOS 26.1"
@@ -89,6 +117,27 @@ public:
     // when with_phone.
     virtual LookupAccess contacts(const std::string& name, bool with_phone, std::vector<PhoneContact>& out) = 0;
     virtual LookupAccess device(PhoneDevice& out) = 0;
+    // Now playing. Not a permission on iOS (the media remote is readable
+    // without one), so unavailable only on a phone that does not implement it.
+    virtual LookupAccess music(PhoneMusic& out) {
+        (void)out;
+        return LookupAccess::unavailable;
+    }
+    // Today's activity and the current workout. HealthKit needs read access;
+    // denied / requested carry the usual meanings.
+    virtual LookupAccess health(PhoneHealth& out) {
+        (void)out;
+        return LookupAccess::unavailable;
+    }
+    // Places near the wearer; text narrows by name or category. The phone
+    // searches around the fix it already has, so no extra permission.
+    virtual LookupAccess nearby(const std::string& text, std::size_t cap,
+                                std::vector<PhoneNearby>& out) {
+        (void)text;
+        (void)cap;
+        (void)out;
+        return LookupAccess::unavailable;
+    }
 };
 
 // Parses the argument, asks the source and formats the answer in at most

@@ -15,6 +15,13 @@
     {"title": "买牛奶", "due": ""},
     {"title": "交电费", "due": "周一"}
   ],
+  "music": {"title": "晴天", "artist": "周杰伦", "album": "叶惠美", "playing": true},
+  "health": {"steps": 4210, "distance_km": 3.2, "heart_rate": 78, "resting_hr": 62, "workout": ""},
+  "nearby": [
+    {"name": "星巴克（南京东路店）", "category": "咖啡店", "distance_m": 120},
+    {"name": "地铁 2 号线 南京东路站", "category": "地铁站", "distance_m": 300},
+    {"name": "外婆家（来福士店）", "category": "餐厅", "distance_m": 420}
+  ],
   "contacts": [
     {"name": "林晓", "org": "设计部", "phone": "138 0000 1234"},
     {"name": "张伟", "org": "", "phone": "139 0000 5678"}
