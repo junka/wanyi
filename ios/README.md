@@ -49,7 +49,7 @@ TEAM_ID=ABCDE12345 BUNDLE_ID=com.you.agent ios/scripts/testflight.sh            
 # 使用 API Key：再加上 ASC_KEY_ID=… ASC_ISSUER_ID=… ASC_KEY_PATH=~/.appstoreconnect/AuthKey_XXX.p8
 ```
 
-构建号默认取 UTC 时间戳（保证递增），版本号来自 `project(VERSION)`。App 调用云端模型 API 只走 HTTPS（局域网本地模型服务除外），眼镜链路只做 HMAC 认证、不做加密，已声明 `ITSAppUsesNonExemptEncryption=false`；隐私清单在 `Resources/PrivacyInfo.xcprivacy`。
+构建号默认取 UTC 时间戳（保证递增），版本号来自 `project(VERSION)`。App 调用云端模型 API 只走 HTTPS（局域网本地模型服务除外）；眼镜链路在 HMAC 认证之外用 Noise_NNpsk0（X25519 + XChaCha20-Poly1305，Monocypher）加密，因此 Info.plist 声明 `ITSAppUsesNonExemptEncryption=true`，上架时按加密出口合规流程处理；隐私清单在 `Resources/PrivacyInfo.xcprivacy`。
 
 ## 测试
 

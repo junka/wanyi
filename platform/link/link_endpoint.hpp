@@ -31,7 +31,11 @@
 
 namespace agent::link {
 
-constexpr int kLinkVersion = 1;
+// Version 2 adds the Noise handshake (encrypted application frames). A peer
+// that reports any other version is rejected at hello rather than being
+// allowed to complete a plaintext session, so the link never falls back to
+// cleartext.
+constexpr int kLinkVersion = 2;
 constexpr std::uint16_t kDefaultPort = 47100;
 constexpr const char* kServiceType = "_wanyi._tcp";
 // Largest frame payload either end accepts.

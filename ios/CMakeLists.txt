@@ -44,6 +44,7 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/link_crypto.cpp
     ${AGENT_ROOT}/platform/link/link_discovery.cpp
     ${AGENT_ROOT}/platform/link/link_endpoint.cpp
+    ${AGENT_ROOT}/platform/link/link_noise.cpp
     ${AGENT_ROOT}/platform/link/link_rpc.cpp
     ${AGENT_ROOT}/platform/link/pairing_store.cpp
     ${AGENT_ROOT}/platform/link/phone_context.cpp
@@ -54,6 +55,7 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/nav_link.cpp
     ${AGENT_ROOT}/platform/link/workout_link.cpp
     ${AGENT_ROOT}/platform/link/capabilities.cpp
+    ${AGENT_ROOT}/platform/link/third_party/monocypher/monocypher.c
     ${AGENT_ROOT}/platform/apple/apple_claude_inference.mm
     ${AGENT_ROOT}/platform/apple/apple_model_router.mm
     ${AGENT_ROOT}/platform/apple/apple_messages_client.mm
@@ -69,6 +71,7 @@ target_include_directories(agent_ios PUBLIC
     ${AGENT_ROOT}/platform/claude
     ${AGENT_ROOT}/platform/openai
     ${AGENT_ROOT}/platform/link
+    ${AGENT_ROOT}/platform/link/third_party/monocypher
     ${AGENT_ROOT}/platform/apple
     AgentBridge
 )

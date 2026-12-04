@@ -1,8 +1,9 @@
 #pragma once
 
 // SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104) for link pairing and
-// authentication, plus a system random source. Self-contained so the SoC
-// build needs no crypto library.
+// authentication, plus a system random source. Self-contained (no external
+// crypto library); the Noise handshake in link_noise.hpp builds on it and on
+// the vendored Monocypher for X25519 and AEAD.
 
 #include <array>
 #include <cstddef>

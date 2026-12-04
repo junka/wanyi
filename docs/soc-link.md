@@ -33,14 +33,21 @@
 
 ## 3. 帧与握手
 
-每帧是 4 字节大端长度加一个 UTF-8 JSON 对象（必须含 `type`），单帧上限 256 KiB。
+每帧是 4 字节大端长度加一段内容：握手阶段是 UTF-8 JSON（必须含 `type`），连接建立后是密文（见下）。单帧上限 256 KiB。
 
-握手（每个连接都做，互相证明）：
+握手（每个连接都做，互相证明，并在同一轮往返里建立加密）：
 
 1. 双方各发 `{"type":"hello","v":1,"role":"soc|phone","id":…,"name":…,"nonce":<16 字节随机数 hex>}`。
-2. 手机已配对时发 `auth`：`mac = HMAC-SHA256(secret, "auth/phone|" + nonce_soc + "|" + nonce_phone)`。首次连接发 `pair`：`mac = HMAC(code, "pair/phone|…")`，`code` 是眼镜显示的 6 位配对码。
-3. 眼镜校验通过后回 `auth_ok` / `pair_ok`，并附上自己的证明 `HMAC(secret, "auth/soc|…")`；手机校验后链路才进入可用状态。配对时双方各自计算 `secret = HMAC(code, "secret|" + nonce_soc + "|" + nonce_phone)`，密钥本身不在网络上传输。
-4. 校验失败时眼镜回 `error`（`unpaired` / `bad_code` / `locked`）并断开。配对码连续错 5 次会换码并锁定 30 秒；配对码一次有效，用过即更换（`--pair-code` 固定码仅用于测试）。
+2. 手机已配对时发 `auth`：`mac = HMAC-SHA256(secret, "auth/phone|" + nonce_soc + "|" + nonce_phone)`，并附 `"noise"` 字段（Noise 握手消息 0，hex）。首次连接发 `pair`：`mac = HMAC(code, "pair/phone|…")`，`code` 是眼镜显示的 6 位配对码，同样附 `noise`。
+3. 眼镜校验 `mac` 通过后回 `auth_ok` / `pair_ok`，附自己的证明 `HMAC(secret, "auth/soc|…")` 和 `"noise"`（Noise 握手消息 1）；手机校验后链路进入可用状态，此后所有应用帧加密。配对时双方各自计算 `secret = HMAC(code, "secret|" + nonce_soc + "|" + nonce_phone)`，密钥本身不在网络上传输。
+4. 校验失败时眼镜回 `error`（`unpaired` / `bad_code` / `locked` / `noise`）并断开。配对码连续错 5 次会换码并锁定 30 秒；配对码一次有效，用过即更换（`--pair-code` 固定码仅用于测试）。
+
+**加密**：握手消息里的 `noise` 字段是一次 `Noise_NNpsk0_25519_XChaCha20Poly1305_SHA256` 握手（`platform/link/link_noise.{hpp,cpp}`，密码学原语来自内置的 Monocypher 4.0.2，见 `platform/link/third_party/monocypher/`）。双方用同一个预共享密钥（配对时是配对码，之后是上面派生的 `secret`）互相证明，并各自生成临时 X25519 密钥做 `ee` 交换，得到两个方向各一把传输密钥。
+
+- **前向保密**：临时密钥用完即销毁，事后拿到配对密钥也解不开录下的流量。
+- **篡改/重放**：每个应用帧用发送方的传输密钥加密，nonce 是该方向的序号（单调递增）；线上帧是「密文 + 16 字节 tag」，长度取自 TCP 帧头，帧头作为关联数据。序号不符（重放）、tag 不符（篡改）都会被拒绝并断开连接。
+- **配对码不再只是 6 位数字的弱认证**：密码学强度来自 psk0 里的配对码本身（配对那次），以及上次配对派生的 256 位 `secret`（之后）；配合序号防重放，被动监听者和重放攻击都被挡住。抓到一次配对过程的人仍可离线尝试 6 位码——这正是 `bad_code` 锁定 30 秒所要减缓的；要彻底消除，需要更长的配对码或带外确认（后续工作）。
+- **实现说明**：这套 suite 用 24 字节 nonce 的 XChaCha20 和 SHA-256，不是标准 Noise 栈默认的 ChaChaPoly（96 位 nonce）和 BLAKE2b。两端都是本仓库的代码，所以能互通；要与标准 Noise 实现互通，只需换回 96 位 nonce 的 AEAD 和 BLAKE2b 摘要。
 
 证明绑定双方 nonce 和角色，不能重放到别的连接，也不能反射回去。两端的密钥分别保存在 `IPairingStore` 中：眼镜和模拟器用 `FilePairingStore`（0600 权限、原子写入），iOS 存在 Application Support 下且排除备份。
 
@@ -62,7 +69,7 @@
 
 ## 5. 当前限制
 
-- 链路已做双向认证，但**没有加密**：同一局域网内的被动监听者能看到内容，抓到一次配对过程的人还可以离线暴力枚举 6 位配对码。产品化时应换成 TLS-PSK 或 Noise（用配对得到的密钥），或者用 BLE LE Secure Connections 完成配对。
+- **加密**：链路已用 Noise_NNpsk0 加密（见第 3 节），应用帧的机密性、完整性、前向保密和防重放都成立。剩余的弱点：配对时仍靠 6 位配对码，抓到一次配对过程的人可以离线枚举（`bad_code` 锁定 30 秒只是减缓）；要根治需要更长的配对码或带外确认（例如眼镜屏幕与手机同时确认一串短验证码）。
 - 只传文本；眼镜的摄像头画面与音频流后续走 `IRealtimeSession`（见 [realtime-api.md](realtime-api.md)）。
 - 手机端服务只在 App 前台运行时可用（iOS 后台限制）。
 

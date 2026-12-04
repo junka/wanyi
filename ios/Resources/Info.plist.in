@@ -23,7 +23,7 @@
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>拍照后作为图片发送给 Agent 识别。</string>
 	<key>NSMicrophoneUsageDescription</key>

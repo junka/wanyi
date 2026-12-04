@@ -64,6 +64,7 @@ add_library(agent_link
     platform/link/link_crypto.cpp
     platform/link/link_discovery.cpp
     platform/link/link_endpoint.cpp
+    platform/link/link_noise.cpp
     platform/link/link_rpc.cpp
     platform/link/pairing_store.cpp
     platform/link/phone_agent.cpp
@@ -76,8 +77,14 @@ add_library(agent_link
     platform/link/nav_link.cpp
     platform/link/workout_link.cpp
     platform/link/capabilities.cpp
+    platform/link/third_party/monocypher/monocypher.c
 )
+# Monocypher is C, but this project enables only CXX. It compiles as C++98+;
+# set the language explicitly so CMake does not skip it in a CXX-only build.
+set_source_files_properties(platform/link/third_party/monocypher/monocypher.c
+    PROPERTIES LANGUAGE CXX)
 target_include_directories(agent_link PUBLIC platform/link)
+target_include_directories(agent_link PRIVATE platform/link/third_party/monocypher)
 target_link_libraries(agent_link PUBLIC agent_llm Threads::Threads)
 target_compile_features(agent_link PUBLIC cxx_std_17)
 if(NOT APPLE)

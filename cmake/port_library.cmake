@@ -40,6 +40,7 @@ set(WANYI_PORT_LINK_SOURCES
     ${WANYI_ROOT}/platform/link/link_crypto.cpp
     ${WANYI_ROOT}/platform/link/link_discovery.cpp
     ${WANYI_ROOT}/platform/link/link_endpoint.cpp
+    ${WANYI_ROOT}/platform/link/link_noise.cpp
     ${WANYI_ROOT}/platform/link/link_rpc.cpp
     ${WANYI_ROOT}/platform/link/pairing_store.cpp
     ${WANYI_ROOT}/platform/link/phone_context.cpp
@@ -51,8 +52,8 @@ set(WANYI_PORT_LINK_SOURCES
     ${WANYI_ROOT}/platform/link/nav_link.cpp
     ${WANYI_ROOT}/platform/link/workout_link.cpp
     ${WANYI_ROOT}/platform/link/capabilities.cpp
+    ${WANYI_ROOT}/platform/link/third_party/monocypher/monocypher.c
 )
-
 set(WANYI_PORT_HTTP_SOURCES
     ${WANYI_ROOT}/platform/http/http_client.cpp
     ${WANYI_ROOT}/platform/http/http_router.cpp
@@ -89,7 +90,8 @@ function(wanyi_add_port_library target)
     )
     if(PORT_WITH_LINK)
         list(APPEND sources ${WANYI_PORT_LINK_SOURCES})
-        list(APPEND include_dirs ${WANYI_ROOT}/platform/link)
+        list(APPEND include_dirs ${WANYI_ROOT}/platform/link
+             ${WANYI_ROOT}/platform/link/third_party/monocypher)
         find_package(Threads REQUIRED)
         list(APPEND link_libs Threads::Threads)
         list(APPEND public_defs WANYI_WITH_LINK=1)
@@ -108,6 +110,10 @@ function(wanyi_add_port_library target)
     endif()
 
     add_library(${target} ${sources})
+    # Monocypher is C; the port project enables only CXX. It compiles as
+    # C++98+, so force the language on that one source.
+    set_source_files_properties(${WANYI_ROOT}/platform/link/third_party/monocypher/monocypher.c
+        PROPERTIES LANGUAGE CXX)
     target_include_directories(${target} PUBLIC ${include_dirs})
     target_compile_features(${target} PUBLIC cxx_std_17)
     target_link_libraries(${target} PUBLIC ${link_libs})

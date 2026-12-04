@@ -1,6 +1,7 @@
 #include "link_endpoint.hpp"
 
 #include "link_crypto.hpp"
+#include "link_noise.hpp"
 #include "mini_json.hpp"
 
 #include <arpa/inet.h>
@@ -76,6 +77,26 @@ bool is_hex(const std::string& text, std::size_t size) {
     });
 }
 
+// Converts an even-length lowercase hex string to bytes. False on malformed
+// input.
+bool from_hex(const std::string& hex, std::string& out) {
+    if (hex.size() % 2 != 0) return false;
+    static const auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    out.clear();
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nib(hex[i]);
+        const int lo = nib(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+}
+
 std::string str_field(const json::Value& v, const char* key) {
     const json::Value* f = v.get(key);
     return f != nullptr ? f->str() : std::string();
@@ -86,6 +107,11 @@ std::string str_field(const json::Value& v, const char* key) {
 std::string proof(const std::string& key, const char* label, const std::string& soc_nonce,
                   const std::string& phone_nonce) {
     return to_hex(hmac_sha256(key, std::string(label) + "|" + soc_nonce + "|" + phone_nonce));
+}
+
+// The Noise psk for a pairing code or secret. The empty string means "no key".
+bool noise_psk(const std::string& key, NoiseKey& out) {
+    return noise_psk_from_pairing_secret(key, out);
 }
 
 }  // namespace
@@ -118,6 +144,12 @@ struct LinkEndpoint::Impl {
         std::string peer_name;
         // Phone: the code this attempt pairs with (empty: authenticating).
         std::string pairing_code;
+        // The handshake in progress; ready when phase is ready. Every
+        // application frame is encrypted with it.
+        NoiseSession noise;
+        // The pairing secret this handshake derived (pairing only), stored
+        // once the handshake completes.
+        std::string derived_secret;
         std::uint64_t opened_ms = 0;
         std::uint64_t last_rx_ms = 0;
         std::uint64_t last_tx_ms = 0;
@@ -193,13 +225,29 @@ struct LinkEndpoint::Impl {
         return nullptr;
     }
 
-    void queue_frame(Conn& conn, const std::string& payload) {
-        const std::uint32_t size = static_cast<std::uint32_t>(payload.size());
+    // Writes one raw frame: [len:u32][bytes]. Handshake frames go out this way.
+    void queue_raw(Conn& conn, const std::string& bytes) {
+        const std::uint32_t size = static_cast<std::uint32_t>(bytes.size());
         char header[4] = {static_cast<char>(size >> 24), static_cast<char>(size >> 16),
                           static_cast<char>(size >> 8), static_cast<char>(size)};
         conn.out.append(header, 4);
-        conn.out += payload;
+        conn.out += bytes;
         conn.last_tx_ms = now_ms();
+    }
+
+    // Writes one application (JSON) frame, encrypted once the session is
+    // ready. Before then it is sent as-is (handshake frames only).
+    void queue_frame(Conn& conn, const std::string& payload) {
+        if (conn.noise.ready()) {
+            std::string sealed;
+            if (!conn.noise.seal(payload, "link", sealed)) {
+                close_conn(conn, "加密失败");
+                return;
+            }
+            queue_raw(conn, sealed);
+            return;
+        }
+        queue_raw(conn, payload);
     }
 
     void send_hello(Conn& conn) {
@@ -212,7 +260,7 @@ struct LinkEndpoint::Impl {
         frame += ",\"name\":";
         json::append_string(frame, config.device_name);
         frame += ",\"nonce\":\"" + conn.my_nonce + "\"}";
-        queue_frame(conn, frame);
+        queue_raw(conn, frame);
     }
 
     void send_error(Conn& conn, const char* code, const char* message) {
@@ -221,9 +269,42 @@ struct LinkEndpoint::Impl {
         frame += "\",\"message\":";
         json::append_string(frame, message, std::strlen(message));
         frame += '}';
-        queue_frame(conn, frame);
+        queue_raw(conn, frame);  // handshake phase: plaintext
         conn.close_after_flush = true;
         conn.close_reason = message;
+    }
+
+    // --- Noise handshake helpers -------------------------------------------
+
+    // Phone (initiator): begin and produce message 0 as hex; empty on failure.
+    std::string noise_start(Conn& conn, const std::string& key) {
+        NoiseKey psk;
+        if (!noise_psk(key, psk) || !conn.noise.begin(NoiseSession::Role::initiator, psk)) {
+            return {};
+        }
+        std::string m0;
+        if (!conn.noise.write(m0)) return {};
+        return to_hex(reinterpret_cast<const std::uint8_t*>(m0.data()), m0.size());
+    }
+
+    // SoC (responder): consume message 0, produce message 1 as hex; empty on
+    // a wrong key or tampering.
+    std::string noise_reply(Conn& conn, const std::string& key, const std::string& m0_hex) {
+        NoiseKey psk;
+        std::string m0;
+        if (!noise_psk(key, psk) || !conn.noise.begin(NoiseSession::Role::responder, psk) ||
+            !from_hex(m0_hex, m0) || !conn.noise.read(m0)) {
+            return {};
+        }
+        std::string m1;
+        if (!conn.noise.write(m1)) return {};
+        return to_hex(reinterpret_cast<const std::uint8_t*>(m1.data()), m1.size());
+    }
+
+    // Phone: finish from message 1 (hex). True when the session is ready.
+    bool noise_finish(Conn& conn, const std::string& m1_hex) {
+        std::string m1;
+        return from_hex(m1_hex, m1) && conn.noise.read(m1) && conn.noise.ready();
     }
 
     void close_conn(Conn& conn, const std::string& reason) {
@@ -307,12 +388,11 @@ struct LinkEndpoint::Impl {
         }
         if (!code.empty()) {
             conn.pairing_code = code;
-            queue_frame(conn, "{\"type\":\"pair\",\"mac\":\"" +
-                                  proof(code, "pair/phone", ns, np) + "\"}");
-        } else if (!secret.empty()) {
-            queue_frame(conn, "{\"type\":\"auth\",\"mac\":\"" +
-                                  proof(secret, "auth/phone", ns, np) + "\"}");
-        } else {
+        }
+        // The phone is the Noise initiator: it sends message 0 alongside its
+        // proof, so the SoC's reply can carry message 1 (one round trip).
+        const std::string key = !code.empty() ? code : secret;
+        if (key.empty()) {
             waiting_for_code = true;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -320,22 +400,43 @@ struct LinkEndpoint::Impl {
                 status.peer_name = conn.peer_name;
             }
             close_conn(conn, "需要输入眼镜上显示的配对码");
+            return;
+        }
+        const std::string m0 = noise_start(conn, key);
+        if (m0.empty()) {
+            close_conn(conn, "加密握手失败");
+            return;
+        }
+        if (!code.empty()) {
+            queue_raw(conn, "{\"type\":\"pair\",\"mac\":\"" + proof(code, "pair/phone", ns, np) +
+                                "\",\"noise\":\"" + m0 + "\"}");
+        } else {
+            queue_raw(conn, "{\"type\":\"auth\",\"mac\":\"" + proof(secret, "auth/phone", ns, np) +
+                                "\",\"noise\":\"" + m0 + "\"}");
         }
     }
 
-    // SoC side: the phone's proof.
+    // SoC side: the phone's proof. The frame also carries the phone's Noise
+    // message 0 ("noise", hex), so the successful reply carries message 1 and
+    // the link is encrypted from the first application frame on.
     void on_phone_proof(Conn& conn, const std::string& type, const json::Value& msg) {
         const std::string& ns = conn.my_nonce;
         const std::string& np = conn.peer_nonce;
         const std::string mac = str_field(msg, "mac");
+        const std::string noise_hex = str_field(msg, "noise");
         if (type == "auth") {
             const std::string secret = config.pairings->secret(conn.peer_id);
             if (secret.empty() || !equal_secret(mac, proof(secret, "auth/phone", ns, np))) {
                 send_error(conn, "unpaired", "眼镜不认识这台手机，请重新配对");
                 return;
             }
-            queue_frame(conn, "{\"type\":\"auth_ok\",\"mac\":\"" +
-                                  proof(secret, "auth/soc", ns, np) + "\"}");
+            const std::string m1 = noise_reply(conn, secret, noise_hex);
+            if (m1.empty()) {
+                send_error(conn, "noise", "加密握手失败");
+                return;
+            }
+            queue_raw(conn, "{\"type\":\"auth_ok\",\"mac\":\"" + proof(secret, "auth/soc", ns, np) +
+                                "\",\"noise\":\"" + m1 + "\"}");
             become_ready(conn);
             return;
         }
@@ -357,12 +458,20 @@ struct LinkEndpoint::Impl {
         }
         code_failures = 0;
         const std::string secret = to_hex(hmac_sha256(soc_code, "secret|" + ns + "|" + np));
+        // Pairing: the phone only has the code, so the first connection's Noise
+        // pre-shared key is derived from the code on both sides. Later
+        // connections use the derived secret (both ends hold it).
+        const std::string m1 = noise_reply(conn, soc_code, noise_hex);
+        if (m1.empty()) {
+            send_error(conn, "noise", "加密握手失败");
+            return;
+        }
         if (!config.pairings->put({conn.peer_id, conn.peer_name, secret})) {
             send_error(conn, "storage", "眼镜无法保存配对");
             return;
         }
-        queue_frame(conn, "{\"type\":\"pair_ok\",\"mac\":\"" + proof(secret, "auth/soc", ns, np) +
-                              "\"}");
+        queue_raw(conn, "{\"type\":\"pair_ok\",\"mac\":\"" + proof(secret, "auth/soc", ns, np) +
+                            "\",\"noise\":\"" + m1 + "\"}");
         // Codes are single use.
         if (config.pair_code.empty()) {
             soc_code = random_code();
@@ -375,11 +484,12 @@ struct LinkEndpoint::Impl {
         return status.state;
     }
 
-    // Phone side: the SoC's proof.
+    // Phone side: the SoC's proof, and (with it) Noise message 1.
     void on_soc_proof(Conn& conn, const std::string& type, const json::Value& msg) {
         const std::string& ns = conn.peer_nonce;
         const std::string& np = conn.my_nonce;
         const std::string mac = str_field(msg, "mac");
+        const std::string noise_hex = str_field(msg, "noise");
         std::string secret;
         if (type == "pair_ok" && !conn.pairing_code.empty()) {
             secret = to_hex(hmac_sha256(conn.pairing_code, "secret|" + ns + "|" + np));
@@ -388,6 +498,10 @@ struct LinkEndpoint::Impl {
         }
         if (secret.empty() || !equal_secret(mac, proof(secret, "auth/soc", ns, np))) {
             close_conn(conn, "眼镜身份校验失败");
+            return;
+        }
+        if (!noise_finish(conn, noise_hex)) {
+            close_conn(conn, "加密握手失败");
             return;
         }
         if (type == "pair_ok") {
@@ -508,16 +622,32 @@ struct LinkEndpoint::Impl {
             const auto* p = reinterpret_cast<const unsigned char*>(conn.in.data() + offset);
             const std::uint32_t size = (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) |
                                        (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
-            if (size == 0 || size > kMaxFrameBytes) {
+            // An encrypted frame carries the plaintext plus the AEAD tag.
+            if (size == 0 || size > kMaxFrameBytes + kNoiseTagBytes) {
                 close_conn(conn, "帧长度无效");
                 return;
             }
             if (conn.in.size() - offset - 4 < size) {
                 break;
             }
-            const std::string payload = conn.in.substr(offset + 4, size);
+            std::string payload = conn.in.substr(offset + 4, size);
             offset += 4 + size;
-            on_frame(conn, payload);
+            if (conn.noise.ready()) {
+                // Encrypted application frame: the length is the plaintext
+                // plus the tag. A failed open closes the connection.
+                if (size < kNoiseTagBytes) {
+                    close_conn(conn, "帧长度无效");
+                    return;
+                }
+                std::string plain;
+                if (!conn.noise.open(payload, size - kNoiseTagBytes, "link", plain)) {
+                    close_conn(conn, "解密失败");
+                    return;
+                }
+                on_frame(conn, plain);
+            } else {
+                on_frame(conn, payload);  // handshake frame, plaintext
+            }
         }
         if (!conn.dead) {
             conn.in.erase(0, offset);
