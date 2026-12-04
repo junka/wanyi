@@ -683,7 +683,14 @@ int main(int argc, char** argv) {
     }
 
     // Optional direct cloud access from the SoC.
+    // Two engines for two paths that must not be confused:
+    //   cloud      the SoC's own cloud model; it is shown the frame for the
+    //              requests about what the wearer sees (see images below).
+    //   phone_cloud the phone's cloud model (--phone-service forwards to it).
+    //              A phone over the link carries text only, so this engine is
+    //              never given the glasses' frames.
     std::unique_ptr<IInferenceEngine> cloud;
+    std::unique_ptr<IInferenceEngine> phone_cloud;
 #if !defined(AGENT_HAVE_CURL)
     if (!o.cloud.empty()) {
         std::cerr << "built without libcurl: no direct cloud access\n";
@@ -700,8 +707,14 @@ int main(int argc, char** argv) {
         // (omit) unless the run asks for a bound explicitly.
         config.max_tokens = o.cloud_max_tokens;
         config.per_request_tools = true;
+        // Frames for the requests about what the wearer sees (set_image_lookup
+        // below); the model is only shown one for a visual event.
+        config.vision = true;
         config.boundaries = link::boundary_prompt(link::glasses_capabilities());
         cloud = std::make_unique<openai::CurlChatInferenceEngine>(config);
+        openai::ChatConfig phone_config = config;
+        phone_config.vision = false;  // the phone sends text, never frames
+        phone_cloud = std::make_unique<openai::CurlChatInferenceEngine>(phone_config);
         log(0, "云端", "OpenAI 兼容：" + config.base_url + " " + config.model);
     } else if (o.cloud == "claude") {
         const char* key = std::getenv("ANTHROPIC_API_KEY");
@@ -716,10 +729,32 @@ int main(int argc, char** argv) {
         config.per_request_tools = true;
         config.boundaries = link::boundary_prompt(link::glasses_capabilities());
         cloud = std::make_unique<claude::ClaudeInferenceEngine>(config);
+        // Claude has no vision switch; it only gets images through the lookup,
+        // which the phone engine never sets, so a copy is all it needs.
+        phone_cloud = std::make_unique<claude::ClaudeInferenceEngine>(config);
         log(0, "云端", "Claude：" + config.model);
     } else if (!o.cloud.empty()) {
         std::cerr << "--cloud takes claude or openai\n";
         return 2;
+    }
+    // The SoC's own cloud model is shown the frame when the request is about
+    // what the wearer sees (SoC's cloud_vision_model). The phone's copy is not.
+    if (cloud) {
+        auto images = [&sim_ptr](std::uint32_t event_id) {
+            std::vector<claude::ImageInput> out;
+            if (sim_ptr == nullptr || !sim_ptr->soc().visual_event(event_id)) return out;
+            const FramePtr frame = sim_ptr->soc().frame_for_event(event_id);
+            if (!frame || frame->rgb.empty()) return out;
+            std::vector<std::uint8_t> tile;
+            resize_nearest_rgb(frame->rgb.data(), frame->width, frame->height, 448, tile);
+            out.push_back({"image/jpeg", base64_encode(encode_jpeg(tile.data(), 448, 448, 85))});
+            return out;
+        };
+        if (o.cloud == "openai") {
+            static_cast<openai::CurlChatInferenceEngine*>(cloud.get())->set_image_lookup(images);
+        } else if (o.cloud == "claude") {
+            static_cast<claude::ClaudeInferenceEngine*>(cloud.get())->set_image_lookup(images);
+        }
     }
 #endif
     backends.cloud = cloud.get();
@@ -771,13 +806,17 @@ int main(int argc, char** argv) {
             std::cerr << error << '\n';
             return 1;
         }
-        // The phone's agent: local model now, the cloud model when configured.
+        // The phone does not run a model of its own: it forwards every request
+        // to its cloud engine, so the wait for the model is off the device.
+        // The phone's copy is not shown the glasses' frames: the link carries
+        // text only, so neither does the phone's cloud path.
         svc_agent = std::make_unique<link::PhoneAgent>(
-            svc_local, cloud.get(), &location_replay, nullptr,
+            svc_local, phone_cloud.get(), &location_replay, nullptr,
             [&log, &sim_ptr](const std::string& what) {
                 log(sim_ptr != nullptr ? sim_ptr->now() : SimTime{0}, "手机服务", what);
             },
             [] { return std::string("模拟手机模型不可用"); });
+        svc_agent->set_cloud_only(phone_cloud != nullptr);
         svc_phone_router = std::make_unique<link::PhoneRouter>(*svc_agent);
         svc_phone_engine = std::make_unique<link::PhoneEngine>(*svc_agent);
         svc_service = std::make_unique<link::LinkService>(*svc_phone_link, *svc_phone_router,
@@ -832,7 +871,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         phone_sensors.set_clock([&sim_ptr] { return sim_ptr != nullptr ? sim_ptr->now() : SimTime{0}; });
-        IInferenceEngine* inner = cloud.get();
+        // The phone's model: its own copy of the cloud engine (never shown the
+        // glasses' frames), else the stub. Not the SoC's direct cloud engine.
+        IInferenceEngine* inner = phone_cloud.get();
         if (inner == nullptr) {
             phone_stub = std::make_unique<linux_port::StubInferenceEngine>();
             inner = phone_stub.get();
@@ -847,13 +888,13 @@ int main(int argc, char** argv) {
         phone_sim->set_lookup(&phone_sensors);  // calendar / reminders / contacts from the JSON
         backends.phone = phone_sim.get();
         backends.phone_up = [] { return true; };
-        log(0, "手机", "仿真手机：" + phone_path + (cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));
+        log(0, "手机", "仿真手机：" + phone_path + (phone_cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));
     } else if (location_replay.fixes() > 0 && !o.phone && !o.phone_service) {
         // A session with location but no phone-sim: the place, GPS speed and
         // course still reach the glasses' prompts through a phone context
         // engine (the clock comes from the location replay's own clock).
         // With --phone the linked iPhone speaks for itself, so none is made.
-        IInferenceEngine* inner = cloud.get();
+        IInferenceEngine* inner = phone_cloud.get();
         if (inner == nullptr) {
             phone_stub = std::make_unique<linux_port::StubInferenceEngine>();
             inner = phone_stub.get();
@@ -1276,7 +1317,7 @@ int main(int argc, char** argv) {
             (void)!std::system(command.c_str());
         }
     }
-    std::printf("交互模式：输入文字＝唤醒词+说话；/scene <none|person|text|hazard|hand_gesture|object> "
+    std::printf("交互模式：输入文字＝唤醒词+说话；/scene <none|person|text|hazard|hand_gesture|object|road> "
                 "[细节]、/wake、/tap、/swipe f|b、/fall、/status、/report、/quit\n");
 
     bool quit = false;

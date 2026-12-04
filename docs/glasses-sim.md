@@ -144,6 +144,23 @@ SESSION_VIDEO=sim/media/pov/walk_nanjing_road.mp4 sim/tools/make_session.sh sim/
 
 说明见 [sensors.md](sensors.md)，示例在 `make_session.sh` 生成的 `sensors.tar`。
 
+### 主动查看道路
+
+眼镜在路上走着，没人轻触也没人说话，它也会自己抬头看一眼：MCU 的小模型新加了一个“道路”标签（`Label::road`），去抖后（2 帧 / 2.5 秒，然后静默 1 分钟，走完同一条街只问一次）唤醒 SoC。SoC 唤醒后先用中模型把这一帧归到“出行 › 街道”（`scene_taxonomy` 的规则），再由 `前方道路` 应用（`RoadWatcher`）把当前帧交给看图模型：
+
+- SoC 有本地图文模型（`--soc-vlm`）时交给本地；
+- 否则交给 SoC 直连的云端模型（`--cloud claude|openai`，请求带图，见下）；
+- 手机经链路只传文本、不传帧，所以不交给手机；两者都没有时只记录中模型的描述，不编造。
+
+回答以字幕显示、不朗读，避免打断通话或与人交谈。示例（`make_session.sh … road_watch` 生成）：
+
+```bash
+./build-strict/wanyi_glasses_sim --session sim/sessions/road_watch.tar --fast --until 70           # 只有道路检测与中模型描述
+./build-strict/wanyi_glasses_sim --session sim/sessions/road_watch.tar --until 70 --cloud claude   # 交给云端看图
+```
+
+**云端看图**：`--cloud` 配的是 Claude / OpenAI 兼容引擎，也可以被 SoC 直接拿来看图。只有当请求是“关于画面”的（`[场景]`、`[道路]`、`[翻译]`、`[分类]`，即 `plan_vlm` 给出 `ask` 以外的任务）时才附上当前帧（缩放成 448×448 的 JPEG），纯文字聊天不带图，不为此多付一次图像费用。手机经链路转发的请求不带图：链路帧上限 256 KiB，而且 `link_codec` 只编码文本。`SocContext::cloud_vision_model()` / `local_vision_model()` 让应用据此决定交给谁。
+
 ### 其他传感器（插件）
 
 传感器是可插拔组件（`sim/glasses/sensors.hpp`）：会话包的 `sensors` 成员按 `kind` 建出传感器，按 `domain`（`mcu` 常开 / `soc` 仅清醒时读）挂到对应核心的总线。每条读数固定形状（至多 4 个数值、单位、可选文本），应用用 `McuContext::sensor(id)` / `SocContext::sensor(id)` 读最新值。传感器自己的场景命令以它的 id 开头（`temperature set 36.5`），由模拟器按 id 派发——核心不认识它的类型，加一种新传感器只动 `sensors.cpp`。示例（MCU 镜腿温度 + SoC 片内温度，`make_session.sh … sensors` 生成）：
@@ -171,7 +188,7 @@ SESSION_VIDEO=sim/media/pov/walk_nanjing_road.mp4 sim/tools/make_session.sh sim/
 
 1. 从请求里读出眼镜的场景，按场景附加手机传感器（地点、运动、高度、时间）；
 2. 把手机自己的工具（`phone_sensors`、`phone_lookup`）交给模型，并在手机上执行，不占链路往返；
-3. **选择本地还是云端**：任务或事件标了云端同步、且配置了 `--cloud-*` 时走云端，否则在手机上本地回答；每次选择都计数并写进报告；
+3. **选择本地还是云端**：手机不跑本地模型，配了 `--cloud-*` 时每个请求都转给云端（`PhoneAgent::set_cloud_only`），等模型的时间因此不落在手机上；没配云端时用本地桩回答。每次选择都计数并写进报告；
 4. 本地失败时回退到模拟回答并计数，报告里能看到降级。
 
 报告末尾会多一行：
@@ -266,7 +283,7 @@ sim.add_skill(&skill);
 sim.add_app(&app);
 ```
 
-`sample_apps.cpp` 里的六个示例可以当模板用：语音助手、熟人提醒（指定交给手机，只显示不播报）、文字翻译（外文交给手机或云端，中文直接显示）、危险提醒（MCU 先振动，SoC 再播报）、跌倒求助（MCU 告警，SoC 让手机通知紧急联系人）、看一看（轻触后由本地中模型描述画面）。
+`sample_apps.cpp` 里的示例可以当模板用：语音助手、熟人提醒（指定交给手机，只显示不播报）、文字翻译（外文交给手机或云端，中文直接显示）、危险提醒（MCU 先振动，SoC 再播报）、前方道路（MCU 由道路检测主动唤醒，交给能看图的本地或云端模型，字幕显示不播报）、跌倒求助（MCU 告警，SoC 让手机通知紧急联系人）、看一看（轻触后由本地中模型描述画面）。
 
 新增感知类别时，在 `sim_types.hpp` 的 `Label` 和 `label_name()` 里加一项，场景脚本就能直接使用它。
 
@@ -286,7 +303,7 @@ sim.add_app(&app);
 +10s     end
 ```
 
-时间可以写成 `2s`、`1500ms`、`2.5s`，或 `+3s`（相对上一行）。`scene` 的标签有 `none`、`person`、`text`、`hazard`、`hand_gesture`、`object`，后面跟的细节由中模型“读出来”（人名、文字内容等）。示例脚本见 `sim/sessions/nanjing_walk.tar` 的 `scenario.txt`（`make_session.sh` 生成）。
+时间可以写成 `2s`、`1500ms`、`2.5s`，或 `+3s`（相对上一行）。`scene` 的标签有 `none`、`person`、`text`、`hazard`、`hand_gesture`、`object`、`road`，后面跟的细节由中模型“读出来”（人名、文字内容等）。`road` 表示前方是道路，会被主动查看（见“主动查看道路”）；示例脚本见 `sim/sessions/nanjing_walk.tar` 的 `scenario.txt`（`make_session.sh` 生成）。
 
 ### 会话包（一次运行的全部输入）
 

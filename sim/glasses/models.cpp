@@ -65,6 +65,9 @@ SceneResult SimSceneModel::analyze(const Frame& frame) {
                 result.caption = detail.empty() ? "看到一个物体" : "看到" + detail;
             }
             break;
+        case Label::road:
+            result.caption = detail.empty() ? "前方是道路" : "前方道路：" + detail;
+            break;
     }
     return result;
 }

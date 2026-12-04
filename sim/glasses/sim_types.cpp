@@ -10,6 +10,7 @@ const char* label_name(Label label) noexcept {
         case Label::hazard: return "hazard";
         case Label::hand_gesture: return "hand_gesture";
         case Label::object: return "object";
+        case Label::road: return "road";
     }
     return "?";
 }

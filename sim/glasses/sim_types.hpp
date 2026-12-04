@@ -30,8 +30,9 @@ enum class Label : std::uint8_t {
     hazard,
     hand_gesture,
     object,
+    road,  // The road surface / a road ahead (the MCU wakes the SoC for it).
 };
-constexpr std::size_t kLabelCount = 6;
+constexpr std::size_t kLabelCount = 7;
 
 const char* label_name(Label label) noexcept;
 bool parse_label(const std::string& name, Label& label) noexcept;

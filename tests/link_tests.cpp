@@ -634,6 +634,24 @@ bool test_phone_agent() {
     ok = expect(merged.find('[') != std::string::npos && merged.find("][") != std::string::npos,
                 "the parts' answers are merged") &&
          ok;
+
+    // A phone that runs no model of its own forwards every request to its
+    // cloud engine, even a request that did not opt into cloud sync: the wait
+    // for the model happens off the device.
+    linux_port::StubInferenceEngine forward_local;
+    linux_port::StubInferenceEngine forward_cloud;
+    link::PhoneAgent forwarder(forward_local, &forward_cloud, nullptr, nullptr);
+    forwarder.set_cloud_only(true);
+    link::PhoneEngine forward_engine(forwarder);
+    InferenceRequest plain = request;
+    plain.task.sync = SyncScope::local_only;
+    plain.event.sync = SyncScope::local_only;
+    ok = expect(forward_engine.submit(plain, id), "the forward-only phone accepts a request") && ok;
+    status = PollStatus::pending;
+    for (int i = 0; i < 8 && status == PollStatus::pending; ++i) status = forward_engine.poll(id, decision);
+    ok = expect(status == PollStatus::ready && forwarder.cloud_count() == 1 && forwarder.local_count() == 0,
+                "with no on-device model, the request goes to the cloud engine") &&
+         ok;
     return ok;
 }
 

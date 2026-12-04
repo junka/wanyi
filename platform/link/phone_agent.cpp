@@ -51,10 +51,12 @@ RequestId PhoneAgent::fresh_id() noexcept {
 }
 
 PhoneTier PhoneAgent::choose_tier(const InferenceRequest& request) const {
-    // The phone's rule: a task or event that opted into cloud sync goes to the
-    // cloud when the phone has one; everything else is answered on the device.
+    // The phone's rule: with no on-device model, or a task or event that opted
+    // into cloud sync, the cloud answers when the phone has one; everything
+    // else is answered on the device.
     if (cloud_ != nullptr &&
-        (request.event.sync == SyncScope::cloud || request.task.sync == SyncScope::cloud)) {
+        (cloud_only_ || request.event.sync == SyncScope::cloud ||
+         request.task.sync == SyncScope::cloud)) {
         return PhoneTier::cloud;
     }
     return PhoneTier::local;

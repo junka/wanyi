@@ -156,6 +156,7 @@ sim/tools/make_session.sh sim/sessions/hud_apps.tar hud_apps          # 界面�
 sim/tools/make_session.sh sim/sessions/run_hud.tar run_hud            # 跑步屏
 sim/tools/make_session.sh sim/sessions/sensors.tar sensors            # 传感器命令
 sim/tools/make_session.sh sim/sessions/pov_taps.tar pov_taps          # 第一视角轻触
+sim/tools/make_session.sh sim/sessions/road_watch.tar road_watch      # 道路主动查看（无轻触）
 
 ./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --view
 ```

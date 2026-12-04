@@ -40,6 +40,7 @@ namespace agent::glasses {
 enum class VlmTask : std::uint8_t {
     ask,        // a question about what the wearer sees
     describe,   // "what am I looking at" (tap, scene trigger)
+    road,       // the road ahead: what to watch out for (the MCU's road trigger)
     motion,     // what moved in the last second: the frame 1 s ago, then now
     translate,  // foreign text in view; the OCR result goes along as a hint
     classify_domain,  // scene domain (大类), JSON-constrained (scene_taxonomy.hpp)

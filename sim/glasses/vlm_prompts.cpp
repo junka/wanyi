@@ -19,6 +19,10 @@ constexpr const char* kSystem =
 constexpr VlmTemplate kTemplates[] = {
     {VlmTask::ask, "ask", "【回答】根据画面回答问题。", 9, 1},
     {VlmTask::describe, "describe", "【描述】用一句话说出画面里对佩戴者最重要的东西。", 15, 1},
+    {VlmTask::road, "road",
+     "【路况】这是佩戴者前方的道路。用一句话提醒他此刻最该注意什么"
+     "（行人、车辆、路障、路口），看不清就说看不清。",
+     44, 1},
     {VlmTask::motion, "motion",
      "【变化】第一张是 1 秒前的画面，第二张是现在的画面。"
      "说出这 1 秒里什么在动、往哪个方向；没有明显变化就回答“无变化”。",
@@ -94,6 +98,16 @@ VlmPlan plan_text(const char* event_text) {
     if (starts_with(text, "[场景]")) {
         plan.task = VlmTask::describe;
         plan.after = vlm_template(plan.task).text;
+        return plan;
+    }
+    if (starts_with(text, "[道路]")) {
+        plan.task = VlmTask::road;
+        plan.after = vlm_template(plan.task).text;
+        const char* rest = skip_spaces(text + std::strlen("[道路]"));
+        if (*rest != '\0') {
+            plan.after += std::string("\n问题：") + rest;
+            plan.question_tokens = kQuestionPrefixTokens + estimate_tokens(rest);
+        }
         return plan;
     }
     if (starts_with(text, "[翻译]")) {

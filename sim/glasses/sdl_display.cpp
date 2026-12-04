@@ -725,7 +725,7 @@ bool SdlDisplay::pump(std::vector<std::string>& commands) {
                     break;
                 }
                 static const char* kScenes[] = {"none", "person", "text", "hazard", "hand_gesture",
-                                                "object"};
+                                                "object", "road"};
                 if (key == SDLK_ESCAPE) return false;
                 if (key == SDLK_W) commands.push_back("/wake");
                 if (key == SDLK_T) commands.push_back("/tap");
@@ -736,7 +736,7 @@ bool SdlDisplay::pump(std::vector<std::string>& commands) {
                                   static_cast<double>(d.status.t) / 1000.0);
                     d.shot_path = name;
                 }
-                if (key >= SDLK_0 && key <= SDLK_5) {
+                if (key >= SDLK_0 && key <= SDLK_6) {
                     commands.push_back(std::string("/scene ") + kScenes[key - SDLK_0]);
                 }
                 if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {

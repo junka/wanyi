@@ -122,6 +122,10 @@ public:
     // A real vision-language model runs on the SoC (InternVL), not only the
     // simulated keyword model: local translation and description are good.
     virtual bool local_vision_model() const { return false; }
+    // A cloud model the SoC reaches directly, which can be shown the frame:
+    // the stand-in for the on-device vision model when there is none. (A
+    // phone over the link carries text only, never frames.)
+    virtual bool cloud_vision_model() const { return false; }
     // Hands a confirmed action to the phone (kind "pay" / "open_link" with
     // the QR text); the phone opens the payment app or the link. False when
     // the phone is not connected.

@@ -146,6 +146,11 @@ public:
     // The frame the SoC saw when the agent was asked about an event (the
     // image a vision-language model gets); null when none.
     FramePtr frame_for_event(std::uint32_t event_id) const;
+    // Whether a request asked about what the wearer sees (its text carries a
+    // visual tag: [场景], [道路], [翻译], [分类]). Only those are shown the
+    // frame by a model asked directly, so a text-only request is not billed
+    // for an image.
+    bool visual_event(std::uint32_t event_id) const;
     // The frames the vision-language model gets for an event, oldest first:
     // the frame when asked, preceded for the motion task by the frame about
     // a second earlier (one already in the ViT cache when there is one).
@@ -183,6 +188,9 @@ private:
     bool phone_connected() const override;
     void log(const std::string& text) override;
     bool local_vision_model() const override { return backends_.local_model != nullptr; }
+    bool cloud_vision_model() const override {
+        return backends_.cloud != nullptr && (!backends_.cloud_up || backends_.cloud_up());
+    }
     bool hand_off(const std::string& kind, const std::string& payload) override;
     void show_card(HudLayer layer, HudCard card) override;
     void clear_card(HudLayer layer) override;
@@ -247,6 +255,9 @@ private:
     void record_event_frames(std::uint32_t event_id);
     std::map<std::uint32_t, EventFrames> event_frames_;
     std::map<std::uint32_t, VlmTask> event_tasks_;
+    // Events whose request is about what the wearer sees (the VLM tasks that
+    // take a frame); a text-only request is not shown one.
+    std::map<std::uint32_t, bool> event_visual_;
     std::deque<FramePtr> history_;  // the last ~2 s of SoC frames
     // The frame questions refer to while an app reacts to a scene or a reply:
     // every step of a multi-step inference uses the same frame (its KV and

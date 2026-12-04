@@ -285,6 +285,7 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
             <option value="none">画面：无</option><option value="person">人</option>
             <option value="text">文字</option><option value="hazard">危险</option>
             <option value="hand_gesture">手势</option><option value="object">物体</option>
+            <option value="road">道路</option>
           </select>
           <input id="detail" placeholder="细节（人名、文字…）">
           <button onclick="scene()">标注</button>

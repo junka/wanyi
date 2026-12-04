@@ -596,6 +596,40 @@ public:
     }
 };
 
+// The road ahead (the MCU's road detector, after a debounce + cooldown). The
+// glasses look at it on their own: the SoC's vision model when one runs on
+// the device, else the cloud model it calls directly. A phone over the link
+// carries text only, so it is not asked to look. Cooldown keeps a walk down
+// the same street from asking twice in a minute.
+class RoadWatcher final : public SocApp {
+public:
+    const char* name() const override { return "前方道路"; }
+    bool wants(const Trigger& t) const override {
+        return t.reason == TriggerReason::perception && t.label == Label::road;
+    }
+    void on_trigger(const Trigger&, const SceneResult* scene, SocContext& ctx) override {
+        if (scene != nullptr) {
+            // The medium model's own view when the SoC has nothing better.
+            const ScenePath p = classify_scene(*scene);
+            ctx.log("前方道路：" + p.path() + "；" + scene->caption);
+        }
+        if (ctx.local_vision_model()) {
+            ctx.ask("[道路] 前方道路的情况，一句话提醒我注意什么", Escalation::local);
+        } else if (ctx.cloud_vision_model()) {
+            ctx.ask("[道路] 前方道路的情况，一句话提醒我注意什么", Escalation::cloud);
+        } else {
+            ctx.log("前方没有可看路的模型（本地图文模型或云端都不可用），只给了中模型的描述");
+        }
+        ctx.keep_awake(6000);
+    }
+    // A quiet reminder: shown as a caption, not spoken, so it does not
+    // interrupt a conversation or a call.
+    bool on_reply(const AgentResponse& response, Escalation, SocContext& ctx) override {
+        if (!response.is_error) ctx.show(response.text.c_str());
+        return true;
+    }
+};
+
 // A warning sound: where it came from, spoken (the MCU already buzzed).
 class SoundAlert final : public SocApp {
 public:
@@ -766,6 +800,10 @@ SampleApps SampleApps::create() {
                                                        Debouncer(2, 2500, 20000)));
     apps.skills.push_back(std::make_unique<LabelSkill>("危险检测", Label::hazard, 60,
                                                        Debouncer(1, 0, 5000), "⚠ 注意前方"));
+    // The road: wake the SoC for it, but sparingly (2 hits over 2.5 s, then
+    // quiet for a minute) so a walk down one street is one look, not ten.
+    apps.skills.push_back(std::make_unique<LabelSkill>("道路检测", Label::road, 65,
+                                                       Debouncer(2, 2500, 60000)));
     apps.skills.push_back(std::make_unique<SensorSkill>("跌倒检测", SensorKind::fall,
                                                         TriggerReason::sensor, "fall"));
     apps.skills.push_back(std::make_unique<SensorSkill>("轻触", SensorKind::touch,
@@ -777,6 +815,7 @@ SampleApps SampleApps::create() {
     apps.apps.push_back(std::make_unique<PersonReminder>());
     apps.apps.push_back(std::make_unique<TextTranslator>(*apps.pending));
     apps.apps.push_back(std::make_unique<HazardNarrator>());
+    apps.apps.push_back(std::make_unique<RoadWatcher>());
     apps.apps.push_back(std::make_unique<FallResponder>());
     apps.apps.push_back(std::make_unique<SoundAlert>());
     apps.apps.push_back(std::make_unique<GazeReader>(*apps.pending));

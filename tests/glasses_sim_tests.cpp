@@ -1159,6 +1159,43 @@ bool test_imu_in_simulator() {
     return ok;
 }
 
+// The road: the MCU wakes the SoC for a steady road ahead, the SoC asks a
+// model that can actually see the frame. Here the cloud model the SoC calls
+// directly stands in for the on-device VLM.
+bool test_road_watch() {
+    Rig rig(false, true);
+    rig.sim->set_scene(Label::road, "人行道旁的机动车道");
+    rig.sim->run_until(12000);
+    bool ok = expect(rig.log.find("perception/road") != std::string::npos &&
+                         rig.sim->mcu().stats().triggers == 1,
+                     "a road ahead wakes the SoC from the MCU, with no tap");
+    ok = expect(rig.log.find("问 Agent（cloud）：[道路]") != std::string::npos,
+                "the road is asked about the frame by the cloud model") && ok;
+    ok = expect(rig.sim->soc().inference().count(Escalation::cloud) == 1,
+                "the cloud model answered") && ok;
+    ok = expect(rig.shown("Linux demo: [道路]", Core::soc), "the road reminder is shown as a caption") && ok;
+    ok = expect(rig.sim->speaker().spoken().empty(), "and not spoken (it must not interrupt)") && ok;
+    return ok;
+}
+
+// Without a vision model on the device or a cloud model to call, the road is
+// still detected and logged, but nobody is asked to look: the glasses never
+// invent what they cannot see, and the text-only phone is not a substitute.
+bool test_road_without_a_vision_model() {
+    Rig rig(false, false);
+    rig.sim->set_scene(Label::road, "机动车道");
+    rig.sim->run_until(10000);
+    bool ok = expect(rig.log.find("前方道路") != std::string::npos &&
+                         rig.sim->mcu().stats().triggers == 1,
+                     "the road is still detected and logged");
+    ok = expect(rig.log.find("没有可看路的模型") != std::string::npos,
+                "no vision model: say so, do not invent") && ok;
+    ok = expect(rig.sim->soc().inference().count(Escalation::cloud) == 0 &&
+                    rig.sim->soc().inference().count(Escalation::phone) == 0,
+                "nothing is asked: there is no model that can see the frame") && ok;
+    return ok;
+}
+
 // A simulator with the sample apps, an IMU timeline and a log.
 struct SensorRig {
     linux_port::StubInferenceEngine phone;
@@ -1219,6 +1256,21 @@ struct SensorRig {
     }
     bool logged(const char* needle) const { return log.find(needle) != std::string::npos; }
 };
+
+// The on-device vision model, when it runs, answers the road ask itself: no
+// link round trip and no cloud charge. A phone over the link is never asked
+// to look, because it carries text, not frames.
+bool test_road_prefers_local_vision() {
+    SensorRig rig(true);  // a local vision model (the taxonomy engine), plus a phone stub
+    rig.play("1s scene road 机动车道\n+12s end\n");
+    rig.sim->run_until(12000);
+    bool ok = expect(rig.logged("问 Agent（soc）：[道路]"),
+                     "the road is asked of the on-device model");
+    ok = expect(rig.sim->soc().inference().count(Escalation::phone) == 0 &&
+                    rig.sim->soc().inference().count(Escalation::cloud) == 0,
+                "the phone and cloud are not asked when the device can see") && ok;
+    return ok;
+}
 
 bool test_wear_detection() {
     SensorRig rig;
@@ -2212,6 +2264,14 @@ bool test_scene_taxonomy() {
     s.ego_visible = true;
     ok = expect(classify_scene(s).kind == SceneKind::riding, "handlebar in view: traffic › riding") && ok;
     s = SceneResult{};
+    s.label = Label::road;
+    p = classify_scene(s);
+    ok = expect(p.domain == SceneDomain::traffic && p.kind == SceneKind::street &&
+                    p.kind_source == SceneSource::rules,
+                "a road ahead: traffic › street by rule") && ok;
+    s.text = "南京东路";  // a readable sign on the road is the more useful thing
+    ok = expect(classify_scene(s).kind == SceneKind::sign, "text on the road still wins: reading › sign") && ok;
+    s = SceneResult{};
     s.objects = {{0, 1, 620}};
     ok = expect(classify_scene(s).kind == SceneKind::face_to_face, "one person close: social") && ok;
     s.objects = {{0, 2, 150}};
@@ -2456,6 +2516,11 @@ bool test_vlm_prompts_and_cache() {
                     p.after.find("【回答】") == 0 && p.question_tokens == 8,
                 "the task text then the question, without the source tag") && ok;
     ok = expect(plan_vlm("那辆车在靠近吗").task == VlmTask::motion, "movement compares two frames") && ok;
+    p = plan_vlm("[道路] 前方道路的情况");
+    ok = expect(p.task == VlmTask::road && p.after.find("【路况】") == 0 &&
+                    p.after.find("前方道路的情况") != std::string::npos,
+                "the road task looks at the road and asks for one thing to watch") && ok;
+    ok = expect(plan_vlm("[道路]").task == VlmTask::road, "the bare road tag is the road task too") && ok;
     ok = expect(plan_vlm("自动门在哪").task == VlmTask::ask, "\"自动\" is not a question about motion") && ok;
     p = plan_vlm("[翻译] PLEASE DO NOT TOUCH");
     ok = expect(p.task == VlmTask::translate &&
@@ -2631,6 +2696,9 @@ int main() {
     ok = test_ride_hud() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
+    ok = test_road_watch() && ok;
+    ok = test_road_prefers_local_vision() && ok;
+    ok = test_road_without_a_vision_model() && ok;
     ok = test_scene_refinement() && ok;
     ok = test_pay_flow() && ok;
     ok = test_vlm_prompts_and_cache() && ok;

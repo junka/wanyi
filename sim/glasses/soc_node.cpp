@@ -4,6 +4,7 @@
 #include "hud_map.hpp"
 #include "imu.hpp"
 #include "scene_taxonomy.hpp"
+#include "vlm_prompts.hpp"
 #include "link_rpc.hpp"
 
 #include <algorithm>
@@ -177,6 +178,11 @@ FramePtr SocNode::frame_for_event(std::uint32_t event_id) const {
     return it == event_frames_.end() ? nullptr : it->second.now;
 }
 
+bool SocNode::visual_event(std::uint32_t event_id) const {
+    auto it = event_visual_.find(event_id);
+    return it != event_visual_.end() && it->second;
+}
+
 std::vector<FramePtr> SocNode::vlm_frames(std::uint32_t event_id) const {
     std::vector<FramePtr> frames;
     auto it = event_frames_.find(event_id);
@@ -300,6 +306,11 @@ std::uint32_t SocNode::ask(const std::string& text, Escalation where) {
         return 0;
     }
     askers_[event.id] = {current_app_, where};
+    // A request the VLM understands as a task over the frame (describe,
+    // translate, classify, or a question about motion) is shown the frame by
+    // a model asked directly; plain chat is not.
+    event_visual_[event.id] = plan_vlm(text.c_str()).task != VlmTask::ask;
+    while (event_visual_.size() > 32) event_visual_.erase(event_visual_.begin());
     if (pending_anchor_.on) {
         anchors_[event.id] = pending_anchor_;
         pending_anchor_ = CaptionAnchor{};

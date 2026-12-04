@@ -90,6 +90,11 @@ Guess rules(const SceneResult& s) {
     QrCode qr{s.qr, classify_qr(s.qr)};
     const TextScript script = text_script(s.text);
     if (s.label == Label::hazard) return {D::traffic, K::vehicle_near, 100, "检测器：近处车辆在正前方"};
+    // The road ahead (the MCU's road detector): traffic, and a street when no
+    // more specific evidence is in the frame. Text or a code still wins below.
+    if (s.label == Label::road && s.text.empty() && s.qr.empty()) {
+        return {D::traffic, K::street, 70, "检测器：前方道路"};
+    }
     if (!s.qr.empty()) {
         if (qr.kind == QrKind::menu) return Guess{D::commerce, K::menu_price, 95, "二维码：点菜码"};
         return qr.kind == QrKind::payment ? Guess{D::commerce, K::pay_code, 95, "二维码：" + describe_qr(qr)}

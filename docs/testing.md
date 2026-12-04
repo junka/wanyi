@@ -220,6 +220,10 @@ sim/tools/test_bluez_ancs.sh
 # 仿真手机（docs/phone-context.md）：眼镜委托的问题带上场景，手机按场景附加地点 / 运动
 printf '22s tap\n+3s say 为什么这里这么吵\n+20s say 我现在往哪个方向走\n+8s end\n' > /tmp/phone.txt
 ./build-strict/wanyi_glasses_sim --session sim/sessions/nanjing_walk.tar --fast --until 55 | grep 手机
+# 主动查看道路（docs/glasses-sim.md「主动查看道路」）：道路检测唤醒 SoC，交给能看图的模型
+sim/tools/make_session.sh sim/sessions/road_watch.tar road_watch
+./build-strict/wanyi_glasses_sim --session sim/sessions/road_watch.tar --fast --until 70      # 无模型：只记录中模型描述
+./build-strict/wanyi_glasses_sim --session sim/sessions/road_watch.tar --until 70 --cloud claude  # 云端看图
 # 二维码解码（扫码支付动作）：brew install zxing-cpp 后重新配置；测试 test_pay_flow 会生成二维码帧，
 #   验证“轻触显示 → 再轻触交给手机 → 超时重来”
 # 报告里看 “SoC 中模型 N … （SoC 模型 NPU x s，CPU y s）”；每次请求一行“图文模型[任务]：提示…复用 KV…ViT…”

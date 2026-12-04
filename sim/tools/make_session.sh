@@ -14,7 +14,7 @@
 #
 #   sim/tools/make_session.sh [out.tar] [name]
 #
-# name: nanjing_walk (default), hud_apps, run_hud, sensors, pov_taps.
+# name: nanjing_walk (default), hud_apps, run_hud, sensors, pov_taps, road_watch.
 #
 # The video is synthesized here (a test pattern of the length the session
 # needs) so the sample needs no download. SESSION_VIDEO=/path/to/clip.mp4
@@ -35,7 +35,8 @@ case "$name" in
     run_hud)      duration=90 ;;
     sensors)      duration=30 ;;
     pov_taps)     duration=75 ;;
-    *) echo "unknown session '$name' (nanjing_walk, hud_apps, run_hud, sensors, pov_taps)" >&2; exit 2 ;;
+    road_watch)   duration=75 ;;
+    *) echo "unknown session '$name' (nanjing_walk, hud_apps, run_hud, sensors, pov_taps, road_watch)" >&2; exit 2 ;;
 esac
 
 # --- video: an H.264 clip, decoded by ffmpeg as the camera -----------------
@@ -203,6 +204,18 @@ TXT
 +15s  tap
 +15s  tap
 +12s  end
+TXT
+    ;;
+  road_watch)
+    cat > "$work/scenario.txt" <<'TXT'
+# Walking a road: the MCU's road detector wakes the SoC on its own (no tap),
+# and the SoC looks ahead (local vision model, else the cloud it calls) about
+# once a minute. Later a person crosses, for contrast.
+0s    scene road 人行道旁的机动车道
++40s  scene person 张三
++6s   scene road
++2s   scene none
++6s   end
 TXT
     ;;
 esac

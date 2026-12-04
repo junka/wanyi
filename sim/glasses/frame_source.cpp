@@ -97,6 +97,17 @@ bool SyntheticSource::next(const SceneTruth& truth, std::uint32_t seq, std::vect
         case Label::object:
             fill_rect(rgb, w, h, cx - h / 8, h / 2, cx + h / 8, h / 2 + h / 4, 160, 60, 160);
             break;
+        case Label::road:
+            // A road receding to the horizon: asphalt with a dashed centre line.
+            fill_rect(rgb, w, h, 0, h * 2 / 3, w, h, 70, 70, 74);
+            for (int x = -w; x < w * 2; x += w / 8) {
+                fill_rect(rgb, w, h, x, h * 5 / 6, x + w / 16, h * 5 / 6 + h / 24, 230, 230, 220);
+            }
+            for (int i = 0; i < 5; ++i) {
+                fill_rect(rgb, w, h, cx - 3, h / 2 + i * h / 12, cx + 3, h / 2 + i * h / 12 + h / 40,
+                          235, 235, 225);
+            }
+            break;
         case Label::none:
             break;
     }

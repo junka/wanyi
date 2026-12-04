@@ -19,6 +19,10 @@
 //   local  - the on-device model answers directly. The default.
 //   cloud  - when a cloud engine is configured AND the request's task or event
 //            opted into cloud sync. The choice is logged and counted.
+// A phone with no on-device model (set_cloud_only(true)) sends every request to
+// its cloud engine: the wait for the model happens off the device, and the
+// phone itself only carries the request and answers. The choice is logged and
+// counted like any other.
 // A cloud answer is NOT given the phone's sensor block: the context engine
 // wraps only the local model, so places and coordinates stay on the device.
 //
@@ -85,6 +89,9 @@ public:
 
     void set_lookup(IPhoneLookup* lookup) { lookup_ = lookup; }
     void set_preprocessor(PhonePreprocessor pre) { preprocessor_ = std::move(pre); }
+    // No on-device model: every request goes to the cloud engine (when one is
+    // configured). A phone that only forwards work and waits.
+    void set_cloud_only(bool on) { cloud_only_ = on; }
 
     // Counters for the report.
     std::uint32_t local_count() const { return counts_[0]; }
@@ -131,6 +138,7 @@ private:
     ITaskRouter* router_ = nullptr;
     IPhoneLookup* lookup_ = nullptr;
     PhonePreprocessor preprocessor_;
+    bool cloud_only_ = false;
     Note note_;
     std::function<std::string()> engine_error_;
     std::unique_ptr<PhoneContextEngine> context_engine_;  // created on first use
