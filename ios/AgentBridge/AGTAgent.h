@@ -107,6 +107,12 @@ NS_SWIFT_NAME(AgentConfiguration)
 @property (nonatomic) BOOL confirmClipboard;
 // Let the model keep facts with remember_fact/invalidate_fact (default YES).
 @property (nonatomic) BOOL memoryTools;
+// Maps SDK keys for the phone_maps tool (docs/phone-tools.md §2b). The AMap
+// key (高德, mainland China) and the Google Maps key (elsewhere) are each
+// optional: a provider with no key reports unavailable and the other is used,
+// so a build with one SDK works everywhere. Empty disables that provider.
+@property (nonatomic, copy, nullable) NSString *amapKey;
+@property (nonatomic, copy, nullable) NSString *googleMapsKey;
 // Backend wait limit; 0 picks 90 s for Claude and 2 s for the stub.
 @property (nonatomic) uint32_t waitTimeoutMs;
 // How long an approval may wait for the user; 0 waits forever.

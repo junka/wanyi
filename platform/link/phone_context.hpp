@@ -31,6 +31,10 @@
 
 namespace agent::link {
 
+// Forward-declared: the phone's maps tool (map_service.hpp), offered like
+// phone_lookup but pushing its route to the glasses asynchronously.
+class PhoneMapsTool;
+
 struct PhoneSnapshot {
     // Location (CoreLocation) and the place it is in (reverse geocoding / POI).
     bool has_location = false;
@@ -109,6 +113,9 @@ public:
 
     // Also offer phone_lookup (phone_lookup.hpp); nullptr turns it off.
     void set_lookup(IPhoneLookup* lookup) { lookup_ = lookup; }
+    // Also offer phone_maps (map_service.hpp); nullptr turns it off. The tool
+    // owns the async route work; the phone's loop must call its pump().
+    void set_maps(PhoneMapsTool* maps) { maps_ = maps; }
 
     std::uint32_t phone_tool_calls() const { return phone_tool_calls_; }
 
@@ -124,6 +131,7 @@ private:
     IInferenceEngine& inner_;
     IPhoneSensors& sensors_;
     IPhoneLookup* lookup_ = nullptr;
+    PhoneMapsTool* maps_ = nullptr;
     Note note_;
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;

@@ -26,6 +26,7 @@
 #include "ancs.hpp"
 #include "link_endpoint.hpp"
 #include "nav_link.hpp"
+#include "map_service.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
 #include "phone_notice.hpp"
@@ -218,6 +219,10 @@ public:
     // corresponding phone tools for the glasses).
     void set_phone_sensors(link::IPhoneSensors* sensors) noexcept { sensors_ = sensors; }
     void set_phone_lookup(link::IPhoneLookup* lookup) noexcept { lookup_ = lookup; }
+    // The maps tool (map_service.hpp). Unlike the other two it is owned by the
+    // caller and driven by the core thread: the facade only calls its call()
+    // (via the executor) and its pump() (in pump_link). Null disables the tool.
+    void set_phone_maps(link::PhoneMapsTool* maps) noexcept { maps_ = maps; }
     void set_callbacks(Callbacks callbacks) noexcept { callbacks_ = std::move(callbacks); }
 
     explicit AndroidAgent(Configuration configuration) noexcept;
@@ -264,6 +269,10 @@ public:
     // Turn-by-turn from another maps app on the phone (no route line); a
     // guide with active = false ends it. False when the link is not up.
     bool send_nav_guide(const link::NavGuideMsg& guide);
+    // A pre-built link frame, for the maps tool's sink (map_service.hpp builds
+    // nav_route / nav_guide frames and pushes them through it). False when the
+    // link is not up.
+    bool send_link_frame(const std::string& frame);
     // A phone notification the app read itself (Android NotificationListenerService)
     // for the glasses to show: the same frame ANCS would produce. The glasses
     // filter it with the rules from send_notify_rules and report counts back
@@ -300,6 +309,7 @@ private:
     Callbacks callbacks_;
     link::IPhoneSensors* sensors_ = nullptr;
     link::IPhoneLookup* lookup_ = nullptr;
+    link::PhoneMapsTool* maps_ = nullptr;
     std::string backend_description_;
     std::string router_description_;
     bool supports_images_ = false;

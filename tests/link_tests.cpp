@@ -13,6 +13,7 @@
 #include "pairing_store.hpp"
 #include "ancs_session.hpp"
 #include "nav_link.hpp"
+#include "map_service.hpp"
 #include "notify_filter.hpp"
 #include "workout_link.hpp"
 #include "phone_agent.hpp"
@@ -1375,6 +1376,204 @@ bool test_nav_link() {
     return ok;
 }
 
+// A fake maps SDK for the service-level tests: it answers immediately with a
+// small route, funneled through build_route_msg the way a real adapter is.
+class FakeMapProvider final : public link::IMapProvider {
+public:
+    FakeMapProvider(link::MapProvider kind, const char* desc, bool available = true)
+        : available_(available), kind_(kind), desc_(desc) {}
+    link::MapProvider kind() const noexcept override { return kind_; }
+    const char* description() const noexcept override { return desc_; }
+    bool available() const noexcept override { return available_; }
+    bool submit(const link::MapRouteRequest& request, RequestId& id) noexcept override {
+        last = request;
+        id = ++next_;
+        return true;
+    }
+    PollStatus poll(RequestId, link::MapRouteResult& result) noexcept override {
+        result.provider = kind_;
+        result.gcj02 = kind_ == link::MapProvider::amap;
+        if (pending_) return PollStatus::pending;
+        const std::vector<std::pair<double, double>> line = {{31.23, 121.47}, {31.2309, 121.47}, {31.2309, 121.4709}};
+        const std::vector<link::NavStepMsg> steps = {{"right", 100, "河南中路"}};
+        result.route = link::build_route_msg(last.destination, 31.23, 121.47, line, steps, {});
+        return PollStatus::ready;
+    }
+    void cancel(RequestId) noexcept override { ++cancels; }
+    link::MapRouteRequest last;
+    bool available_ = true;
+    int cancels = 0;
+    bool pending_ = false;
+
+private:
+    link::MapProvider kind_;
+    const char* desc_;
+    RequestId next_ = 0;
+};
+
+// The maps tool: region picks the provider, the answer becomes the glasses'
+// frames, and the argument's first word selects the action.
+bool test_map_service() {
+    bool ok = true;
+    // Region box: inside is AMap (GCJ-02), outside Google (WGS-84). Hong Kong
+    // is inside the coarse box the SDKs use, so it takes AMap's datum too.
+    ok = expect(link::in_mainland_china(31.23, 121.47) && link::in_mainland_china(39.9, 116.4) &&
+                    link::in_mainland_china(22.3, 114.17) && !link::in_mainland_china(48.85, 2.35) &&
+                    !link::in_mainland_china(37.77, -122.42),
+                "the region box: Shanghai / Beijing / Hong Kong in, Paris / SF out") && ok;
+
+    // The datum shift moves a point inside China and round-trips tightly;
+    // outside it is the identity.
+    double glat = 0, glon = 0;
+    link::wgs84_to_gcj02(31.2367, 121.4805, glat, glon);
+    ok = expect(std::abs(glat - 31.2367) > 1e-5 || std::abs(glon - 121.4805) > 1e-5,
+                "WGS-84 -> GCJ-02 moves the point") && ok;
+    double wlat = 0, wlon = 0;
+    link::gcj02_to_wgs84(glat, glon, wlat, wlon);
+    const double dy = (wlat - 31.2367) * 110540, dx = (wlon - 121.4805) * 111320 * 0.85;
+    ok = expect(std::sqrt(dy * dy + dx * dx) < 1.0, "GCJ-02 -> WGS-84 round-trips within a metre") && ok;
+    double olat = 0, olon = 0;
+    link::wgs84_to_gcj02(48.85, 2.35, olat, olon);
+    ok = expect(olat == 48.85 && olon == 2.35, "outside China the shift is the identity") && ok;
+
+    // Provider selection and the single-SDK fallback.
+    FakeMapProvider amap(link::MapProvider::amap, "高德");
+    FakeMapProvider google(link::MapProvider::google, "Google Maps");
+    link::MapService svc(&amap, &google);
+    ok = expect(svc.provider_for_position(31.23, 121.47) == link::MapProvider::amap, "China picks AMap") && ok;
+    ok = expect(svc.provider_for_position(48.85, 2.35) == link::MapProvider::google, "abroad picks Google") && ok;
+    link::MapService google_only(nullptr, &google);
+    ok = expect(google_only.provider_for_position(31.23, 121.47) == link::MapProvider::google,
+                "only Google configured: China falls back to it") && ok;
+    link::MapService amap_only(&amap, nullptr);
+    ok = expect(amap_only.provider_for_position(48.85, 2.35) == link::MapProvider::amap,
+                "only AMap configured: abroad falls back to it") && ok;
+    link::MapService no_provider(nullptr, nullptr);
+    ok = expect(no_provider.provider_for_position(31.23, 121.47) == link::MapProvider::amap,
+                "no provider: names the region's SDK") && ok;
+
+    // The service's ids live in their own space: each provider numbers its own
+    // requests from 1, so two routes in flight on different providers would
+    // collide if the service passed the provider's id through.
+    FakeMapProvider amap2(link::MapProvider::amap, "高德");
+    FakeMapProvider google2(link::MapProvider::google, "Google Maps");
+    link::MapService both(&amap2, &google2);
+    link::MapRouteRequest in_china;
+    in_china.destination = "A";
+    in_china.origin_lat = 31.23;
+    in_china.origin_lon = 121.47;
+    in_china.has_origin = true;
+    link::MapRouteRequest abroad = in_china;
+    abroad.destination = "B";
+    abroad.origin_lat = 48.85;
+    abroad.origin_lon = 2.35;
+    RequestId id_cn = 0, id_fr = 0;
+    ok = expect(both.request_route(in_china, id_cn) && both.request_route(abroad, id_fr) && id_cn != id_fr &&
+                    both.provider_of(id_cn) == link::MapProvider::amap &&
+                    both.provider_of(id_fr) == link::MapProvider::google,
+                "two routes in flight on different providers get distinct ids") && ok;
+    link::MapRouteResult cn_result, fr_result;
+    ok = expect(both.poll_route(id_cn, cn_result) == PollStatus::ready &&
+                    cn_result.provider == link::MapProvider::amap &&
+                    both.poll_route(id_fr, fr_result) == PollStatus::ready &&
+                    fr_result.provider == link::MapProvider::google,
+                "each route polls the provider it was submitted to") && ok;
+    ok = expect(both.provider_of(id_cn) == link::MapProvider::none,
+                "a finished request's id is released") && ok;
+
+    // Destination parsing: "lat,lon" parses; free text does not.
+    double plat = 0, plon = 0;
+    ok = expect(link::parse_latlon("31.2367,121.4805", plat, plon) && std::abs(plat - 31.2367) < 1e-9 &&
+                    std::abs(plon - 121.4805) < 1e-9 && link::parse_latlon(" 31.23 , 121.47 ", plat, plon),
+                "a lat,lon destination parses (with spaces)") && ok;
+    ok = expect(!link::parse_latlon("星巴克", plat, plon) && !link::parse_latlon("31.23", plat, plon) &&
+                    !link::parse_latlon("91,0", plat, plon),
+                "free text and out-of-range points are not lat,lon") && ok;
+
+    // The tool face: the first word selects the action.
+    link::MapsQuery q = link::parse_maps_arg("route 星巴克");
+    ok = expect(q.action == link::MapsAction::route && q.destination == "星巴克" && q.mode == "walking",
+                "route <dest>: a walking route") && ok;
+    q = link::parse_maps_arg("drive 公司");
+    ok = expect(q.action == link::MapsAction::route && q.destination == "公司" && q.mode == "driving",
+                "drive <dest>: a driving route") && ok;
+    q = link::parse_maps_arg("导航 星巴克");
+    ok = expect(q.action == link::MapsAction::route && q.destination == "星巴克", "导航 <dest> (Chinese)") && ok;
+    ok = expect(link::parse_maps_arg("stop").action == link::MapsAction::stop &&
+                    link::parse_maps_arg("停止导航").action == link::MapsAction::stop,
+                "stop / 停止导航 ends navigation") && ok;
+    ok = expect(link::parse_maps_arg("").action == link::MapsAction::none,
+                "an empty argument is not a route") && ok;
+    ok = expect(link::parse_maps_arg("route").action == link::MapsAction::route &&
+                    link::parse_maps_arg("route").destination.empty(),
+                "route with no destination parses but has nothing to plan") && ok;
+
+    // End to end: the tool plans on AMap (the phone's fix is in Shanghai), then
+    // pump() pushes the glasses' frames.
+    std::vector<std::string> frames;
+    const link::PhoneMapsTool::Fix phone_fix = [](double& lat, double& lon) {
+        lat = 31.23, lon = 121.47;
+        return true;
+    };
+    link::PhoneMapsTool tool(svc, [&frames](const std::string& f) { frames.push_back(f); }, phone_fix);
+    const std::string reply = tool.call("route 星巴克", 192);
+    ok = expect_s(reply.find("星巴克") != std::string::npos && reply.find("高德") != std::string::npos && tool.navigating(),
+                  "the call replies at once, names the provider and waits on the route") && ok;
+    ok = expect(tool.pump() == 1 && frames.size() == 2, "pump pushes nav_route then a nav_guide card") && ok;
+    claude::json::Value v;
+    std::string error;
+    link::NavRouteMsg route;
+    ok = expect(frames[0].find("\"type\":\"nav_route\"") != std::string::npos &&
+                    claude::json::parse(frames[0], v, error) && link::read_nav_route(v, route) &&
+                    route.dest == "星巴克" && route.steps.back().turn == "arrive" && route.line.size() >= 2,
+                "the pushed route has the destination, the line and a trailing arrive step") && ok;
+    link::NavGuideMsg guide;
+    ok = expect(frames[1].find("\"type\":\"nav_guide\"") != std::string::npos &&
+                    claude::json::parse(frames[1], v, error) && link::read_nav_guide(v, guide) &&
+                    guide.source == "amap" && guide.dest == "星巴克",
+                "the pushed guide card names the source SDK (amap)") && ok;
+    ok = expect(tool.pump() == 0, "a finished route pushes nothing more") && ok;
+
+    // stop pushes a not-active guide and forgets the route.
+    ok = expect(tool.call("stop", 192) == "已结束导航" && frames.size() == 3, "stop ends navigation") && ok;
+    ok = expect(claude::json::parse(frames[2], v, error) && link::read_nav_guide(v, guide) && !guide.active,
+                "the stop frame is a not-active guide") && ok;
+
+    // No provider: the request is refused with a usage line, nothing is pushed.
+    std::vector<std::string> none_frames;
+    link::PhoneMapsTool dead(no_provider, [&none_frames](const std::string& f) { none_frames.push_back(f); });
+    ok = expect(dead.call("route 星巴克", 192) == "地图服务不可用" && dead.pump() == 0 && none_frames.empty(),
+                "no provider: the call says so, nothing reaches the glasses") && ok;
+
+    // A second route, or a stop, replaces the one in flight: the old request is
+    // cancelled so its service slot is freed, never left dangling.
+    FakeMapProvider slow(link::MapProvider::amap, "高德");
+    slow.pending_ = true;
+    link::MapService slow_svc(&slow, nullptr);
+    std::vector<std::string> slow_frames;
+    link::PhoneMapsTool busy(slow_svc, [&slow_frames](const std::string& f) { slow_frames.push_back(f); }, phone_fix);
+    ok = expect(busy.call("route A", 192).find("正在规划") != std::string::npos && busy.navigating(),
+                "a route to a slow provider starts and waits") && ok;
+    ok = expect(busy.call("route B", 192).find("正在规划") != std::string::npos && slow.cancels == 1 &&
+                    busy.navigating(),
+                "a new destination cancels the route in flight") && ok;
+    ok = expect(busy.call("stop", 192) == "已结束导航" && slow.cancels == 2 && !busy.navigating(),
+                "stop cancels the route in flight too") && ok;
+    ok = expect(busy.pump() == 0, "a cancelled route pushes nothing") && ok;
+
+    // A fix and the route's origin share a datum, so the mark lands on the line.
+    const link::NavFixMsg fix = link::fix_from_latlon(31.2309, 121.47, 31.23, 121.47, 90, 4.6f);
+    ok = expect(std::abs(fix.at.y - 100) < 5 && std::abs(fix.at.x) < 5 && fix.heading_deg == 90,
+                "a position fix becomes local metres around the origin") && ok;
+
+    // build_route_msg: lat/lon becomes metres east / north around the origin.
+    const std::vector<std::pair<double, double>> line = {{31.23, 121.47}, {31.2309, 121.47}, {31.2309, 121.4709}};
+    const link::NavRouteMsg m = link::build_route_msg("X", 31.23, 121.47, line, {}, {}, 0.1);
+    ok = expect(m.line.size() == 3 && std::abs(m.line[1].y - 100) < 5 && std::abs(m.line[2].x - 85) < 5,
+                "build_route_msg: local metres, east and north") && ok;
+    return ok;
+}
+
 // Each surface's capability list holds the invariants, builds its catalog,
 // and gives the model a boundary section (docs/agent-boundaries.md).
 bool test_capability_lists() {
@@ -1403,13 +1602,15 @@ bool test_capability_lists() {
                           prompt.find("sensor_alert") == std::string::npos,
                       std::string(l.surface) + " boundary prompt: sections, owners, no user_only tools") && ok;
     }
-    // The phone: the same six tools as before, and clipboard asks by default.
+    // The phone: the same tools as before plus phone_maps, and clipboard asks
+    // by default.
     agent::ToolCatalog phone;
     agent::build_tool_catalog(link::phone_capabilities(), phone);
-    ok = expect(phone.count == 6 && phone.items[0].name.equals(link::kCurrentTimeTool) &&
+    ok = expect(phone.count == 7 && phone.items[0].name.equals(link::kCurrentTimeTool) &&
                     phone.items[1].name.equals(link::kPhoneLookupTool) &&
-                    phone.items[5].name.equals(link::kPhoneSensorsTool),
-                "the phone catalog keeps its tools and order") && ok;
+                    phone.items[5].name.equals(link::kPhoneSensorsTool) &&
+                    phone.items[6].name.equals(link::kPhoneMapsTool),
+                "the phone catalog keeps its tools and order, plus phone_maps") && ok;
     agent::CapabilityPolicy policy(link::phone_capabilities());
     agent::ToolRequest clip;
     clip.name.assign(link::kClipboardTool);
@@ -1440,6 +1641,7 @@ int main() {
     ok = test_phone_notice_mapping() && ok;
     ok = test_ancs_session() && ok;
     ok = test_nav_link() && ok;
+    ok = test_map_service() && ok;
     if (!ok) {
         return 1;
     }

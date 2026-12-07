@@ -10,10 +10,16 @@ struct GlassesSettingsView: View {
     @State private var port = ""
     @State private var code = ""
     @State private var confirmForget = false
+    @State private var amapKey = ""
+    @State private var googleMapsKey = ""
 
     private var dirty: Bool {
         enabled != settings.linkEnabled || host != settings.linkHost ||
             (Int(port) ?? 47100) != settings.linkPort
+    }
+
+    private var mapsDirty: Bool {
+        amapKey != settings.amapKey || googleMapsKey != settings.googleMapsKey
     }
 
     var body: some View {
@@ -47,6 +53,22 @@ struct GlassesSettingsView: View {
                 }
             } footer: {
                 Text("跑步时眼镜显示配速、心率和距离；心率来自心率带或 Apple Watch。")
+            }
+
+            Section {
+                SecureField("高德开放平台 Key", text: $amapKey)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("Google Maps Directions Key", text: $googleMapsKey)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if mapsDirty {
+                    Button("应用") { applyMaps() }
+                }
+            } header: {
+                Text("地图")
+            } footer: {
+                Text("让眼镜导航（工具 phone_maps）：在国内用高德（GCJ-02），在国外用 Google Maps（WGS-84），按手机定位自动选择，不会同时使用；只填一个时它到处都用。Key 只存在本机钥匙串。")
             }
 
             if let link = session.link {
@@ -112,6 +134,8 @@ struct GlassesSettingsView: View {
             enabled = settings.linkEnabled
             host = settings.linkHost
             port = String(settings.linkPort)
+            amapKey = settings.amapKey
+            googleMapsKey = settings.googleMapsKey
         }
     }
 
@@ -119,6 +143,12 @@ struct GlassesSettingsView: View {
         settings.linkEnabled = enabled
         settings.linkHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.linkPort = Int(port) ?? 47100
+        session.restart()
+    }
+
+    private func applyMaps() {
+        settings.amapKey = amapKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.googleMapsKey = googleMapsKey.trimmingCharacters(in: .whitespacesAndNewlines)
         session.restart()
     }
 }

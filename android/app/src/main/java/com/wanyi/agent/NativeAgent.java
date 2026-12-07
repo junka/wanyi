@@ -62,6 +62,14 @@ final class NativeAgent {
     static native void nativeSetPhoneSensors(long handle, PhoneSensorsProvider provider);
     static native void nativeSetPhoneLookup(long handle, PhoneLookupProvider provider);
 
+    /**
+     * Installs the maps providers for {@code phone_maps} (one per SDK; either
+     * may be null). The C++ side picks by the wearer's region and never runs
+     * both, so passing only the region's SDK is fine.
+     */
+    static native void nativeSetPhoneMaps(long handle, PhoneMapsProvider amap,
+                                          PhoneMapsProvider google);
+
     static {
         System.loadLibrary("wanyi_agent");
     }

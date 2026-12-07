@@ -18,7 +18,11 @@ constexpr std::size_t kTaskCatalogCapacity = 8;
 constexpr std::size_t kArchiveResultsCapacity = 4;
 // Tool calls the model may chain within one turn before it must reply.
 constexpr std::size_t kToolStepCapacity = 4;
-constexpr std::size_t kToolCatalogCapacity = 8;
+// Tools in one surface's catalog. 9 so the phone's executor can carry seven
+// (current_time, phone_lookup, copy_to_clipboard, echo, sensor_alert,
+// phone_sensors, phone_maps) next to the two builtin memory tools that share
+// the budget (docs/agent-boundaries.md).
+constexpr std::size_t kToolCatalogCapacity = 9;
 constexpr std::size_t kToolDescriptionCapacity = 128;
 constexpr std::size_t kToolArgHintCapacity = 64;
 

@@ -50,6 +50,7 @@ set(WANYI_PORT_LINK_SOURCES
     ${WANYI_ROOT}/platform/link/notify_filter.cpp
     ${WANYI_ROOT}/platform/link/phone_notice.cpp
     ${WANYI_ROOT}/platform/link/nav_link.cpp
+    ${WANYI_ROOT}/platform/link/map_service.cpp
     ${WANYI_ROOT}/platform/link/workout_link.cpp
     ${WANYI_ROOT}/platform/link/capabilities.cpp
     ${WANYI_ROOT}/platform/link/third_party/monocypher/monocypher.c

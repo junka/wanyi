@@ -11,12 +11,12 @@
 
 ## 1. 为什么只用一个工具
 
-工具目录最多 8 个工具（`kToolCatalogCapacity`），手机 App 原来已经用满：
+工具目录最多 9 个工具（`kToolCatalogCapacity`），手机 App 原来 8 个已用满：
 
-- 6 个设备工具：current_time、device_info、copy_to_clipboard、echo、sensor_alert、phone_sensors；
+- 7 个设备工具：current_time、phone_lookup、copy_to_clipboard、echo、sensor_alert、phone_sensors、phone_maps；
 - 2 个记忆工具：remember_fact、invalidate_fact。
 
-做法是把各类查询合成一个工具，参数的第一个词选择数据来源，并用它替换 `device_info`：设备信息成了它的一个来源，内容比原来更多。这样不需要改核心层的容量，眼镜和 MCU 的内存也不受影响。
+做法是把各类查询合成一个工具，参数的第一个词选择数据来源，并用它替换 `device_info`：设备信息成了它的一个来源，内容比原来更多。地图一开始也想过塞进 `phone_lookup`，但导航要异步把路线推给眼镜，和 `phone_lookup` 的同步文本结果不同，所以单独加了 `phone_maps`，并把容量从 8 提到 9。
 
 ## 2. 参数
 
@@ -37,6 +37,21 @@
 - 来源词也认中文：日程、日历、安排；提醒、待办；联系人、通讯录；设备、电量、存储、网络。英文不分大小写。
 - **结果长度**：工具结果最多 192 字节，不会截断半个 UTF-8 字符。放不下的条目写成“…等 N 项”，模型可以换更窄的范围再查。
 - **工具说明的长度**：说明 99 字节，参数提示 60 字节，都在目录的上限（128 / 64）以内，测试里有检查。
+
+## 2b. 地图：phone_maps
+
+地图单独一个工具，不和 `phone_lookup` 合并。它跟 `phone_lookup` 有两点不同：结果是**推给眼镜**的路线，不是给模型看的文本；规划要异步完成，不能在一次同步调用里等地图 SDK。代码在 `platform/link/map_service.{hpp,cpp}`，地图形状的说明见 [hud-ui.md](hud-ui.md) 的导航一节。
+
+| 参数 | 含义 |
+| --- | --- |
+| `route <目的地>`（默认步行）/ `walk <目的地>` / `导航 <目的地>` / `去 <目的地>` | 规划路线并发给眼镜 |
+| `drive <目的地>` / `驾车 <目的地>` | 驾车路线 |
+| `stop` / `结束` / `停止导航` | 结束导航，给眼镜发一条 `active:false` 的转向卡 |
+
+- **哪家地图**：手机按定位选——国内高德（GCJ-02），国外 Google Maps（WGS-84），不同时工作。选哪家看定位在不在中国，跟装了哪个 SDK 无关；只有一个 SDK 就用它，回复里会说明（“正在规划到星巴克的路线（高德）…”）。
+- **给模型的回复**是同步的短文本，例如“正在规划到星巴克的路线（高德），算好后同步到眼镜”，不会等地图算完。算好后由手机主循环调 `PhoneMapsTool::pump()`，把 `nav_route` 和第一张 `nav_guide` 卡推给眼镜。
+- **定位同步**：路线起点是手机当前的定位；之后的 `nav_fix` 用 `fix_from_latlon()` 折算成相对起点的局部米。位置和起点要用同一套基准，`MapRouteResult.gcj02` 记着这条路线是高德（GCJ-02）还是 Google（WGS-84）的。
+- **平台适配**：`IMapProvider` 由平台实现，和 `phone_lookup` 一样不进核心。iOS 在 `ios/AgentBridge/AGTPhoneMaps.{h,mm}`（AMap 用 `AMapSearchKit`，`__has_include` 有才启用；Google 走 Directions web 服务，`NSURLSession` 异步查），键在设置 → AI 眼镜 → 地图里填，存钥匙串；Android 是 `PhoneMapsProvider` 接口（Kotlin 侧包 `com.amap.api` / GMS）+ `AgentEngine.setPhoneMaps()`。两边的 SDK 路线解码（steps / polyline 到 `NavStepMsg`）还没补，接入前 provider 会返回“不可用”，见 [hud-ui.md](hud-ui.md) 的局限。
 
 ## 3. 权限与隐私
 
@@ -92,7 +107,7 @@ iPhone 14（iOS 18.6.2）实测：
 
 ## 7. 权限与场景价值的取舍
 
-手机能做的事受系统权限限制，所以按“权限门槛 × 眼镜场景的价值”筛选，而不是把能读的都塞进去。工具目录上限是 8 个（`kToolCatalogCapacity`），已用满，因此新能力都做成 `phone_lookup` 的来源，不新增工具。
+手机能做的事受系统权限限制，所以按“权限门槛 × 眼镜场景的价值”筛选，而不是把能读的都塞进去。工具目录上限是 9 个（`kToolCatalogCapacity`），地图（`phone_maps`，见 [hud-ui.md](hud-ui.md) 的导航一节）用掉了新增的一个槽位；再多出来的能力仍优先做成 `phone_lookup` 的来源，不轻易新增工具。
 
 | 能力 | iOS 权限 | 眼镜价值 | 结论 |
 | --- | --- | --- | --- |

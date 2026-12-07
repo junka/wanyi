@@ -75,6 +75,7 @@ add_library(agent_link
     platform/link/notify_filter.cpp
     platform/link/phone_notice.cpp
     platform/link/nav_link.cpp
+    platform/link/map_service.cpp
     platform/link/workout_link.cpp
     platform/link/capabilities.cpp
     platform/link/third_party/monocypher/monocypher.c
@@ -387,6 +388,7 @@ if(AGENT_BUILD_TESTS AND APPLE AND TARGET agent_sqlite)
         ios/AgentBridge/AGTAgent.mm
         ios/AgentBridge/AGTPhoneSensors.mm
         ios/AgentBridge/AGTPhoneLookup.mm
+        ios/AgentBridge/AGTPhoneMaps.mm
         platform/apple/apple_claude_inference.mm
         platform/apple/apple_model_router.mm
         platform/apple/apple_messages_client.mm

@@ -105,7 +105,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 ### 工具目录
 
-执行器通过 `ISystemToolExecutor::describe(ToolCatalog&)` 声明自己提供的工具（至多 `kToolCatalogCapacity = 8` 个），每个包含工具名、给模型看的说明、参数说明和 `user_only` 标志，思路同 xiaozhi-esp32 固件里的 `AddTool` / `AddUserOnlyTool`。这样模型看到的工具清单和设备实际能执行的清单出自同一处，不会各写一份后渐渐不一致。
+执行器通过 `ISystemToolExecutor::describe(ToolCatalog&)` 声明自己提供的工具（至多 `kToolCatalogCapacity = 9` 个），每个包含工具名、给模型看的说明、参数说明和 `user_only` 标志，思路同 xiaozhi-esp32 固件里的 `AddTool` / `AddUserOnlyTool`。这样模型看到的工具清单和设备实际能执行的清单出自同一处，不会各写一份后渐渐不一致。
 
 - 目录非空时，核心只接受目录中、且不是 `user_only` 的模型调用。模型编造的工具记为 `"unknown tool"`，仅用户可调的工具记为 `"tool not available to the model"`，都以失败步骤交回模型，执行器不会收到请求。这一检查在策略之前进行。
 - `user_only` 工具仍可由规则引擎调用（例如阈值告警 `sensor_alert`）。

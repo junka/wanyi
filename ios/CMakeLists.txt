@@ -53,6 +53,7 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/ancs_session.cpp
     ${AGENT_ROOT}/platform/link/notify_filter.cpp
     ${AGENT_ROOT}/platform/link/nav_link.cpp
+    ${AGENT_ROOT}/platform/link/map_service.cpp
     ${AGENT_ROOT}/platform/link/workout_link.cpp
     ${AGENT_ROOT}/platform/link/capabilities.cpp
     ${AGENT_ROOT}/platform/link/third_party/monocypher/monocypher.c
@@ -63,6 +64,7 @@ add_library(agent_ios STATIC
     AgentBridge/AGTAgent.mm
     AgentBridge/AGTPhoneSensors.mm
     AgentBridge/AGTPhoneLookup.mm
+    AgentBridge/AGTPhoneMaps.mm
 )
 target_include_directories(agent_ios PUBLIC
     ${AGENT_ROOT}/include

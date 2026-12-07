@@ -15,6 +15,7 @@
 #include <jni.h>
 
 #include "android_agent.hpp"
+#include "map_service.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
 
@@ -27,6 +28,8 @@ namespace {
 
 using agent::android_app::AndroidAgent;
 using agent::android_app::SendError;
+using agent::PollStatus;
+using agent::RequestId;
 
 struct Handle;
 
@@ -52,10 +55,18 @@ struct Handle {
     Listener listener;
     jobject phoneSensors = nullptr;  // global ref; owned by this handle
     jobject phoneLookup = nullptr;
+    jobject phoneMapsAmap = nullptr;    // PhoneMapsProvider (AMap), or null
+    jobject phoneMapsGoogle = nullptr;  // PhoneMapsProvider (Google), or null
     // The adapters the agent holds raw pointers to; they must outlive it, so
     // the handle owns them and clears the agent's pointer before destruction.
     std::unique_ptr<agent::link::IPhoneSensors> sensorsAdapter;
     std::unique_ptr<agent::link::IPhoneLookup> lookupAdapter;
+    // Maps: two IMapProviders, the MapService over them, and the tool the
+    // facade drives (its pump() runs on the core thread).
+    std::unique_ptr<agent::link::IMapProvider> amapAdapter;
+    std::unique_ptr<agent::link::IMapProvider> googleAdapter;
+    std::unique_ptr<agent::link::MapService> mapService;
+    std::unique_ptr<agent::link::PhoneMapsTool> mapsTool;
 
     ~Handle();
 };
@@ -183,10 +194,15 @@ Handle::~Handle() {
     if (agent) {
         agent->set_phone_sensors(nullptr);
         agent->set_phone_lookup(nullptr);
+        agent->set_phone_maps(nullptr);
         agent->stop();
     }
     sensorsAdapter.reset();
     lookupAdapter.reset();
+    mapsTool.reset();
+    mapService.reset();
+    amapAdapter.reset();
+    googleAdapter.reset();
     JavaVM* vm = listener.vm;
     if (vm == nullptr) {
         return;
@@ -201,6 +217,14 @@ Handle::~Handle() {
         if (phoneLookup != nullptr) {
             env.get()->DeleteGlobalRef(phoneLookup);
             phoneLookup = nullptr;
+        }
+        if (phoneMapsAmap != nullptr) {
+            env.get()->DeleteGlobalRef(phoneMapsAmap);
+            phoneMapsAmap = nullptr;
+        }
+        if (phoneMapsGoogle != nullptr) {
+            env.get()->DeleteGlobalRef(phoneMapsGoogle);
+            phoneMapsGoogle = nullptr;
         }
     }
 }
@@ -601,12 +625,160 @@ private:
     jobject provider_ = nullptr;
 };
 
+// IMapProvider over a Kotlin provider (PhoneMapsProvider): one provider per
+// SDK, pulled by token. submit() calls submitRoute and remembers the token;
+// poll() calls takeRouteResult until it returns true, then funnels the SDK's
+// lat/lon answer through build_route_msg -- the one place a provider's answer
+// becomes the link's shape (map_service.hpp).
+class KotlinPhoneMaps final : public agent::link::IMapProvider {
+public:
+    KotlinPhoneMaps(JavaVM* vm, jobject provider, agent::link::MapProvider kind, const char* desc)
+        : vm_(vm), provider_(provider), kind_(kind), desc_(desc) {}
+
+    agent::link::MapProvider kind() const noexcept override { return kind_; }
+    const char* description() const noexcept override { return desc_; }
+
+    bool available() const noexcept override {
+        Env env(vm_);
+        JNIEnv* e = env.get();
+        if (e == nullptr || provider_ == nullptr) return false;
+        jclass cls = e->GetObjectClass(provider_);
+        jmethodID call = method(e, cls, "available", "()Z");
+        e->DeleteLocalRef(cls);
+        if (call == nullptr) return false;
+        const jboolean ok = e->CallBooleanMethod(provider_, call);
+        if (e->ExceptionCheck()) {
+            e->ExceptionClear();
+            return false;
+        }
+        return ok == JNI_TRUE;
+    }
+
+    bool submit(const agent::link::MapRouteRequest& request, RequestId& id) noexcept override {
+        Env env(vm_);
+        JNIEnv* e = env.get();
+        if (e == nullptr || provider_ == nullptr) return false;
+        jclass cls = e->GetObjectClass(provider_);
+        jmethodID call = method(e, cls, "submitRoute", "(DDLjava/lang/String;Z)J");
+        e->DeleteLocalRef(cls);
+        if (call == nullptr) return false;
+        jstring dest = to_java(e, request.destination);
+        // NaN origin means "the SDK's current fix" (the Kotlin side reads it).
+        const jdouble lat = request.has_origin ? request.origin_lat : std::nan("");
+        const jdouble lon = request.has_origin ? request.origin_lon : std::nan("");
+        const jlong token =
+            e->CallLongMethod(provider_, call, lat, lon, dest, request.mode == "driving" ? JNI_TRUE : JNI_FALSE);
+        if (dest != nullptr) e->DeleteLocalRef(dest);
+        if (e->ExceptionCheck() || token == 0) {
+            e->ExceptionClear();
+            return false;
+        }
+        id = static_cast<RequestId>(token);
+        return true;
+    }
+
+    PollStatus poll(RequestId id, agent::link::MapRouteResult& result) noexcept override {
+        Env env(vm_);
+        JNIEnv* e = env.get();
+        if (e == nullptr || provider_ == nullptr) return PollStatus::failed;
+        jclass cls = e->GetObjectClass(provider_);
+        jmethodID call = method(e, cls, "takeRouteResult", "(J[D[Ljava/lang/String;)Z");
+        e->DeleteLocalRef(cls);
+        if (call == nullptr) return PollStatus::failed;
+        // Room for the header, the line pairs and the steps (the link's own
+        // caps: kMaxRoutePoints points, a handful of steps).
+        constexpr jsize kHeader = 4, kMaxPoints = 128, kMaxSteps = 64;
+        jdoubleArray nums = e->NewDoubleArray(kHeader + 2 * kMaxPoints);
+        jclass strCls = e->FindClass("java/lang/String");
+        jobjectArray strings = e->NewObjectArray(2 + 3 * kMaxSteps, strCls, nullptr);
+        e->DeleteLocalRef(strCls);
+        if (nums == nullptr || strings == nullptr) return PollStatus::failed;
+        const jboolean ready =
+            e->CallBooleanMethod(provider_, call, static_cast<jlong>(id), nums, strings);
+        if (e->ExceptionCheck()) {
+            e->ExceptionClear();
+            e->DeleteLocalRef(nums);
+            e->DeleteLocalRef(strings);
+            return PollStatus::failed;
+        }
+        if (ready != JNI_TRUE) {
+            e->DeleteLocalRef(nums);
+            e->DeleteLocalRef(strings);
+            return PollStatus::pending;
+        }
+        jdouble head[kHeader] = {};
+        e->GetDoubleArrayRegion(nums, 0, kHeader, head);
+        const int point_count = static_cast<int>(head[2]);
+        const int step_count = static_cast<int>(head[3]);
+        const auto take_str = [&](jsize i) {
+            auto s = static_cast<jstring>(e->GetObjectArrayElement(strings, i));
+            std::string out = to_std(e, s);
+            if (s != nullptr) e->DeleteLocalRef(s);
+            return out;
+        };
+        const std::string dest = take_str(0);
+        const std::string error = take_str(1);
+        const double origin_lat = head[0], origin_lon = head[1];
+        std::vector<std::pair<double, double>> line;
+        line.reserve(static_cast<std::size_t>(point_count));
+        for (int i = 0; i < point_count && i < kMaxPoints; ++i) {
+            jdouble pair[2] = {};
+            e->GetDoubleArrayRegion(nums, kHeader + 2 * i, 2, pair);
+            line.emplace_back(pair[0], pair[1]);
+        }
+        std::vector<agent::link::NavStepMsg> steps;
+        for (int i = 0; i < step_count && i < kMaxSteps; ++i) {
+            agent::link::NavStepMsg step;
+            step.turn = take_str(2 + 3 * i);
+            step.meters = std::atoi(take_str(3 + 3 * i).c_str());
+            step.street = take_str(4 + 3 * i);
+            steps.push_back(std::move(step));
+        }
+        e->DeleteLocalRef(nums);
+        e->DeleteLocalRef(strings);
+
+        result = agent::link::MapRouteResult{};
+        result.provider = kind_;
+        result.gcj02 = kind_ == agent::link::MapProvider::amap;
+        if (!error.empty()) {
+            result.error = error;
+            return PollStatus::ready;
+        }
+        result.route = agent::link::build_route_msg(dest, origin_lat, origin_lon, line, steps, {});
+        return PollStatus::ready;
+    }
+
+    void cancel(RequestId id) noexcept override {
+        Env env(vm_);
+        JNIEnv* e = env.get();
+        if (e == nullptr || provider_ == nullptr) return;
+        jclass cls = e->GetObjectClass(provider_);
+        jmethodID call = method(e, cls, "cancelRoute", "(J)V");
+        e->DeleteLocalRef(cls);
+        if (call == nullptr) return;
+        e->CallVoidMethod(provider_, call, static_cast<jlong>(id));
+        if (e->ExceptionCheck()) e->ExceptionClear();
+    }
+
+    void release(JNIEnv* env) {
+        if (provider_ != nullptr && env != nullptr) {
+            env->DeleteGlobalRef(provider_);
+        }
+        provider_ = nullptr;
+    }
+
+private:
+    JavaVM* vm_ = nullptr;
+    jobject provider_ = nullptr;
+    agent::link::MapProvider kind_;
+    const char* desc_;
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Exported entry points
 // ---------------------------------------------------------------------------
-
 extern "C" {
 
 JNIEXPORT jlong JNICALL Java_com_wanyi_agent_NativeAgent_nativeCreate(
@@ -1119,6 +1291,62 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneLookup(
     }
     h->lookupAdapter = std::make_unique<KotlinPhoneLookup>(h->listener.vm, h->phoneLookup);
     h->agent->set_phone_lookup(h->lookupAdapter.get());
+}
+
+JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneMaps(
+    JNIEnv* env, jclass, jlong handle, jobject amap, jobject google) {
+    Handle* h = from(handle);
+    if (h == nullptr || env == nullptr) {
+        return;
+    }
+    // Tear the old chain down whole: the tool, then the service, then the
+    // adapters, before clearing the agent's pointer.
+    h->agent->set_phone_maps(nullptr);
+    h->mapsTool.reset();
+    h->mapService.reset();
+    h->amapAdapter.reset();
+    h->googleAdapter.reset();
+    const auto drop = [env](jobject& ref) {
+        if (ref != nullptr) {
+            env->DeleteGlobalRef(ref);
+            ref = nullptr;
+        }
+    };
+    drop(h->phoneMapsAmap);
+    drop(h->phoneMapsGoogle);
+    if (amap == nullptr && google == nullptr) {
+        return;
+    }
+    if (amap != nullptr) h->phoneMapsAmap = env->NewGlobalRef(amap);
+    if (google != nullptr) h->phoneMapsGoogle = env->NewGlobalRef(google);
+    if (h->phoneMapsAmap != nullptr) {
+        h->amapAdapter = std::make_unique<KotlinPhoneMaps>(h->listener.vm, h->phoneMapsAmap,
+                                                           agent::link::MapProvider::amap, "高德");
+    }
+    if (h->phoneMapsGoogle != nullptr) {
+        h->googleAdapter = std::make_unique<KotlinPhoneMaps>(h->listener.vm, h->phoneMapsGoogle,
+                                                             agent::link::MapProvider::google,
+                                                             "Google Maps");
+    }
+    h->mapService = std::make_unique<agent::link::MapService>(
+        h->amapAdapter.get(), h->googleAdapter.get());
+    // The sink sends finished nav frames over the glasses link; the tool's
+    // own routes are pushed from the core thread's pump_link. The fix reads the
+    // phone's latest position through the sensors adapter (the same FusedLocation
+    // source the glasses' prompts use), which also picks the region.
+    Handle* self = h;
+    AndroidAgent* agent = h->agent.get();
+    h->mapsTool = std::make_unique<agent::link::PhoneMapsTool>(
+        *h->mapService, [agent](const std::string& frame) { agent->send_link_frame(frame); },
+        [self](double& lat, double& lon) {
+            if (self->sensorsAdapter == nullptr) return false;
+            agent::link::PhoneSnapshot snapshot;
+            if (!self->sensorsAdapter->read(snapshot) || !snapshot.has_location) return false;
+            lat = snapshot.latitude;
+            lon = snapshot.longitude;
+            return true;
+        });
+    h->agent->set_phone_maps(h->mapsTool.get());
 }
 
 }  // extern "C"

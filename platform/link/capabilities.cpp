@@ -1,6 +1,7 @@
 #include "capabilities.hpp"
 
 #include "agent/agent_core.hpp"
+#include "map_service.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
 
@@ -98,6 +99,9 @@ constexpr Capability kPhone[] = {
      "Read the phone's sensors: the user's place, motion (walk/cycle/drive, speed, heading), altitude change, "
      "time.",
      "place | motion | altitude | time | coords | all", "the reply uses the reading", nullptr},
+    // Plans a route on the phone and sends it to the glasses' navigation view.
+    {kPhoneMapsTool, B::act, E::read, false, false, kPhoneMapsDescription, kPhoneMapsHint,
+     "the glasses are navigating to the destination (the route is drawn there)", nullptr},
     kRemember,
     kInvalidate,
     kHandoffPay,

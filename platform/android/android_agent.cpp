@@ -242,6 +242,7 @@ public:
 
     void set_lookup(link::IPhoneLookup* lookup) noexcept { lookup_ = lookup; }
     void set_sensors(link::IPhoneSensors* sensors) noexcept { sensors_ = sensors; }
+    void set_maps(link::PhoneMapsTool* maps) noexcept { maps_ = maps; }
 
     bool submit(const ToolRequest& request, RequestId& id) noexcept override {
         Slot* slot = nullptr;
@@ -304,6 +305,16 @@ private:
             result = link::run_phone_lookup(*lookup_, args, Text{}.capacity());
             return true;
         }
+        if (request.name.equals(link::kPhoneMapsTool)) {
+            if (maps_ == nullptr) {
+                result = "phone maps unavailable on this device";
+                return true;
+            }
+            // call() starts the route and replies at once; the finished route
+            // is pushed to the glasses later (pump_link drives pump()).
+            result = maps_->call(args, Text{}.capacity());
+            return true;
+        }
         if (request.name.equals(link::kClipboardTool)) {
             result = "copied to clipboard";
             return true;
@@ -357,6 +368,9 @@ private:
     RequestId next_id_ = 0;
     link::IPhoneLookup* lookup_ = nullptr;
     link::IPhoneSensors* sensors_ = nullptr;
+    // The maps tool owns its own async work; the executor only forwards the
+    // model's call. Its pump() runs on the core thread (pump_link).
+    link::PhoneMapsTool* maps_ = nullptr;
 };
 
 }  // namespace
@@ -381,7 +395,8 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
     // Shared with AndroidAgent::callbacks_ so set_callbacks works before or
     // after start(); only replaced from the owner thread.
     Callbacks* callbacks = nullptr;
-
+    // The caller-owned maps tool; the core thread drives its pump() (pump_link).
+    link::PhoneMapsTool* maps = nullptr;
     LockedEventQueue events;
     linux_port::LinuxAgentStore memory_store;  // Fallback when no SQLite file.
     ITaskSnapshotStore* snapshots = &memory_store;
@@ -684,6 +699,10 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
         if (service) {
             service->poll();
         }
+        // A started phone_maps route finishes here and pushes its frames.
+        if (maps != nullptr) {
+            maps->pump();
+        }
         deliver_link_status();
     }
 
@@ -780,6 +799,8 @@ bool AndroidAgent::start(std::string& error) {
 
     impl.tools.set_lookup(lookup_);
     impl.tools.set_sensors(sensors_);
+    impl.tools.set_maps(maps_);
+    impl.maps = maps_;
 
     std::uint32_t wait_timeout_ms = config.wait_timeout_ms;
 
@@ -989,6 +1010,7 @@ bool AndroidAgent::start(std::string& error) {
                 sensors_ != nullptr ? *sensors_ : impl.null_sensors,
                 [](const std::string& what) { (void)what; });
             impl.serve_context->set_lookup(lookup_);
+            impl.serve_context->set_maps(maps_);
             impl.service = std::make_unique<link::LinkService>(
                 *impl.link, *impl.serve_router, *impl.serve_context, impl.serve_error);
         }
@@ -1227,6 +1249,14 @@ bool AndroidAgent::send_nav_guide(const link::NavGuideMsg& guide) {
         return false;
     }
     return impl.link->send(link::nav_guide_frame(guide));
+}
+
+bool AndroidAgent::send_link_frame(const std::string& frame) {
+    Impl& impl = *impl_;
+    if (!impl.thread.joinable() || !impl.link || frame.empty()) {
+        return false;
+    }
+    return impl.link->send(frame);
 }
 
 bool AndroidAgent::send_notice(const link::PhoneNotice& notice, link::AncsEvent event) {

@@ -1,5 +1,6 @@
 #import "AGTAgent.h"
 #import "AGTPhoneLookup.h"
+#import "AGTPhoneMaps.h"
 #import "AGTPhoneSensors.h"
 
 #include "agent/agent_core.hpp"
@@ -132,6 +133,8 @@ static std::uint64_t AGTWallClockMs() {
         _deviceName = @"iPhone";
         _confirmClipboard = YES;
         _memoryTools = YES;
+        _amapKey = @"";
+        _googleMapsKey = @"";
     }
     return self;
 }
@@ -467,13 +470,17 @@ public:
         }
     }
 
+    // The phone_maps tool (AGTPhoneMaps.h), installed when a maps SDK is
+    // configured; nullptr makes the tool refuse its calls.
+    void set_maps(link::PhoneMapsTool* maps) noexcept { maps_ = maps; }
+
 private:
     struct Slot {
         RequestId id = 0;
         Text result;
     };
 
-    static bool run(const ToolRequest& request, std::string& result) {
+    bool run(const ToolRequest& request, std::string& result) {
         @autoreleasepool {
             const std::string args(request.args.c_str(), request.args.size());
             if (request.name.equals("current_time")) {
@@ -515,12 +522,26 @@ private:
                 if (result.empty()) result = "no phone sensor data yet";
                 return true;
             }
+            if (request.name.equals(agent::link::kPhoneMapsTool)) {
+                if (maps_ == nullptr) {
+                    result = "phone maps unavailable on this device";
+                    return true;
+                }
+                // Starts the route and replies at once; the finished route is
+                // pushed to the glasses later (the core thread's pump_link
+                // drives PhoneMapsTool::pump()).
+                result = maps_->call(args, Text{}.capacity());
+                return true;
+            }
             return false;
         }
     }
 
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;
+    // The maps tool owns its own async work; the executor only forwards the
+    // model's call. Its pump() runs on the core thread (pump_link).
+    link::PhoneMapsTool* maps_ = nullptr;
 };
 
 AGTAgentState MapState(AgentState state) {
@@ -585,6 +606,12 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     std::unique_ptr<ITaskRouter> serve_router;
     std::function<std::string()> serve_error;
     std::unique_ptr<link::LinkService> service;
+    // The phone_maps tool: the maps SDKs, the service that picks between them
+    // by region, and the tool the model calls (docs/phone-tools.md §2b). Both
+    // are null until a maps key is configured; then the glasses' served context
+    // offers the tool too (the phone's own catalog lists it either way).
+    std::unique_ptr<apple::PhoneMaps> phone_maps;
+    std::unique_ptr<link::PhoneMapsTool> maps_tool;
     link::LinkState last_link_state = link::LinkState::stopped;
     std::string last_link_detail;
     std::string last_peer_id;
@@ -698,6 +725,16 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         }
     }
 
+    // Pushes a finished lazily-built frame (a phone_maps nav_route / nav_guide)
+    // over the glasses link. Called from the core thread, where PhoneMapsTool's
+    // pump() runs; false when the link is not connected yet.
+    bool send_frame(const std::string& frame) {
+        if (!link || frame.empty()) {
+            return false;
+        }
+        return link->send(frame);
+    }
+
     void deliver_link_status() {
         if (!link) {
             return;
@@ -725,8 +762,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         });
     }
 
-    void deliver_glasses(AGTGlassesEvent* event) {
-        deliver(^(AGTAgent* agent) {
+    void deliver_glasses(AGTGlassesEvent* event) {        deliver(^(AGTAgent* agent) {
             id<AGTAgentDelegate> delegate = agent.delegate;
             if ([delegate respondsToSelector:@selector(agent:didReceiveGlassesEvent:)]) {
                 [delegate agent:agent didReceiveGlassesEvent:event];
@@ -843,6 +879,11 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             on_glasses_message(message);
         }
         service->poll();
+        // A started phone_maps route finishes here and pushes its frames
+        // (nav_route, then the first nav_guide card) to the glasses.
+        if (maps_tool) {
+            maps_tool->pump();
+        }
         deliver_link_status();
     }
 
@@ -1047,6 +1088,28 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         _routerDescription = @"规则路由（离线）";
     }
 
+    // The phone_maps tool: the maps SDKs are only built when a key is
+    // configured, so with no key the tool's calls answer "phone maps
+    // unavailable" and the glasses' served context does not offer it (the
+    // phone's own catalog lists it either way, as the capability list does
+    // for the other tools). Created before the link block, whose
+    // PhoneContextEngine also offers it; the origin comes from the phone's
+    // own fix, which picks the provider's region too (AMap in China, Google
+    // elsewhere).
+    {
+        const std::string amap_key = (_configuration.amapKey ?: @"").UTF8String;
+        const std::string google_key = (_configuration.googleMapsKey ?: @"").UTF8String;
+        if (!amap_key.empty() || !google_key.empty()) {
+            engine->phone_maps = std::make_unique<agent::apple::PhoneMaps>(amap_key, google_key);
+            engine->maps_tool = std::make_unique<agent::link::PhoneMapsTool>(
+                engine->phone_maps->service, [raw](const std::string& frame) { raw->send_frame(frame); },
+                [](double& lat, double& lon) {
+                    return agent::apple::shared_phone_sensors().last_location(lat, lon);
+                });
+            engine->tools.set_maps(engine->maps_tool.get());
+        }
+    }
+
     // Glasses link: the phone serves their routing and inference.
     if (_configuration.linkEnabled) {
         if (has_model) {
@@ -1091,6 +1154,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         // Start the sensors with the link, so the first request already has a
         // place (iOS asks for permission now, not mid-request).
         engine->serve_context->set_lookup(&agent::apple::shared_phone_lookup());
+        if (engine->maps_tool) engine->serve_context->set_maps(engine->maps_tool.get());
         agent::link::PhoneSnapshot warmup;
         agent::apple::shared_phone_sensors().read(warmup);
         engine->service = std::make_unique<agent::link::LinkService>(

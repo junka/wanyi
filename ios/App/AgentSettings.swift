@@ -88,6 +88,12 @@ final class AgentSettings: ObservableObject {
     /// Stable id this phone presents to the glasses.
     let deviceId: String
 
+    // Maps keys for the phone_maps tool (docs/phone-tools.md §2b). Either may
+    // be empty: AMap serves mainland China, Google Maps everywhere else, and a
+    // single configured SDK is used wherever the wearer is.
+    @Published var amapKey: String { didSet { Keychain.set(amapKey, for: "amap-key") } }
+    @Published var googleMapsKey: String { didSet { Keychain.set(googleMapsKey, for: "google-maps-key") } }
+
     /// Before per-provider keys, the Claude key had this account.
     private static let legacyKeyAccount = "anthropic-api-key"
 
@@ -106,6 +112,8 @@ final class AgentSettings: ObservableObject {
         linkEnabled = defaults.bool(forKey: "linkEnabled")
         linkHost = defaults.string(forKey: "linkHost") ?? ""
         linkPort = defaults.object(forKey: "linkPort") as? Int ?? 47100
+        amapKey = Keychain.get("amap-key") ?? ""
+        googleMapsKey = Keychain.get("google-maps-key") ?? ""
         if let id = defaults.string(forKey: "deviceId"), !id.isEmpty {
             deviceId = id
         } else {

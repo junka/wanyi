@@ -362,6 +362,17 @@ public final class AgentEngine implements AutoCloseable {
         NativeAgent.nativeSetPhoneLookup(handle, provider);
     }
 
+    /**
+     * Installs the maps providers for the {@code phone_maps} tool: the AMap
+     * adapter for mainland China and the Google Maps adapter elsewhere (either
+     * may be null). The native side picks by the wearer's position; a route
+     * needs the phone's location, which comes from the installed
+     * {@link PhoneSensorsProvider}, so set that too.
+     */
+    public void setPhoneMaps(PhoneMapsProvider amap, PhoneMapsProvider google) {
+        NativeAgent.nativeSetPhoneMaps(handle, amap, google);
+    }
+
     // --- called from native (package-private accessors used by JNI) ---
 
     private static int routeOrdinal(Route route) {

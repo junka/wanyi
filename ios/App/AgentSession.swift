@@ -115,6 +115,8 @@ final class AgentSession: NSObject, ObservableObject {
         config.databasePath = Self.databaseURL()?.path
         config.confirmClipboard = settings.confirmClipboard
         config.memoryTools = settings.memoryTools
+        config.amapKey = settings.amapKey
+        config.googleMapsKey = settings.googleMapsKey
         config.sensorRules = settings.sensorRules
 
         let agent = Agent(configuration: config)

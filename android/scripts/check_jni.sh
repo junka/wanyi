@@ -79,11 +79,11 @@ if [ -n "$NDK" ] && [ -x "$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/clang++" ]
     "$N/bin/clang++" --target=aarch64-none-linux-android26 --sysroot="$N/sysroot" \
         -O2 "$@" "$JNI_CXX" -o "$WORK/jni_arm64.o"
     count=$("$N/bin/llvm-nm" --defined-only "$WORK/jni_arm64.o" | grep -c "T Java_com_wanyi_agent_NativeAgent_")
-    if [ "$count" -ne 30 ]; then
-        echo "check_jni: expected 30 exported JNI symbols, found $count" >&2
+    if [ "$count" -ne 31 ]; then
+        echo "check_jni: expected 31 exported JNI symbols, found $count" >&2
         exit 1
     fi
-    echo "check_jni: 30 JNI symbols exported for arm64-v8a"
+    echo "check_jni: 31 JNI symbols exported for arm64-v8a"
 else
     echo "check_jni: ANDROID_NDK_HOME unset or NDK missing; skipped the arm64 build"
 fi
