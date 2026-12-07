@@ -28,6 +28,17 @@ public:
     // The last fix, for callers that need coordinates (the nearby search).
     // False until a location has arrived.
     bool last_location(double& latitude, double& longitude);
+    // The last fix with the heading and speed the navigation session needs
+    // (map_service.hpp PhoneMapsTool::PhoneFix). Field by field:
+    //   lat, lon, heading_deg, speed_kmh, has_position
+    // speed_kmh is negative when unknown, which the session reads as "stopped".
+    struct LastFix {
+        double lat = 0, lon = 0;
+        float heading_deg = 0;
+        float speed_kmh = 0;
+        bool has_position = false;
+    };
+    LastFix last_fix();
 
     struct Impl;
 

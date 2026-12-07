@@ -129,6 +129,30 @@ void McuNode::on_sensor(SensorKind kind, SimTime now) {
 }
 
 void McuNode::on_sensor_event(const SensorEvent& event) {
+    // The route chooser owns the screen: a swipe moves the cursor, a tap picks
+    // the row (both stop here, so they do not also reach an app behind it).
+    if (routes_active_ && event.kind == SensorKind::touch) {
+        if (event.code == 1 && !routes_view_.options.empty()) {
+            routes_view_.cursor = (routes_view_.cursor + 1) % static_cast<int>(routes_view_.options.size());
+            display_.set_card(now_, HudLayer::app, routes_card(routes_view_));
+        } else if (event.code == 2 && !routes_view_.options.empty()) {
+            const int n = static_cast<int>(routes_view_.options.size());
+            routes_view_.cursor = (routes_view_.cursor + n - 1) % n;
+            display_.set_card(now_, HudLayer::app, routes_card(routes_view_));
+        } else if (event.code == 0) {
+            link::NavChooseMsg pick;
+            pick.dest = routes_view_.dest;
+            pick.index = routes_view_.cursor;
+            pick.go = true;
+            routes_active_ = false;
+            display_.clear_card(HudLayer::app);
+            if (route_choice_) route_choice_(pick);
+            if (log_) {
+                log_(now_, "MCU", "选择第 " + std::to_string(pick.index + 1) + " 条路线（到 " + pick.dest + "）");
+            }
+        }
+        return;
+    }
     // A tap while a call rings only silences it here (the phone keeps ringing).
     if (event.kind == SensorKind::touch && ring_until_ != 0) {
         ring_until_ = 0;
@@ -554,6 +578,30 @@ void McuNode::nav_guide(const link::NavGuideMsg& g) {
     }
     if (run_active_) next_run_ = now_;
     else next_nav_ = now_;
+}
+
+void McuNode::nav_routes(const link::NavRoutesMsg& routes) {
+    if (routes.options.empty()) return;
+    // One option is not a choice: the phone starts it itself (it also avoids a
+    // chooser that flashes and disappears). Nothing to show here.
+    if (routes.options.size() == 1) {
+        if (log_) log_(now_, "MCU", "只有一条到 " + routes.dest + " 的路线，直接开始（" +
+                                      std::to_string(routes.options[0].meters) + " m）");
+        return;
+    }
+    routes_view_ = RoutesView{};
+    routes_view_.dest = routes.dest;
+    routes_view_.cursor = 0;
+    for (const link::NavRouteSummary& s : routes.options) {
+        routes_view_.options.push_back(RouteOption{s.meters, s.seconds, s.via});
+    }
+    routes_active_ = true;
+    display_.set_card(now_, HudLayer::app, routes_card(routes_view_));
+    haptic();
+    if (log_) {
+        log_(now_, "MCU", "到 " + routes.dest + " 有 " + std::to_string(routes.options.size()) +
+                              " 条路线，等佩戴者选择");
+    }
 }
 
 void McuNode::set_run_backdrop(link::RunBackdrop b) {

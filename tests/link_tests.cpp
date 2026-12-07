@@ -1363,6 +1363,64 @@ bool test_nav_link() {
                   "nav_guide: unknown turn reads straight, missing numbers are unknown") && ok;
     ok = expect_s(claude::json::parse("[1]", v, error) && !link::read_nav_guide(v, gb), "nav_guide: not an object") && ok;
 
+    // The route's own geometry: length, map matching a fix, and the summary
+    // line for the alternatives list. The phone and the glasses must agree on
+    // these, so they live in the link, not in either side's rendering.
+    link::NavRouteMsg geo;
+    geo.dest = "星巴克";
+    geo.seconds = 540;
+    geo.steps = {{"straight", 100, "南京东路"}, {"right", 80, "河南中路"}, {"arrive", 0, "星巴克"}};
+    geo.line = {{0, 0}, {0, 100}, {80, 100}};  // 180 m: 100 north, then 80 east
+    ok = expect_s(std::abs(link::route_length(geo) - 180.0) < 0.01, "route_length walks the line") && ok;
+    double off = -1;
+    // A fix 10 m east of the midpoint of the first leg: 50 m along, 10 m off.
+    ok = expect_s(std::abs(link::route_progress(geo, {10, 50}, &off) - 50.0) < 0.01 && std::abs(off - 10.0) < 0.01,
+                  "route_progress: nearest point on the route, and the offset") && ok;
+    // Past the corner: the fix projects onto the second leg at 100 + 60 = 160.
+    ok = expect_s(std::abs(link::route_progress(geo, {60, 105}, &off) - 160.0) < 1.0, "route_progress past a corner") && ok;
+    ok = expect_s(std::abs(link::route_length(link::NavRouteMsg{}) - 0.0) < 0.01 &&
+                      link::route_progress(link::NavRouteMsg{}, {5, 5}, &off) == 0.0 && off == 0.0,
+                  "no line: progress and offset are zero, not garbage") && ok;
+    const link::NavRouteSummary sum = link::route_summary(geo);
+    ok = expect_s(sum.meters == 180 && sum.seconds == 540 && sum.via == "南京东路 · 河南中路",
+                  "route_summary: distance, time and the roads (arrive is not a road)") && ok;
+
+    // The alternatives list and the wearer's pick.
+    link::NavRoutesMsg alts;
+    alts.dest = "星巴克";
+    alts.options = {{1200, 900, "南京东路"}, {1400, 840, "河南中路 · 九江路"}};
+    link::NavRoutesMsg alts_back;
+    ok = expect_s(claude::json::parse(link::nav_routes_frame(alts), v, error) && link::read_nav_routes(v, alts_back) &&
+                      alts_back.dest == "星巴克" && alts_back.options.size() == 2 && alts_back.options[1].meters == 1400 &&
+                      alts_back.options[1].seconds == 840 && alts_back.options[1].via == "河南中路 · 九江路",
+                  "nav_routes frame round trip") && ok;
+    ok = expect_s(claude::json::parse("{\"type\":\"nav_routes\",\"dest\":\"x\",\"options\":[]}", v, error) &&
+                      !link::read_nav_routes(v, alts_back),
+                  "nav_routes: an empty list is refused") && ok;
+    link::NavChooseMsg ch{"星巴克", 1, true}, ch_back;
+    ok = expect_s(claude::json::parse(link::nav_choose_frame(ch), v, error) && link::read_nav_choose(v, ch_back) &&
+                      ch_back.dest == "星巴克" && ch_back.index == 1 && ch_back.go,
+                  "nav_choose frame round trip") && ok;
+    ok = expect_s(claude::json::parse("{\"type\":\"nav_choose\",\"dest\":\"星巴克\",\"go\":false}", v, error) &&
+                      link::read_nav_choose(v, ch_back) && !ch_back.go && ch_back.index == -1,
+                  "nav_choose: a cancel needs no index") && ok;
+    ok = expect_s(claude::json::parse("{\"type\":\"nav_choose\",\"dest\":\"星巴克\"}", v, error) &&
+                      !link::read_nav_choose(v, ch_back),
+                  "nav_choose: a go with no index is refused") && ok;
+    ok = expect_s(claude::json::parse("{\"type\":\"nav_choose\",\"index\":9,\"go\":true}", v, error) &&
+                      !link::read_nav_choose(v, ch_back),
+                  "nav_choose: an index past kMaxRouteOptions is refused") && ok;
+
+    // nav_route now carries the provider's time estimate.
+    link::NavRouteMsg timed = r;
+    timed.seconds = 900;
+    ok = expect_s(claude::json::parse(link::nav_route_frame(timed), v, error) && link::read_nav_route(v, back) &&
+                      back.seconds == 900,
+                  "nav_route carries the time estimate") && ok;
+    ok = expect_s(claude::json::parse(link::nav_route_frame(r), v, error) && link::read_nav_route(v, back) &&
+                      back.seconds == -1,
+                  "nav_route without a time reads unknown") && ok;
+
     // Workout sport: ride on the wire, absent reads as run (older phones).
     link::WorkoutMsg w, wb;
     w.sport = link::WorkoutSport::ride, w.pace_s = 240;
@@ -1387,6 +1445,7 @@ public:
     bool available() const noexcept override { return available_; }
     bool submit(const link::MapRouteRequest& request, RequestId& id) noexcept override {
         last = request;
+        ++replans;
         id = ++next_;
         return true;
     }
@@ -1394,16 +1453,58 @@ public:
         result.provider = kind_;
         result.gcj02 = kind_ == link::MapProvider::amap;
         if (pending_) return PollStatus::pending;
-        const std::vector<std::pair<double, double>> line = {{31.23, 121.47}, {31.2309, 121.47}, {31.2309, 121.4709}};
+        // Faithful to the datum contract (map_service.hpp): the request origin
+        // is the phone's WGS-84 GPS fix, and a GCJ-02 provider returns its
+        // origin and line in GCJ-02. So convert them, exactly as a real AMap
+        // adapter does -- otherwise the session's fix conversion would land
+        // hundreds of metres off the line.
+        const auto conv = [this](double lat, double lon, double& o_lat, double& o_lon) {
+            if (kind_ == link::MapProvider::amap) link::wgs84_to_gcj02(lat, lon, o_lat, o_lon);
+            else o_lat = lat, o_lon = lon;
+        };
+        double o_lat = 0, o_lon = 0;
+        conv(last.origin_lat, last.origin_lon, o_lat, o_lon);
+        const std::vector<std::pair<double, double>> wgs_line = {{last.origin_lat, last.origin_lon},
+                                                                 {last.origin_lat + 100.0 / 110540.0, last.origin_lon},
+                                                                 {last.origin_lat + 100.0 / 110540.0,
+                                                                  last.origin_lon + 85.0 / (111320.0 * 0.855)}};
+        std::vector<std::pair<double, double>> line;
+        for (const auto& p : wgs_line) {
+            double la = 0, lo = 0;
+            conv(p.first, p.second, la, lo);
+            line.emplace_back(la, lo);
+        }
         const std::vector<link::NavStepMsg> steps = {{"right", 100, "河南中路"}};
-        result.route = link::build_route_msg(last.destination, 31.23, 121.47, line, steps, {});
+        // Two alternatives so a test can exercise the wearer's pick; the second
+        // is longer, to tell them apart in the summary.
+        link::NavRouteMsg a = link::build_route_msg(last.destination, o_lat, o_lon, line, steps, {});
+        a.seconds = 120;
+        result.routes.push_back(a);
+        // The second alternative is a detour: the same first leg, then twice as
+        // far east, so its length is clearly greater.
+        const std::vector<std::pair<double, double>> wgs_line2 = {
+            {last.origin_lat, last.origin_lon},
+            {last.origin_lat + 100.0 / 110540.0, last.origin_lon},
+            {last.origin_lat + 100.0 / 110540.0, last.origin_lon + 170.0 / (111320.0 * 0.855)}};
+        std::vector<std::pair<double, double>> line2;
+        for (const auto& p : wgs_line2) {
+            double la = 0, lo = 0;
+            conv(p.first, p.second, la, lo);
+            line2.emplace_back(la, lo);
+        }
+        link::NavRouteMsg b = link::build_route_msg(last.destination, o_lat, o_lon, line2, steps, {});
+        b.seconds = 180;
+        if (one_route_) return PollStatus::ready;  // only the first
+        result.routes.push_back(b);
         return PollStatus::ready;
     }
     void cancel(RequestId) noexcept override { ++cancels; }
     link::MapRouteRequest last;
     bool available_ = true;
     int cancels = 0;
+    int replans = 0;  // submit() calls: >1 means the session re-planned
     bool pending_ = false;
+    bool one_route_ = false;  // return a single alternative
 
 private:
     link::MapProvider kind_;
@@ -1508,41 +1609,84 @@ bool test_map_service() {
                     link::parse_maps_arg("route").destination.empty(),
                 "route with no destination parses but has nothing to plan") && ok;
 
-    // End to end: the tool plans on AMap (the phone's fix is in Shanghai), then
-    // pump() pushes the glasses' frames.
-    std::vector<std::string> frames;
-    const link::PhoneMapsTool::Fix phone_fix = [](double& lat, double& lon) {
-        lat = 31.23, lon = 121.47;
-        return true;
+    // --- The session lifecycle, end to end --------------------------------
+    // The tool plans on AMap (the phone's fix is in Shanghai); the plan offers
+    // the alternatives, the wearer's pick starts the session, and pump() then
+    // pushes the fixes and turn cards.
+    const auto county_fix = [](double lat, double lon) {
+        return link::PhoneMapsTool::PhoneFix{lat, lon, 90, 4.6f, true};
     };
-    link::PhoneMapsTool tool(svc, [&frames](const std::string& f) { frames.push_back(f); }, phone_fix);
-    const std::string reply = tool.call("route 星巴克", 192);
-    ok = expect_s(reply.find("星巴克") != std::string::npos && reply.find("高德") != std::string::npos && tool.navigating(),
-                  "the call replies at once, names the provider and waits on the route") && ok;
-    ok = expect(tool.pump() == 1 && frames.size() == 2, "pump pushes nav_route then a nav_guide card") && ok;
-    claude::json::Value v;
+    std::vector<std::string> frames;
     std::string error;
+    claude::json::Value v;
+    link::PhoneMapsTool tool(svc, [&frames](const std::string& f) { frames.push_back(f); },
+                             [county_fix] { return county_fix(31.23, 121.47); });
+    const std::string reply = tool.call("route 星巴克", 192);
+    ok = expect_s(reply.find("星巴克") != std::string::npos && reply.find("高德") != std::string::npos &&
+                      tool.planning() && !tool.navigating(),
+                  "the call replies at once, names the provider and starts planning (not yet navigating)") && ok;
+
+    // The plan lands: the glasses get the alternatives, and the tool waits.
+    ok = expect(tool.pump(1000) == 1 && frames.size() == 1 && tool.choosing(), "pump offers the alternatives") && ok;
+    link::NavRoutesMsg alts;
+    ok = expect(frames[0].find("\"type\":\"nav_routes\"") != std::string::npos &&
+                    claude::json::parse(frames[0], v, error) && link::read_nav_routes(v, alts) &&
+                    alts.dest == "星巴克" && alts.options.size() == 2 && alts.options[0].meters > 0 &&
+                    alts.options[1].meters > alts.options[0].meters,
+                "the alternatives carry each route's distance (best first)") && ok;
+    ok = expect(tool.pump(2000) == 0, "no pick yet: nothing more is pushed") && ok;
+
+    // The wearer picks the second alternative: the full route goes out and the
+    // session starts with a turn card and the first fix.
+    frames.clear();
+    ok = expect(tool.choose({"星巴克", 1, true}) == "开始导航" && tool.navigating(), "the pick starts the session") && ok;
+    const std::size_t at_start = frames.size();
+    ok = expect(at_start >= 2, "starting pushes the route and a starting card") && ok;
     link::NavRouteMsg route;
     ok = expect(frames[0].find("\"type\":\"nav_route\"") != std::string::npos &&
                     claude::json::parse(frames[0], v, error) && link::read_nav_route(v, route) &&
                     route.dest == "星巴克" && route.steps.back().turn == "arrive" && route.line.size() >= 2,
-                "the pushed route has the destination, the line and a trailing arrive step") && ok;
+                "the chosen route has the destination, the line and a trailing arrive step") && ok;
     link::NavGuideMsg guide;
-    ok = expect(frames[1].find("\"type\":\"nav_guide\"") != std::string::npos &&
-                    claude::json::parse(frames[1], v, error) && link::read_nav_guide(v, guide) &&
-                    guide.source == "amap" && guide.dest == "星巴克",
-                "the pushed guide card names the source SDK (amap)") && ok;
-    ok = expect(tool.pump() == 0, "a finished route pushes nothing more") && ok;
+    ok = expect(claude::json::parse(frames[1], v, error) && link::read_nav_guide(v, guide) && guide.source == "amap" &&
+                    guide.dest == "星巴克" && guide.active,
+                "the starting card names the source SDK (amap) and is active") && ok;
 
-    // stop pushes a not-active guide and forgets the route.
-    ok = expect(tool.call("stop", 192) == "已结束导航" && frames.size() == 3, "stop ends navigation") && ok;
-    ok = expect(claude::json::parse(frames[2], v, error) && link::read_nav_guide(v, guide) && !guide.active,
+    // The adaptive cadence: walking pushes a fix about every fix_interval_ms.
+    ok = expect(link::fix_interval_ms(0) == link::kFixMaxMs && link::fix_interval_ms(4.5f) > 1000 &&
+                    link::fix_interval_ms(4.5f) < link::kFixMaxMs && link::fix_interval_ms(120) == link::kFixMinMs,
+                "the fix cadence: stopped is the heartbeat, walking is in between, driving is the floor") && ok;
+    ok = expect(link::fix_interval_ms(30) < link::fix_interval_ms(10) && link::fix_interval_ms(10) < link::fix_interval_ms(4.5f),
+                "faster movement means more frequent fixes") && ok;
+
+    // A fix a little along the route: still on-plan, so just a nav_fix.
+    frames.clear();
+    const link::PhoneMapsTool::Fix moving = [] {
+        // A walker at the route's origin: the origin is where they started, and
+        // this test is about the fix cadence, not the position on the line.
+        return link::PhoneMapsTool::PhoneFix{31.23, 121.47, 0, 4.5f, true};
+    };
+    link::PhoneMapsTool walker(svc, [&frames](const std::string& f) { frames.push_back(f); }, moving);
+    ok = expect(walker.call("route 星巴克", 192).find("正在规划") != std::string::npos, "the walker plans") && ok;
+    walker.pump(0);  // the alternatives
+    walker.choose({"星巴克", 0, true});
+    frames.clear();
+    ok = expect(walker.pump(1000) == 1 && frames.back().find("\"type\":\"nav_fix\"") != std::string::npos,
+                "a fix on the route is pushed as nav_fix") && ok;
+    const std::size_t next_at = 1000 + link::fix_interval_ms(4.5f);
+    ok = expect(walker.pump(1000 + 10) == 0, "no fix until the cadence is due") && ok;
+    ok = expect(walker.pump(next_at) == 1, "the next fix comes when the cadence is due") && ok;
+
+    // stop ends the session: a not-active guide, and the slot is freed.
+    ok = expect(walker.call("stop", 192) == "已结束导航" && !walker.navigating() && !walker.choosing(),
+                "stop ends the session from any state") && ok;
+    ok = expect(claude::json::parse(frames.back(), v, error) && link::read_nav_guide(v, guide) && !guide.active,
                 "the stop frame is a not-active guide") && ok;
 
     // No provider: the request is refused with a usage line, nothing is pushed.
     std::vector<std::string> none_frames;
     link::PhoneMapsTool dead(no_provider, [&none_frames](const std::string& f) { none_frames.push_back(f); });
-    ok = expect(dead.call("route 星巴克", 192) == "地图服务不可用" && dead.pump() == 0 && none_frames.empty(),
+    ok = expect(dead.call("route 星巴克", 192) == "地图服务不可用" && dead.pump(0) == 0 && none_frames.empty(),
                 "no provider: the call says so, nothing reaches the glasses") && ok;
 
     // A second route, or a stop, replaces the one in flight: the old request is
@@ -1551,15 +1695,112 @@ bool test_map_service() {
     slow.pending_ = true;
     link::MapService slow_svc(&slow, nullptr);
     std::vector<std::string> slow_frames;
-    link::PhoneMapsTool busy(slow_svc, [&slow_frames](const std::string& f) { slow_frames.push_back(f); }, phone_fix);
-    ok = expect(busy.call("route A", 192).find("正在规划") != std::string::npos && busy.navigating(),
+    link::PhoneMapsTool busy(slow_svc, [&slow_frames](const std::string& f) { slow_frames.push_back(f); },
+                             [county_fix] { return county_fix(31.23, 121.47); });
+    ok = expect(busy.call("route A", 192).find("正在规划") != std::string::npos && busy.planning(),
                 "a route to a slow provider starts and waits") && ok;
     ok = expect(busy.call("route B", 192).find("正在规划") != std::string::npos && slow.cancels == 1 &&
-                    busy.navigating(),
-                "a new destination cancels the route in flight") && ok;
-    ok = expect(busy.call("stop", 192) == "已结束导航" && slow.cancels == 2 && !busy.navigating(),
-                "stop cancels the route in flight too") && ok;
-    ok = expect(busy.pump() == 0, "a cancelled route pushes nothing") && ok;
+                    busy.planning(),
+                "a new destination cancels the plan in flight") && ok;
+    ok = expect(busy.call("stop", 192) == "已结束导航" && slow.cancels == 2 && !busy.planning(),
+                "stop cancels the plan in flight too") && ok;
+    ok = expect(busy.pump(0) == 0, "a cancelled plan pushes nothing") && ok;
+
+    // A pick with no list pending is ignored, not a crash.
+    std::vector<std::string> idle_frames;
+    link::PhoneMapsTool idle(svc, [&idle_frames](const std::string& f) { idle_frames.push_back(f); }, moving);
+    ok = expect(idle.choose({"星巴克", 0, true}) == "没有待选的路线" && idle_frames.empty(),
+                "a pick with nothing pending is refused and pushes nothing") && ok;
+
+    // --- The session's own decisions --------------------------------------
+    // Leaving the route: a few fixes in a row well off the line re-plan from
+    // where the wearer is. The fix starts at the origin (so the route's origin
+    // is where they began) and then jumps aside, as a real GPS would after a
+    // wrong turn.
+    const double kLonM = 111320.0 * 0.855;  // metres per degree of longitude here
+    {
+        FakeMapProvider p(link::MapProvider::amap, "高德");
+        link::MapService s(&p, nullptr);
+        std::vector<std::string> f;
+        link::PhoneMapsTool::PhoneFix here{31.23, 121.47, 0, 4.5f, true};
+        link::PhoneMapsTool detour(s, [&f](const std::string& x) { f.push_back(x); }, [&here] { return here; });
+        detour.call("route 星巴克", 192);
+        detour.pump(0);  // alternatives
+        detour.choose({"星巴克", 0, true});
+        const int submits_before = p.replans;  // 1: the first plan
+        f.clear();
+        // Now 300 m west: 300 m off the first leg, well past kOffRouteM. Space
+        // the pumps by the fix cadence, so each is one fix (the off-route
+        // decision counts fixes, not loop iterations).
+        here.lon = 121.47 - 300.0 / kLonM;
+        const std::uint64_t step = link::fix_interval_ms(here.speed_kmh);
+        std::uint64_t t = 0;
+        for (int i = 0; i < link::kOffRouteFixes; ++i) {
+            t += step;
+            detour.pump(t);
+        }
+        ok = expect(p.replans > submits_before, "leaving the route re-plans after kOffRouteFixes fixes") && ok;
+        ok = expect(p.last.destination == "星巴克" && p.last.has_origin &&
+                        std::abs(p.last.origin_lon - here.lon) < 1e-6,
+                    "the re-plan is from where the wearer now is, same destination") && ok;
+    }
+
+    // Arrival: within kArriveM of the end, the session ends with an arrive card
+    // and stops navigating.
+    {
+        FakeMapProvider live(link::MapProvider::amap, "高德");
+        link::MapService s(&live, nullptr);
+        std::vector<std::string> f;
+        link::PhoneMapsTool::PhoneFix here{31.23, 121.47, 0, 0.0f, true};
+        link::PhoneMapsTool arrive(s, [&f](const std::string& x) { f.push_back(x); }, [&here] { return here; });
+        arrive.call("route 星巴克", 192);
+        arrive.pump(0);
+        arrive.choose({"星巴克", 0, true});
+        f.clear();
+        // The route's far end: 100 m north, then 85 m east of the origin. The
+        // fix moves there (WGS-84; the session converts to the route's GCJ-02).
+        here.lat = 31.23 + 100.0 / 110540.0;
+        here.lon = 121.47 + 85.0 / kLonM;
+        arrive.pump(1000);
+        bool arrived = false;
+        for (const std::string& fr : f) {
+            link::NavGuideMsg g;
+            if (claude::json::parse(fr, v, error) && link::read_nav_guide(v, g) && g.turn == "arrive") arrived = true;
+        }
+        ok = expect(arrived && !arrive.navigating(), "reaching the destination ends the session with an arrive card") && ok;
+    }
+
+    // A single route is not a choice: it starts at once, no list, no waiting.
+    {
+        FakeMapProvider one(link::MapProvider::amap, "高德");
+        one.one_route_ = true;
+        link::MapService s(&one, nullptr);
+        std::vector<std::string> f;
+        link::PhoneMapsTool auto_start(s, [&f](const std::string& x) { f.push_back(x); },
+                                       [county_fix] { return county_fix(31.23, 121.47); });
+        auto_start.call("route 星巴克", 192);
+        ok = expect(auto_start.pump(0) == 2 && auto_start.navigating() && !auto_start.choosing() &&
+                        f.size() == 2 && f[0].find("\"type\":\"nav_route\"") != std::string::npos &&
+                        f[1].find("\"type\":\"nav_guide\"") != std::string::npos,
+                    "one route starts immediately: no chooser, a route and a card") && ok;
+        ok = expect(f[0].find("nav_routes") == std::string::npos, "no alternatives list for a single route") && ok;
+    }
+
+    // No pick: after kChooseTimeoutMs the best route starts on its own.
+    {
+        FakeMapProvider p(link::MapProvider::amap, "高德");
+        link::MapService s(&p, nullptr);
+        std::vector<std::string> f;
+        link::PhoneMapsTool wait(s, [&f](const std::string& x) { f.push_back(x); },
+                                 [county_fix] { return county_fix(31.23, 121.47); });
+        wait.call("route 星巴克", 192);
+        wait.pump(0);
+        ok = expect(wait.choosing(), "the alternatives wait for a pick") && ok;
+        wait.pump(link::kChooseTimeoutMs - 1);
+        ok = expect(wait.choosing(), "just before the timeout it is still waiting") && ok;
+        wait.pump(link::kChooseTimeoutMs);
+        ok = expect(wait.navigating(), "after the timeout the best route starts itself") && ok;
+    }
 
     // A fix and the route's origin share a datum, so the mark lands on the line.
     const link::NavFixMsg fix = link::fix_from_latlon(31.2309, 121.47, 31.23, 121.47, 90, 4.6f);

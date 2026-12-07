@@ -831,6 +831,14 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
                         text:AGTString(payload != nullptr ? payload->str().c_str() : "")];
             [object setActionKind:AGTString(kind->str().c_str())];
             deliver_glasses(object);
+        } else if (message.type == "nav_choose") {
+            // The wearer picked an alternative (or dismissed the list): hand it
+            // to the running phone_maps session, which answers with a route or
+            // an ending.
+            if (!maps_tool) return;
+            link::NavChooseMsg pick;
+            if (!link::read_nav_choose(value, pick)) return;
+            maps_tool->choose(pick);
         } else if (message.type == "soc_status") {
             const link::json::Value* state = value.get("state");
             const link::json::Value* battery = value.get("battery");
@@ -879,10 +887,10 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             on_glasses_message(message);
         }
         service->poll();
-        // A started phone_maps route finishes here and pushes its frames
-        // (nav_route, then the first nav_guide card) to the glasses.
+        // The phone_maps session advances here: adaptive fixes, turn cards and
+        // re-plans, all of which push frames to the glasses through the sink.
         if (maps_tool) {
-            maps_tool->pump();
+            maps_tool->pump(now_ms());
         }
         deliver_link_status();
     }
@@ -1103,8 +1111,13 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             engine->phone_maps = std::make_unique<agent::apple::PhoneMaps>(amap_key, google_key);
             engine->maps_tool = std::make_unique<agent::link::PhoneMapsTool>(
                 engine->phone_maps->service, [raw](const std::string& frame) { raw->send_frame(frame); },
-                [](double& lat, double& lon) {
-                    return agent::apple::shared_phone_sensors().last_location(lat, lon);
+                [] {
+                    // The session's origin, region and cadence all come from the
+                    // phone's own fix (map_service.hpp PhoneMapsTool::PhoneFix).
+                    const agent::apple::PhoneSensors::LastFix fix =
+                        agent::apple::shared_phone_sensors().last_fix();
+                    return agent::link::PhoneMapsTool::PhoneFix{fix.lat, fix.lon, fix.heading_deg, fix.speed_kmh,
+                                                                fix.has_position};
                 });
             engine->tools.set_maps(engine->maps_tool.get());
         }

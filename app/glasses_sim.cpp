@@ -655,6 +655,35 @@ int main(int argc, char** argv) {
                         }
                         sim_ptr->remote_workout(run);
                     }
+                } else if (message.type == "nav_routes" && sim_ptr != nullptr) {
+                    // The phone's alternatives for a destination (phone_maps):
+                    // shown as a chooser; the pick goes back as nav_choose.
+                    claude::json::Value v;
+                    link::NavRoutesMsg routes;
+                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_routes(v, routes)) {
+                        log(sim_ptr->now(), "手机→眼镜", "到 " + routes.dest + " 有 " +
+                                                      std::to_string(routes.options.size()) + " 条路线");
+                        sim_ptr->remote_nav_routes(routes);
+                    }
+                } else if (message.type == "nav_route" && sim_ptr != nullptr) {
+                    // The chosen route: start following it (the fixes follow).
+                    claude::json::Value v;
+                    link::NavRouteMsg route;
+                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_route(v, route)) {
+                        sim_ptr->remote_nav_route(route);
+                    }
+                } else if (message.type == "nav_fix" && sim_ptr != nullptr) {
+                    claude::json::Value v;
+                    link::NavFixMsg fix;
+                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_fix(v, fix)) {
+                        sim_ptr->remote_nav_fix(fix);
+                    }
+                } else if (message.type == "nav_guide" && sim_ptr != nullptr) {
+                    claude::json::Value v;
+                    link::NavGuideMsg guide;
+                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_guide(v, guide)) {
+                        sim_ptr->remote_nav_guide(guide);
+                    }
                 } else if (message.type == "notify_rules" && sim_ptr != nullptr) {
                     // The phone's notification settings, applied on the MCU.
                     claude::json::Value v;
@@ -1099,6 +1128,13 @@ int main(int argc, char** argv) {
         sim->set_workout_remote([e, r, log, &sim](const std::string& command) {
             if (!r->connected() || !e->send(link::soc_action_frame("workout", command))) return false;
             log(sim->now(), "眼镜→手机", "跑步命令：" + command);
+            return true;
+        });
+        // The wearer's route pick goes back to the phone as a nav_choose frame.
+        sim->set_nav_choose_remote([e, r, log, &sim](const link::NavChooseMsg& pick) {
+            if (!r->connected() || !e->send(link::nav_choose_frame(pick))) return false;
+            log(sim->now(), "眼镜→手机", "选择路线 " + std::to_string(pick.index + 1) +
+                                             (pick.go ? "" : "（取消）") + " → " + pick.dest);
             return true;
         });
     }

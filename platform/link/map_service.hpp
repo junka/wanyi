@@ -65,15 +65,19 @@ struct MapRouteRequest {
     std::string language;  // preferred turn-instruction language, e.g. "zh-CN"
 };
 
-// What a provider returns: the link's own route message plus what the service
-// needs to keep together (the coordinate system, so fixes can be matched).
+// What a provider returns: the link's own route messages (usually more than
+// one -- the wearer picks) plus what the service needs to keep together (the
+// coordinate system, so fixes can be matched). A provider that finds only one
+// route returns one.
 struct MapRouteResult {
     MapProvider provider = MapProvider::none;
-    // GCJ-02 (amap) or WGS-84 (google): which datum the route's origin and
+    // GCJ-02 (amap) or WGS-84 (google): which datum the routes' origin and
     // coordinates are in, so a later fix is converted before to_local().
     bool gcj02 = false;
-    NavRouteMsg route;
-    std::string error;  // non-empty means no route (route is then empty)
+    // Planned routes, best first, at most kMaxRouteOptions. Empty on failure
+    // (error says why).
+    std::vector<NavRouteMsg> routes;
+    std::string error;  // non-empty means no route (routes is then empty)
 };
 
 // One maps SDK. Implemented by a platform adapter (iOS: Objective-C++ over
@@ -184,40 +188,118 @@ MapsQuery parse_maps_arg(const std::string& arg);
 
 // One phone_maps call, wired to a MapService, the phone's position and the
 // glasses' link.
+//
+// This is the phone's whole navigation capability, projected to the glasses,
+// which run no map at all (the SoC and MCU are out of this). The lifecycle:
+//
+//   call("route 星巴克")   plan -> alternatives offered to the glasses
+//                                        (nav_routes); the wearer picks
+//   choose(index)          the pick (a nav_choose frame) -> the full route
+//                                        (nav_route) and the session begins
+//   pump(now_ms)           the session: an adaptive-cadence nav_fix (position
+//                          + the actual distance along the route, map-matched
+//                          from the phone's GPS), a nav_guide when the next
+//                          turn changes, and a fresh nav_route when the wearer
+//                          leaves the route (re-planning). Arrival and "stop"
+//                          end it with an inactive nav_guide.
+//
+// Everything is asynchronous and non-blocking, per the core's contract
+// (docs/porting.md §2): call() and choose() return at once and never wait on
+// the SDK; pump() advances one tick and pushes whatever is due.
 class PhoneMapsTool {
 public:
-    // sink receives finished frames for the glasses (nav_route / nav_guide);
-    // the caller sends them over the link. Never called from call().
+    // sink receives frames for the glasses (nav_routes / nav_route / nav_fix /
+    // nav_guide); the caller sends them over the link. Never called from call().
     using Sink = std::function<void(const std::string& frame)>;
-    // The phone's latest fix (GPS), for the origin of a route. It also decides
-    // the region (AMap inside China, Google outside), so without it a route
-    // cannot pick the right SDK. False means "no fix yet" -- the request then
-    // carries no origin and the provider geocodes the destination and fills it.
-    using Fix = std::function<bool(double& lat, double& lon)>;
+    // The phone's latest fix (GPS). The position decides the region (AMap
+    // inside China, Google outside), so a route cannot pick the right SDK
+    // without it; heading and speed drive the session's cadence and the
+    // re-plan decision. has_position false means "no fix yet" -- the request
+    // then carries no origin and the provider geocodes and fills it.
+    struct PhoneFix {
+        double lat = 0, lon = 0;
+        float heading_deg = 0;
+        float speed_kmh = 0;
+        bool has_position = false;
+    };
+    using Fix = std::function<PhoneFix()>;
 
     PhoneMapsTool(MapService& service, Sink sink, Fix fix = {})
         : service_(service), sink_(std::move(sink)), fix_(std::move(fix)) {}
 
     // Handles one call: parses it, starts or stops navigation, and returns the
     // reply for the model, in at most cap bytes (kTextCapacity = 192), never
-    // cutting a UTF-8 character. A started route finishes later; pump() pushes
-    // it. Synchronous and bounded -- it never waits on the provider.
+    // cutting a UTF-8 character. Planning finishes later; pump() pushes the
+    // alternatives or the failure. Synchronous and bounded -- never waits.
     std::string call(const std::string& arg, std::size_t cap);
 
-    // Advances in-flight requests and pushes finished ones through the sink.
-    // Owner thread; returns the number of frames pushed. Call it from the
-    // phone's loop, next to the link pump.
-    std::size_t pump();
+    // The wearer's answer to the alternatives list: pick index, or go=false to
+    // cancel. Returns a short line for the log (and the phone's own reply). A
+    // pick that arrives when nothing is waiting is ignored ("没有待选的路线").
+    std::string choose(const NavChooseMsg& pick);
 
-    bool navigating() const { return request_ != 0; }
+    // Advances the session and pushes due frames. now_ms is the phone's clock
+    // (a monotonic millisecond count); the tool uses it for the adaptive fix
+    // cadence and the re-plan / arrival decisions, and never reads a clock
+    // itself. Owner thread; returns the number of frames pushed. Call it from
+    // the phone's loop, next to the link pump.
+    std::size_t pump(std::uint64_t now_ms);
+
+    // True while a route is chosen and being guided (the session is running).
+    bool navigating() const { return state_ == SessionState::running; }
+    // True while alternatives are on the glasses, waiting for the wearer.
+    bool choosing() const { return state_ == SessionState::choosing; }
+    // True while a plan request is in flight with the provider.
+    bool planning() const { return state_ == SessionState::planning; }
 
 private:
+    enum class SessionState : std::uint8_t { idle, planning, choosing, running };
+
+    // Sends the inactive guide that ends guidance on the glasses.
+    void end_guidance(const char* turn);
+    // Starts the chosen route (index into alternatives_) and the session;
+    // returns the number of frames pushed (the route, then the first card).
+    std::size_t begin_route(std::size_t index, std::uint64_t now_ms);
+    // Pushes a nav_guide for the turn the session is now approaching.
+    void push_guide(const char* turn, int meters, const std::string& street, bool active);
+    // Starts a fresh plan from where the wearer now is (off the route).
+    void request_replan();
+
     MapService& service_;
     Sink sink_;
     Fix fix_;
-    RequestId request_ = 0;  // 0: no route in flight.
-    std::string dest_;       // the destination the in-flight route was for.
+
+    SessionState state_ = SessionState::idle;
+    RequestId request_ = 0;         // the plan in flight (planning state)
+    bool replanning_ = false;       // the in-flight plan replaces a running one
+    MapProvider provider_ = MapProvider::none;  // the SDK serving this session
+    std::string dest_;
+    std::string mode_ = "walking";
+    bool gcj02_ = false;
+    std::vector<NavRouteMsg> alternatives_;  // offered, best first
+    NavRouteMsg route_;             // the chosen, running route
+    double along_m_ = 0;            // map-matched distance walked (the truth)
+    int off_route_count_ = 0;       // consecutive fixes off the route
+    std::size_t guide_leg_ = 0;     // the leg the glasses were last told about
+    int guide_bucket_ = -1;         // ... and the 50 m distance bucket
+    std::uint64_t next_fix_ = 0;    // the next adaptive fix is due
+    std::uint64_t choose_deadline_ = 0;
 };
+
+// How often the phone pushes a position fix at a given speed: roughly every
+// kFixSpacingM of travel, so fast movement is tracked closely and a walker or
+// a stopped wearer costs few frames. Clamped to [kFixMinMs, kFixMaxMs]. Pure
+// and tested (0 speed -> the slow heartbeat).
+std::uint32_t fix_interval_ms(float speed_kmh);
+
+// The session's decisions, as constants a test can name.
+constexpr double kFixSpacingM = 6.0;     // one fix per this many metres travelled
+constexpr std::uint32_t kFixMinMs = 1000;
+constexpr std::uint32_t kFixMaxMs = 15000;  // stopped: a slow heartbeat
+constexpr double kOffRouteM = 40.0;         // past this, a fix counts as off-route
+constexpr int kOffRouteFixes = 3;           // ... this many in a row re-plans
+constexpr double kArriveM = 15.0;           // within this of the end, arrived
+constexpr std::uint64_t kChooseTimeoutMs = 30000;  // no pick: start the best route
 
 // A position fix for the glasses: the phone's latitude / longitude as local
 // meters around the route's origin (nav_link.hpp NavFixMsg). The fix and the

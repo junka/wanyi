@@ -744,7 +744,11 @@ public:
             result.error = error;
             return PollStatus::ready;
         }
-        result.route = agent::link::build_route_msg(dest, origin_lat, origin_lon, line, steps, {});
+        // The Kotlin provider returns one route today (its SDK decode is still
+        // a placeholder, docs/phone-tools.md). The service takes a list, so a
+        // single-route answer starts immediately with no chooser.
+        result.routes.push_back(
+            agent::link::build_route_msg(dest, origin_lat, origin_lon, line, steps, {}));
         return PollStatus::ready;
     }
 
@@ -1330,21 +1334,26 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneMaps(
     }
     h->mapService = std::make_unique<agent::link::MapService>(
         h->amapAdapter.get(), h->googleAdapter.get());
-    // The sink sends finished nav frames over the glasses link; the tool's
-    // own routes are pushed from the core thread's pump_link. The fix reads the
-    // phone's latest position through the sensors adapter (the same FusedLocation
-    // source the glasses' prompts use), which also picks the region.
+    // The sink sends finished nav frames over the glasses link; the session is
+    // advanced from the core thread's pump_link. The fix reads the phone's
+    // latest position through the sensors adapter (the same FusedLocation
+    // source the glasses' prompts use), which also picks the region and drives
+    // the session's cadence.
     Handle* self = h;
     AndroidAgent* agent = h->agent.get();
     h->mapsTool = std::make_unique<agent::link::PhoneMapsTool>(
         *h->mapService, [agent](const std::string& frame) { agent->send_link_frame(frame); },
-        [self](double& lat, double& lon) {
-            if (self->sensorsAdapter == nullptr) return false;
+        [self] {
+            agent::link::PhoneMapsTool::PhoneFix fix;
+            if (self->sensorsAdapter == nullptr) return fix;
             agent::link::PhoneSnapshot snapshot;
-            if (!self->sensorsAdapter->read(snapshot) || !snapshot.has_location) return false;
-            lat = snapshot.latitude;
-            lon = snapshot.longitude;
-            return true;
+            if (!self->sensorsAdapter->read(snapshot) || !snapshot.has_location) return fix;
+            fix.lat = snapshot.latitude;
+            fix.lon = snapshot.longitude;
+            fix.heading_deg = snapshot.course_deg >= 0 ? snapshot.course_deg : 0.0f;
+            fix.speed_kmh = snapshot.speed_kmh >= 0 ? snapshot.speed_kmh : 0.0f;
+            fix.has_position = true;
+            return fix;
         });
     h->agent->set_phone_maps(h->mapsTool.get());
 }

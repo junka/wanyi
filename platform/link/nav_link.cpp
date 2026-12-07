@@ -68,12 +68,62 @@ std::vector<NavPoint> simplify_line(const std::vector<NavPoint>& line, double to
     return out;
 }
 
+double route_length(const NavRouteMsg& r) {
+    double len = 0;
+    for (std::size_t i = 0; i + 1 < r.line.size(); ++i) {
+        len += std::hypot(r.line[i + 1].x - r.line[i].x, r.line[i + 1].y - r.line[i].y);
+    }
+    return len;
+}
+
+double route_progress(const NavRouteMsg& r, NavPoint p, double* off_route_m) {
+    // Project p onto every segment; the nearest one gives the distance walked
+    // along the route. Same math the glasses use (hud_map.cpp), so a phone fix
+    // and the glasses' dead reckoning measure progress identically.
+    double best = 1e18, along = 0, best_along = 0;
+    for (std::size_t i = 0; i + 1 < r.line.size(); ++i) {
+        const NavPoint& a = r.line[i];
+        const NavPoint& b = r.line[i + 1];
+        const double dx = b.x - a.x, dy = b.y - a.y;
+        const double len2 = dx * dx + dy * dy;
+        double t = len2 > 0 ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2 : 0;
+        t = std::clamp(t, 0.0, 1.0);
+        const double ex = a.x + t * dx - p.x, ey = a.y + t * dy - p.y;
+        const double d = std::sqrt(ex * ex + ey * ey);
+        if (d < best) {
+            best = d;
+            best_along = along + t * std::sqrt(len2);
+        }
+        along += std::sqrt(len2);
+    }
+    if (off_route_m != nullptr) *off_route_m = best < 1e17 ? best : 0;
+    return best_along;
+}
+
+NavRouteSummary route_summary(const NavRouteMsg& route, std::size_t via_steps) {
+    NavRouteSummary s;
+    s.meters = static_cast<int>(std::lround(route_length(route)));
+    s.seconds = route.seconds;
+    // The roads it runs along: the streets of the first few steps, which is
+    // what a list of alternatives shows ("河南中路 · 南京东路"). The arrive step
+    // repeats the destination, so it is not a road.
+    for (const NavStepMsg& step : route.steps) {
+        if (s.via.size() >= 48 || via_steps == 0) break;
+        if (step.street.empty() || step.turn == "arrive") continue;
+        if (!s.via.empty()) s.via += " · ";
+        s.via += step.street;
+        --via_steps;
+    }
+    return s;
+}
+
 std::string nav_route_frame(const NavRouteMsg& r) {
     std::string o = "{\"type\":\"nav_route\",\"dest\":";
     json::append_string(o, r.dest);
     char origin[64];
     std::snprintf(origin, sizeof(origin), ",\"origin\":[%.6f,%.6f]", r.origin_lat, r.origin_lon);
     o += origin;
+    o += ",\"seconds\":" + std::to_string(r.seconds);
     o += ",\"steps\":[";
     for (std::size_t i = 0; i < r.steps.size(); ++i) {
         if (i > 0) o += ',';
@@ -119,6 +169,62 @@ std::string nav_guide_frame(const NavGuideMsg& g) {
     return o;
 }
 
+// The alternatives list: the glasses show it before the wearer picks a route.
+std::string nav_routes_frame(const NavRoutesMsg& routes) {
+    std::string o = "{\"type\":\"nav_routes\",\"dest\":";
+    json::append_string(o, routes.dest);
+    o += ",\"options\":[";
+    for (std::size_t i = 0; i < routes.options.size(); ++i) {
+        const NavRouteSummary& s = routes.options[i];
+        if (i > 0) o += ',';
+        o += "{\"m\":" + std::to_string(s.meters) + ",\"s\":" + std::to_string(s.seconds) + ",\"via\":";
+        json::append_string(o, s.via);
+        o += '}';
+    }
+    return o + "]}";
+}
+
+// The wearer's pick from that list (or a cancel).
+std::string nav_choose_frame(const NavChooseMsg& choose) {
+    std::string o = "{\"type\":\"nav_choose\",\"dest\":";
+    json::append_string(o, choose.dest);
+    o += ",\"index\":" + std::to_string(choose.index);
+    o += choose.go ? ",\"go\":true}" : ",\"go\":false}";
+    return o;
+}
+
+bool read_nav_routes(const json::Value& v, NavRoutesMsg& routes) {
+    if (v.kind != json::Value::Kind::object) return false;
+    routes = NavRoutesMsg{};
+    if (const json::Value* d = v.get("dest")) routes.dest = d->str();
+    const json::Value* opts = v.get("options");
+    if (opts == nullptr || opts->kind != json::Value::Kind::array || opts->array.empty()) return false;
+    if (opts->array.size() > kMaxRouteOptions) return false;
+    for (const json::Value& e : opts->array) {
+        if (e.kind != json::Value::Kind::object) return false;
+        NavRouteSummary s;
+        s.meters = static_cast<int>(std::lround(num(e.get("m"))));
+        s.seconds = static_cast<int>(std::lround(num(e.get("s"), -1)));
+        if (const json::Value* via = e.get("via")) s.via = via->str();
+        routes.options.push_back(std::move(s));
+    }
+    return true;
+}
+
+bool read_nav_choose(const json::Value& v, NavChooseMsg& choose) {
+    if (v.kind != json::Value::Kind::object) return false;
+    choose = NavChooseMsg{};
+    if (const json::Value* d = v.get("dest")) choose.dest = d->str();
+    if (const json::Value* i = v.get("index"); i != nullptr && i->kind == json::Value::Kind::number) {
+        choose.index = static_cast<int>(std::lround(i->number));
+    }
+    if (choose.index >= static_cast<int>(kMaxRouteOptions)) return false;
+    if (const json::Value* g = v.get("go"); g != nullptr && g->kind == json::Value::Kind::boolean) {
+        choose.go = g->boolean;
+    }
+    return choose.go ? choose.index >= 0 : true;  // a go needs an index; a cancel need not
+}
+
 bool read_nav_route(const json::Value& v, NavRouteMsg& r) {
     if (v.kind != json::Value::Kind::object) return false;
     r = NavRouteMsg{};
@@ -127,6 +233,7 @@ bool read_nav_route(const json::Value& v, NavRouteMsg& r) {
         r.origin_lat = num(&o->array[0]);
         r.origin_lon = num(&o->array[1]);
     }
+    r.seconds = static_cast<int>(std::lround(num(v.get("seconds"), -1)));
     if (const json::Value* s = v.get("steps"); s != nullptr && s->kind == json::Value::Kind::array) {
         for (const json::Value& e : s->array) {
             if (e.kind != json::Value::Kind::array || e.array.size() < 3) return false;

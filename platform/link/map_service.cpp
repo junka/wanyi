@@ -313,17 +313,104 @@ MapsQuery parse_maps_arg(const std::string& arg) {
     return q;
 }
 
+std::uint32_t fix_interval_ms(float speed_kmh) {
+    if (!(speed_kmh > 0.5f)) return kFixMaxMs;  // stopped or unknown: the heartbeat
+    const double mps = static_cast<double>(speed_kmh) / 3.6;
+    const double ms = kFixSpacingM / mps * 1000.0;
+    if (ms < static_cast<double>(kFixMinMs)) return kFixMinMs;
+    if (ms > static_cast<double>(kFixMaxMs)) return kFixMaxMs;
+    return static_cast<std::uint32_t>(ms + 0.5);
+}
+
+void PhoneMapsTool::end_guidance(const char* turn) {
+    if (!sink_) return;
+    NavGuideMsg guide;
+    guide.turn = turn;
+    guide.dest = dest_;
+    guide.source = map_provider_id(provider_);
+    guide.active = false;
+    sink_(nav_guide_frame(guide));
+}
+
+void PhoneMapsTool::push_guide(const char* turn, int meters, const std::string& street, bool active) {
+    if (!sink_) return;
+    NavGuideMsg guide;
+    guide.turn = turn;
+    guide.meters = meters;
+    guide.street = street;
+    guide.dest = dest_;
+    guide.source = map_provider_id(provider_);
+    guide.active = active;
+    if (active && !route_.line.empty()) {
+        const double left = route_length(route_) - along_m_;
+        guide.remain_meters = left > 0 ? static_cast<int>(left + 0.5) : 0;
+        if (route_.seconds > 0 && route_length(route_) > 1) {
+            guide.remain_seconds = static_cast<int>(route_.seconds * left / route_length(route_) + 0.5);
+        }
+    }
+    sink_(nav_guide_frame(guide));
+}
+
+std::size_t PhoneMapsTool::begin_route(std::size_t index, std::uint64_t now_ms) {
+    if (index >= alternatives_.size()) index = 0;
+    route_ = alternatives_[index];
+    alternatives_.clear();
+    state_ = SessionState::running;
+    replanning_ = false;
+    along_m_ = 0;
+    off_route_count_ = 0;
+    guide_leg_ = 0;
+    guide_bucket_ = -1;
+    next_fix_ = now_ms;  // the first fix goes out at once
+    std::size_t pushed = 0;
+    if (sink_) {
+        sink_(nav_route_frame(route_));
+        ++pushed;
+    }
+    // The first turn card, so the glasses show something the instant the route
+    // lands rather than waiting for the first fix. Step 0 is "straight, 0 m"
+    // (the start), so the card names the street ahead: step 1's turn.
+    if (route_.steps.size() >= 2) {
+        const NavStepMsg& step = route_.steps[1];
+        guide_leg_ = 1;
+        guide_bucket_ = step.meters / 50;
+        push_guide(step.turn.empty() ? "straight" : step.turn.c_str(), step.meters, step.street, true);
+        ++pushed;
+    } else if (!route_.steps.empty()) {
+        guide_leg_ = 1;
+        const NavStepMsg& step = route_.steps.front();
+        push_guide(step.turn.empty() ? "straight" : step.turn.c_str(), step.meters, step.street, true);
+        ++pushed;
+    }
+    return pushed;
+}
+
+void PhoneMapsTool::request_replan() {
+    MapRouteRequest request;
+    request.destination = dest_;
+    request.mode = mode_;
+    const PhoneFix fix = fix_ ? fix_() : PhoneFix{};
+    if (fix.has_position) {
+        request.origin_lat = fix.lat;
+        request.origin_lon = fix.lon;
+        request.has_origin = true;
+    }
+    RequestId id = 0;
+    if (!service_.request_route(request, id)) return;  // keep the old route, try again next fix
+    request_ = id;
+    replanning_ = true;
+    off_route_count_ = 0;
+}
+
 std::string PhoneMapsTool::call(const std::string& arg, std::size_t cap) {
     const MapsQuery q = parse_maps_arg(arg);
     if (q.action == MapsAction::stop) {
-        NavGuideMsg guide;
-        guide.turn = "straight";
-        guide.active = false;
-        const std::string frame = nav_guide_frame(guide);
-        if (sink_) sink_(frame);
-        // Drop any route still being planned, so its service slot is freed.
+        end_guidance("straight");
         if (request_ != 0) service_.cancel_route(request_);
         request_ = 0;
+        alternatives_.clear();
+        state_ = SessionState::idle;
+        replanning_ = false;
         dest_.clear();
         return "已结束导航";
     }
@@ -335,16 +422,15 @@ std::string PhoneMapsTool::call(const std::string& arg, std::size_t cap) {
     request.mode = q.mode;
     // The phone's own fix is the origin: it decides the region (and so the SDK)
     // and keeps the route's datum consistent with the fixes that follow.
-    if (fix_) {
-        double lat = 0, lon = 0;
-        if (fix_(lat, lon)) {
-            request.origin_lat = lat;
-            request.origin_lon = lon;
-            request.has_origin = true;
-        }
+    const PhoneFix fix = fix_ ? fix_() : PhoneFix{};
+    if (fix.has_position) {
+        request.origin_lat = fix.lat;
+        request.origin_lon = fix.lon;
+        request.has_origin = true;
     }
-    // A new destination replaces the one in flight: cancel it first, or its
-    // service slot stays taken (poll_route, which frees it, is never called).
+    // A new destination replaces whatever was in flight or running: cancel the
+    // old plan so its service slot is freed (poll_route, which frees it, is
+    // never called once we forget the id).
     if (request_ != 0) service_.cancel_route(request_);
     request_ = 0;
     RequestId id = 0;
@@ -353,45 +439,165 @@ std::string PhoneMapsTool::call(const std::string& arg, std::size_t cap) {
     }
     request_ = id;
     dest_ = q.destination;
-    const MapProvider provider = service_.provider_of(id);
-    const std::string via = service_.provider_description(provider);
+    mode_ = q.mode;
+    state_ = SessionState::planning;
+    replanning_ = false;
+    const std::string via = service_.provider_description(service_.provider_of(id));
     std::string reply = "正在规划到" + q.destination + "的路线（" + via + "），算好后同步到眼镜";
     return reply.substr(0, utf8_cut(reply, cap));
 }
 
-std::size_t PhoneMapsTool::pump() {
-    if (request_ == 0) return 0;
-    MapRouteResult result;
-    const PollStatus status = service_.poll_route(request_, result);
-    if (status == PollStatus::pending) return 0;
-    request_ = 0;
-    if (status != PollStatus::ready || !result.error.empty()) {
-        // Tell the glasses guidance stopped, naming the provider that failed.
-        if (sink_) {
-            NavGuideMsg guide;
-            guide.turn = "straight";
-            guide.dest = dest_;
-            guide.active = false;
-            guide.source = map_provider_id(result.provider);
-            sink_(nav_guide_frame(guide));
+std::string PhoneMapsTool::choose(const NavChooseMsg& pick) {
+    if (state_ != SessionState::choosing) return "没有待选的路线";
+    if (!pick.go) {
+        alternatives_.clear();
+        state_ = SessionState::idle;
+        end_guidance("straight");
+        return "已取消导航";
+    }
+    if (pick.index < 0 || static_cast<std::size_t>(pick.index) >= alternatives_.size()) {
+        return "没有这条路线";
+    }
+    // now_ms 0: the first fix is due at once, so the next pump pushes it.
+    begin_route(static_cast<std::size_t>(pick.index), 0);
+    return "开始导航";
+}
+
+std::size_t PhoneMapsTool::pump(std::uint64_t now_ms) {
+    std::size_t pushed = 0;
+    // 1. A plan in flight (the first one, or a re-plan after leaving the route).
+    if (request_ != 0) {
+        MapRouteResult result;
+        const PollStatus status = service_.poll_route(request_, result);
+        if (status != PollStatus::pending) {
+            request_ = 0;
+            if (status == PollStatus::ready && result.error.empty() && !result.routes.empty()) {
+                provider_ = result.provider;
+                gcj02_ = result.gcj02;
+                if (replanning_) {
+                    // Swap in the new route at the wearer's current position:
+                    // its origin is where they are now, so progress restarts.
+                    route_ = result.routes.front();
+                    replanning_ = false;
+                    along_m_ = 0;
+                                    off_route_count_ = 0;
+                    guide_leg_ = 0;
+                    guide_bucket_ = -1;
+                    if (sink_) {
+                        sink_(nav_route_frame(route_));
+                        ++pushed;
+                    }
+                    next_fix_ = now_ms;
+                } else {
+                    alternatives_ = std::move(result.routes);
+                    if (alternatives_.size() > kMaxRouteOptions) alternatives_.resize(kMaxRouteOptions);
+                    // One route is not a choice: start it rather than showing a
+                    // list of one and making the wearer pick or wait.
+                    if (alternatives_.size() == 1) {
+                        return pushed + begin_route(0, now_ms);
+                    }
+                    NavRoutesMsg list;
+                    list.dest = dest_;
+                    for (const NavRouteMsg& r : alternatives_) list.options.push_back(route_summary(r));
+                    if (sink_) {
+                        sink_(nav_routes_frame(list));
+                        ++pushed;
+                    }
+                    state_ = SessionState::choosing;
+                    choose_deadline_ = now_ms + kChooseTimeoutMs;
+                    return pushed;
+                }
+            } else {
+                // Planning failed. A re-plan just keeps the route being followed;
+                // a first plan tells the glasses guidance is not coming.
+                if (!replanning_) {
+                    state_ = SessionState::idle;
+                    dest_.clear();
+                    end_guidance("straight");
+                    ++pushed;
+                }
+                replanning_ = false;
+            }
         }
-        return 1;
     }
-    if (sink_) sink_(nav_route_frame(result.route));
-    // A guidance card for the turn the route starts with, so the glasses show
-    // something the instant the route lands (the SoC keeps it updated after).
-    if (sink_ && !result.route.steps.empty()) {
-        const NavStepMsg& step = result.route.steps.front();
-        NavGuideMsg guide;
-        guide.turn = step.turn.empty() ? "straight" : step.turn;
-        guide.meters = step.meters;
-        guide.street = step.street;
-        guide.dest = result.route.dest;
-        guide.source = map_provider_id(result.provider);
-        guide.active = true;
-        sink_(nav_guide_frame(guide));
+    // 2. No pick yet: after the timeout, go with the best route.
+    if (state_ == SessionState::choosing && now_ms >= choose_deadline_) {
+        pushed += begin_route(0, now_ms);
     }
-    return 1;
+    // 3. The running session: a fix on the adaptive cadence, and -- when the
+    //    route has no line to draw -- a turn card as the next turn approaches.
+    //    The position-based decisions (arrival, off-route counting) happen once
+    //    per fix, not on every pump: pump runs on the phone's loop, far more
+    //    often than the cadence, and "three fixes off the route" must mean
+    //    three GPS samples, not three loop iterations.
+    if (state_ != SessionState::running) return pushed;
+    const PhoneFix fix = fix_ ? fix_() : PhoneFix{};
+    const bool fix_due = now_ms >= next_fix_;
+    float kmh = 0;
+    if (fix.has_position && fix_due) {
+        // The fix and the route share a datum: convert a WGS-84 GPS fix to
+        // GCJ-02 when the route is AMap's, then into local metres.
+        double lat = fix.lat, lon = fix.lon;
+        if (gcj02_) wgs84_to_gcj02(fix.lat, fix.lon, lat, lon);
+        const NavPoint at = to_local(lat, lon, route_.origin_lat, route_.origin_lon);
+        double off = 0;
+        const double along = route_progress(route_, at, &off);
+        along_m_ = along;
+        kmh = fix.speed_kmh;
+        // Arrived: end the session at the destination.
+        if (route_length(route_) - along_m_ <= kArriveM) {
+            push_guide("arrive", 0, std::string(), true);
+            state_ = SessionState::idle;
+            return pushed + 1;
+        }
+        // Off the route for a few fixes in a row: re-plan from where they are.
+        if (off > kOffRouteM) {
+            ++off_route_count_;
+            if (off_route_count_ >= kOffRouteFixes && !replanning_ && request_ == 0) {
+                request_replan();
+            }
+        } else {
+            off_route_count_ = 0;
+        }
+        // The turn card, but only for a route with no line: with one, the
+        // glasses dead-reckon from the fixes and draw the card (and the map)
+        // themselves, so a guide from here would fight them.
+        if (route_.line.size() < 2) {
+            const std::size_t leg = guide_leg_ < route_.steps.size() ? guide_leg_ : route_.steps.size();
+            // Same walk as the glasses' nav_view (hud_ui.cpp) so the two agree:
+            // step i's turn is at the running sum of steps[1..i].meters, and the
+            // leg is the first turn still ahead.
+            std::size_t next = 1;
+            double before = 0;
+            for (; next < route_.steps.size(); ++next) {
+                if (along_m_ < before + route_.steps[next].meters) break;
+                before += route_.steps[next].meters;
+            }
+            if (next < route_.steps.size()) {
+                const NavStepMsg& step = route_.steps[next];
+                const int to_turn = static_cast<int>(before + step.meters - along_m_ + 0.5);
+                const int bucket = to_turn <= 0 ? 0 : to_turn / 50;
+                if (next != leg || bucket != guide_bucket_) {
+                    guide_leg_ = next;
+                    guide_bucket_ = bucket;
+                    push_guide(step.turn.empty() ? "straight" : step.turn.c_str(), to_turn, step.street, true);
+                    ++pushed;
+                }
+            }
+        }
+    }
+    if (fix_due) {
+        if (sink_) {
+            const NavFixMsg out = fix.has_position
+                                      ? fix_from_latlon(fix.lat, fix.lon, route_.origin_lat, route_.origin_lon,
+                                                        fix.heading_deg, fix.speed_kmh)
+                                      : NavFixMsg{};
+            sink_(nav_fix_frame(out));
+            ++pushed;
+        }
+        next_fix_ = now_ms + fix_interval_ms(kmh);
+    }
+    return pushed;
 }
 
 }  // namespace agent::link

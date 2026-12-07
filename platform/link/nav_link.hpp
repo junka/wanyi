@@ -38,6 +38,8 @@ struct Value;
 namespace agent::link {
 
 constexpr std::size_t kMaxRoutePoints = 128;
+// Alternatives offered for one destination (the glasses show at most this many).
+constexpr std::size_t kMaxRouteOptions = 3;
 
 struct NavPoint {
     double x = 0, y = 0;  // meters east / north of the origin
@@ -60,6 +62,43 @@ struct NavRouteMsg {
     std::vector<NavStepMsg> steps;
     std::vector<NavPoint> line;
     std::vector<NavPoi> pois;
+    int seconds = -1;  // the provider's estimate; -1 unknown
+};
+
+// A route length on the ground, from the line (meters). 0 for a route with no
+// line. The provider's own distance is not trusted for this: the glasses and
+// the phone must agree, so both walk the same line.
+double route_length(const NavRouteMsg& route);
+// Meters along the route of the point nearest to p (map matching a fix), and
+// how far p is from the route (off_route_m; 0 when there is no line). This is
+// how the phone turns a GPS fix into "gone N meters, M left" without asking
+// the SDK, so its numbers and the glasses' dead reckoning start from the same
+// distance.
+double route_progress(const NavRouteMsg& route, NavPoint p, double* off_route_m = nullptr);
+
+// One line for the alternatives list the glasses shows before a route is
+// chosen: how long, how long it takes, and the roads it runs along.
+struct NavRouteSummary {
+    int meters = 0;
+    int seconds = -1;   // -1 unknown
+    std::string via;    // "河南中路 · 南京东路", from the early steps
+};
+NavRouteSummary route_summary(const NavRouteMsg& route, std::size_t via_steps = 2);
+
+// The alternatives, sent when a route is planned but not yet chosen. The
+// glasses show the list; the wearer picks one, and the phone answers with the
+// full route (nav_route) and starts the session.
+struct NavRoutesMsg {
+    std::string dest;
+    std::vector<NavRouteSummary> options;
+};
+
+// The glasses' answer to that list. index is which option (0-based; ignored
+// when go is false). go false ends the whole navigation, chosen or not.
+struct NavChooseMsg {
+    std::string dest;
+    int index = -1;
+    bool go = true;  // false: cancel (the wearer dismissed the list or stopped)
 };
 
 struct NavGuideMsg {
@@ -89,9 +128,16 @@ std::vector<NavPoint> simplify_line(const std::vector<NavPoint>& line, double to
 std::string nav_route_frame(const NavRouteMsg& route);
 std::string nav_fix_frame(const NavFixMsg& fix);
 std::string nav_guide_frame(const NavGuideMsg& guide);
+// The alternatives list and the wearer's pick from it (route selection).
+std::string nav_routes_frame(const NavRoutesMsg& routes);
+std::string nav_choose_frame(const NavChooseMsg& choose);
 bool read_nav_route(const claude::json::Value& frame, NavRouteMsg& route);
 bool read_nav_fix(const claude::json::Value& frame, NavFixMsg& fix);
 // False for a frame that is not an object; an unknown turn reads as straight.
 bool read_nav_guide(const claude::json::Value& frame, NavGuideMsg& guide);
+// False for a frame with no usable option list. A go with no valid index, or
+// an index past the offered options, is refused.
+bool read_nav_routes(const claude::json::Value& frame, NavRoutesMsg& routes);
+bool read_nav_choose(const claude::json::Value& frame, NavChooseMsg& choose);
 
 }  // namespace agent::link

@@ -1808,6 +1808,70 @@ bool test_nav_guide() {
     return ok;
 }
 
+// The route chooser: the phone offers several routes, the wearer swipes to
+// move and taps to pick; the pick goes back through the callback.
+bool test_nav_route_chooser() {
+    const auto has_text = [](const HudCard* c, const std::string& needle) {
+        if (c == nullptr) return false;
+        for (const Widget& w : c->widgets) {
+            if (w.type == WidgetType::text && w.text.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    SensorRig rig;
+    rig.play("+60s end\n");
+    rig.sim->run_until(1000);
+    std::vector<link::NavChooseMsg> picks;
+    rig.sim->set_nav_choose_remote([&picks](const link::NavChooseMsg& pick) {
+        picks.push_back(pick);
+        return true;
+    });
+
+    link::NavRoutesMsg routes;
+    routes.dest = "星巴克";
+    routes.options.push_back({420, 360, "南京东路"});
+    routes.options.push_back({610, 300, "河南中路 · 九江路"});
+    rig.sim->remote_nav_routes(routes);
+    rig.sim->run_until(2000);
+    const HudCard* app = rig.sim->display().screen().card(HudLayer::app);
+    bool ok = expect(rig.sim->choosing_route() && app != nullptr && app->name == "routes" &&
+                         has_text(app, "到 星巴克 的路线") && has_text(app, "420 米") && has_text(app, "610 米"),
+                     "nav_routes: the chooser lists each option with its distance");
+
+    // A forward swipe moves the cursor; the second route is now highlighted.
+    rig.sim->swipe(true);
+    rig.sim->run_until(2500);
+    ok = expect(rig.sim->choosing_route() && rig.sim->mcu().routes_view().cursor == 1 && picks.empty(),
+                "nav_routes: a swipe moves the cursor, no pick yet") && ok;
+
+    // A tap picks the cursor row and reports it, and the chooser closes.
+    rig.sim->tap();
+    rig.sim->run_until(3000);
+    ok = expect(!rig.sim->choosing_route() && picks.size() == 1 && picks[0].go && picks[0].index == 1 &&
+                    picks[0].dest == "星巴克",
+                "nav_routes: a tap picks the highlighted route and reports it") && ok;
+    app = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(app == nullptr || app->name != "routes", "nav_routes: the chooser closes on the pick") && ok;
+
+    // One option is not a choice: no chooser, and it is not reported as a pick.
+    SensorRig one;
+    one.play("+60s end\n");
+    one.sim->run_until(1000);
+    std::vector<link::NavChooseMsg> one_picks;
+    one.sim->set_nav_choose_remote([&one_picks](const link::NavChooseMsg& pick) {
+        one_picks.push_back(pick);
+        return true;
+    });
+    link::NavRoutesMsg single;
+    single.dest = "外婆家";
+    single.options.push_back({300, 240, "南京东路"});
+    one.sim->remote_nav_routes(single);
+    one.sim->run_until(2000);
+    ok = expect(!one.sim->choosing_route() && one_picks.empty(),
+                "nav_routes: a single option is not a chooser") && ok;
+    return ok;
+}
+
 // A ride: speed in km/h instead of pace, and the ride's own words.
 bool test_ride_hud() {
     const auto has_text = [](const HudCard* c, const std::string& needle) {
@@ -2693,6 +2757,7 @@ int main() {
     ok = test_hud_scenes() && ok;
     ok = test_run_hud() && ok;
     ok = test_nav_guide() && ok;
+    ok = test_nav_route_chooser() && ok;
     ok = test_ride_hud() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;

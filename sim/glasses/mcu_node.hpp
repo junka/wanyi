@@ -101,6 +101,19 @@ public:
     void nav_guide(const link::NavGuideMsg& guide);
     bool guiding() const { return guide_active_; }
     const NavView& guide_view() const { return guide_view_; }
+    // The route chooser: the phone offered more than one route and the wearer
+    // picks one before navigation starts. The MCU shows the list and reports
+    // the pick through a callback (the SoC forwards it to the phone); a tap
+    // confirms the cursor row, a swipe moves it. While choosing, the chooser
+    // owns the app layer and no route is being followed.
+    void nav_routes(const link::NavRoutesMsg& routes);
+    bool choosing_route() const { return routes_active_; }
+    const RoutesView& routes_view() const { return routes_view_; }
+    // What the wearer picked (or a cancel): sent to the phone once. The MCU
+    // clears the chooser as it does. Empty when nothing was picked.
+    void set_route_choice(std::function<void(const link::NavChooseMsg&)> send) {
+        route_choice_ = std::move(send);
+    }
     // Captions (hud_caption.hpp): an answer scrolls in the bottom panel; a
     // translation with an anchor follows its text as the head turns.
     enum class CaptionKind : std::uint8_t { answer, translation };
@@ -183,6 +196,10 @@ private:
     int guide_total_ = 1;  // the longest remaining distance seen, for the progress bar
     std::string guide_alerted_;
     float nav_kmh_ = 0;
+    // The route chooser (nav_routes): the list on screen until the wearer picks.
+    bool routes_active_ = false;
+    RoutesView routes_view_;
+    std::function<void(const link::NavChooseMsg&)> route_choice_;
     // Running.
     bool run_active_ = false;
     link::WorkoutMsg run_msg_;

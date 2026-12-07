@@ -322,8 +322,28 @@ public:
     void remote_workout(const link::WorkoutMsg& msg) { mcu_->workout(msg); }
     // Turn-by-turn from the phone's own maps app (link nav_guide frames).
     void remote_nav_guide(const link::NavGuideMsg& guide) { mcu_->nav_guide(guide); }
+    // A position fix from the phone (link nav_fix): the phones' GPS snaps the
+    // dead-reckoned progress to it.
+    void remote_nav_fix(const link::NavFixMsg& fix) { mcu_->nav_fix(MapPoint{fix.at.x, fix.at.y}); }
+    // The phone's route alternatives (link nav_routes): the wearer picks one on
+    // the glasses, and the pick goes back as a nav_choose frame.
+    void remote_nav_routes(const link::NavRoutesMsg& routes) { mcu_->nav_routes(routes); }
+    void set_nav_choose_remote(std::function<bool(const link::NavChooseMsg&)> send) {
+        nav_choose_remote_ = std::move(send);
+        // The MCU reports the wearer's pick (or a cancel) through this.
+        mcu_->set_route_choice([this](const link::NavChooseMsg& pick) {
+            if (nav_choose_remote_) nav_choose_remote_(pick);
+        });
+    }
+    // The phone's chosen route, start_nav's path (link nav_route after a pick).
+    void remote_nav_route(const link::NavRouteMsg& route) {
+        mcu_->start_nav(route_from_msg(route));
+        if (log_) log_(now_, "导航", "开始导航到 " + route.dest + "（手机选定）");
+    }
+    bool choosing_route() const { return mcu_->choosing_route(); }
 private:
     std::function<bool(const std::string&)> workout_remote_;
+    std::function<bool(const link::NavChooseMsg&)> nav_choose_remote_;
     void phone_run();
     void send_workout(link::WorkoutState state);
     bool run_on_ = false, run_paused_ = false;

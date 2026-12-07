@@ -243,6 +243,21 @@ bool PhoneSensors::last_location(double& latitude, double& longitude) {
     }
 }
 
+PhoneSensors::LastFix PhoneSensors::last_fix() {
+    @autoreleasepool {
+        [impl_->delegate start];
+        const link::PhoneSnapshot snapshot = [impl_->delegate snapshot];
+        LastFix fix;
+        fix.has_position = snapshot.has_location;
+        fix.lat = snapshot.latitude;
+        fix.lon = snapshot.longitude;
+        fix.heading_deg = snapshot.course_deg >= 0 ? snapshot.course_deg : 0.0f;
+        // The session treats negative speed as 0 (the slow heartbeat).
+        fix.speed_kmh = snapshot.speed_kmh >= 0 ? snapshot.speed_kmh : 0.0f;
+        return fix;
+    }
+}
+
 PhoneSensors& shared_phone_sensors() {
     static PhoneSensors sensors;
     return sensors;
@@ -271,6 +286,8 @@ bool PhoneSensors::read(link::PhoneSnapshot& snapshot) {
 }
 
 bool PhoneSensors::last_location(double&, double&) { return false; }
+
+PhoneSensors::LastFix PhoneSensors::last_fix() { return LastFix{}; }  // no fix on the host
 
 PhoneSensors& shared_phone_sensors() {
     static PhoneSensors sensors;

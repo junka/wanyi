@@ -593,6 +593,37 @@ HudCard menu_card(const MenuView& v) {
     return c;
 }
 
+// The route chooser: one row per alternative (distance, time, the roads), the
+// cursor row highlighted. Same interaction as the menu.
+HudCard routes_card(const RoutesView& v) {
+    HudCard c;
+    c.name = "routes";
+    c.widgets.push_back(text(32, 44, "到 " + v.dest + " 的路线", 22, palette::text, true));
+    const int n = static_cast<int>(v.options.size());
+    for (int i = 0; i < n && i < 4; ++i) {
+        const RouteOption& opt = v.options[static_cast<std::size_t>(i)];
+        const int y = 76 + i * 62;
+        const bool on = i == v.cursor;
+        if (on) c.widgets.push_back(box(WidgetType::rect, 24, y, kHudWidth - 48, 54, Rgb{22, 44, 66}));
+        // The distance is the headline; the time (when the SDK gave one) and the
+        // roads follow.
+        const std::string distance = opt.meters >= 1000
+                                         ? std::to_string(opt.meters / 1000) + "." + std::to_string((opt.meters % 1000) / 100) + " 公里"
+                                         : std::to_string(opt.meters) + " 米";
+        c.widgets.push_back(text(44, y + 30, distance, 26, on ? palette::text : palette::dim, true));
+        if (opt.seconds >= 0) {
+            const int mins = std::max(1, opt.seconds / 60);
+            c.widgets.push_back(text(0, y + 30, "约 " + std::to_string(mins) + " 分钟", 22, palette::nav, false, 2,
+                                     kHudWidth - 44));
+        }
+        if (!opt.via.empty()) {
+            c.widgets.push_back(text(44, y + 50, "沿 " + opt.via, 16, Rgb{150, 158, 170}, false, 0, kHudWidth - 44));
+        }
+    }
+    c.widgets.push_back(text(0, 384, "前后滑动选择 · 轻触开始导航", 16, Rgb{90, 96, 110}, false, 1, kHudWidth));
+    return c;
+}
+
 HudCard order_card(const MenuView& v) {
     HudCard c;
     c.name = "order";

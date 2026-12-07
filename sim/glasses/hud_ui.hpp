@@ -221,6 +221,21 @@ HudCard menu_card(const MenuView& view);
 HudCard order_card(const MenuView& view);  // the summary to confirm
 HudCard done_card(const std::string& title, const std::string& detail);
 
+// The route chooser (docs/hud-ui.md): when the phone offers more than one route
+// to a destination, the wearer picks one before navigation starts. Same
+// interaction as the menu (swipe to move, tap to start), one row per option.
+struct RouteOption {
+    int meters = 0;
+    int seconds = -1;  // -1 unknown
+    std::string via;   // "河南中路 · 南京东路"
+};
+struct RoutesView {
+    std::string dest;
+    std::vector<RouteOption> options;
+    int cursor = 0;
+};
+HudCard routes_card(const RoutesView& view);
+
 struct PayView {
     std::string what;        // "微信收款码"
     std::string payee;       // merchant, when known

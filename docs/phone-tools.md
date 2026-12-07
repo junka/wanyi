@@ -42,16 +42,26 @@
 
 地图单独一个工具，不和 `phone_lookup` 合并。它跟 `phone_lookup` 有两点不同：结果是**推给眼镜**的路线，不是给模型看的文本；规划要异步完成，不能在一次同步调用里等地图 SDK。代码在 `platform/link/map_service.{hpp,cpp}`，地图形状的说明见 [hud-ui.md](hud-ui.md) 的导航一节。
 
+**地图整个跑在手机上**：SoC 和 MCU 都不跑地图 SDK，也不做路线规划。眼镜只画路线（MCU）和让佩戴者选路线，规划、选路、定位、重新规划都在手机。眼镜侧对应 `nav_link.hpp` 的 `nav_routes` / `nav_route` / `nav_fix` / `nav_guide` 和回传的 `nav_choose`。
+
+一次导航的生命周期：
+
+1. `call("route 星巴克")` 开始规划，同步回复“正在规划…”。规划完成后 `pump()` 把**备选路线列表**（`nav_routes`）推给眼镜，眼镜显示选择页等佩戴者选。
+2. 佩戴者选一条（或超时 30 秒自动选第一条，或只有一条时直接开始），眼镜回 `nav_choose`，手机推完整路线（`nav_route`）并开始导航会话。
+3. 会话期间 `pump(now_ms)` 按速度自适应地推位置（`nav_fix`，含实际沿路行进距离，由手机 GPS map-match 得到）；离开路线连续几次后自动重新规划，再推一条新路线。到达或 `stop` 时发 `active:false` 的 `nav_guide` 结束。
+
 | 参数 | 含义 |
 | --- | --- |
-| `route <目的地>`（默认步行）/ `walk <目的地>` / `导航 <目的地>` / `去 <目的地>` | 规划路线并发给眼镜 |
+| `route <目的地>`（默认步行）/ `walk <目的地>` / `导航 <目的地>` / `去 <目的地>` | 规划路线，先给眼镜发备选 |
 | `drive <目的地>` / `驾车 <目的地>` | 驾车路线 |
 | `stop` / `结束` / `停止导航` | 结束导航，给眼镜发一条 `active:false` 的转向卡 |
 
 - **哪家地图**：手机按定位选——国内高德（GCJ-02），国外 Google Maps（WGS-84），不同时工作。选哪家看定位在不在中国，跟装了哪个 SDK 无关；只有一个 SDK 就用它，回复里会说明（“正在规划到星巴克的路线（高德）…”）。
-- **给模型的回复**是同步的短文本，例如“正在规划到星巴克的路线（高德），算好后同步到眼镜”，不会等地图算完。算好后由手机主循环调 `PhoneMapsTool::pump()`，把 `nav_route` 和第一张 `nav_guide` 卡推给眼镜。
-- **定位同步**：路线起点是手机当前的定位；之后的 `nav_fix` 用 `fix_from_latlon()` 折算成相对起点的局部米。位置和起点要用同一套基准，`MapRouteResult.gcj02` 记着这条路线是高德（GCJ-02）还是 Google（WGS-84）的。
-- **平台适配**：`IMapProvider` 由平台实现，和 `phone_lookup` 一样不进核心。iOS 在 `ios/AgentBridge/AGTPhoneMaps.{h,mm}`（AMap 用 `AMapSearchKit`，`__has_include` 有才启用；Google 走 Directions web 服务，`NSURLSession` 异步查），键在设置 → AI 眼镜 → 地图里填，存钥匙串；Android 是 `PhoneMapsProvider` 接口（Kotlin 侧包 `com.amap.api` / GMS）+ `AgentEngine.setPhoneMaps()`。两边的 SDK 路线解码（steps / polyline 到 `NavStepMsg`）还没补，接入前 provider 会返回“不可用”，见 [hud-ui.md](hud-ui.md) 的局限。
+- **给模型的回复**是同步的短文本，例如“正在规划到星巴克的路线（高德），算好后同步到眼镜”，不会等地图算完。
+- **位置与进度由手机算**：路线起点是手机当前的定位；每个 `nav_fix` 把 GPS 折算成相对起点的局部米并用 `route_progress()` map-match 出“已走多远、还剩多远”，眼镜据此校正推算。位置和起点要用同一套基准，`MapRouteResult.gcj02` 记着这条路线是高德（GCJ-02）还是 Google（WGS-84）的。
+- **自适应的推送节奏**：`fix_interval_ms(速度)` 按约每 6 米一发，夹在 1–15 秒之间——走得快就勤，停下就是 15 秒的心跳。
+- **重新规划**：连续 `kOffRouteFixes`（3）次偏离超过 `kOffRouteM`（40 米）就从当前定位重新规划，新的 `nav_route` 推给眼镜。
+- **平台适配**：`IMapProvider` 由平台实现，和 `phone_lookup` 一样不进核心。iOS 在 `ios/AgentBridge/AGTPhoneMaps.{h,mm}`（AMap 用 `AMapSearchKit`，`__has_include` 有才启用；Google 走 Directions web 服务，`NSURLSession` 异步查），键在设置 → AI 眼镜 → 地图里填，存钥匙串；Android 是 `PhoneMapsProvider` 接口（Kotlin 侧包 `com.amap.api` / GMS）+ `AgentEngine.setPhoneMaps()`。两边的 SDK 路线解码（steps / polyline 到 `NavStepMsg`、多条备选）还没补，接入前 provider 会返回“不可用”，见 [hud-ui.md](hud-ui.md) 的局限。
 
 ## 3. 权限与隐私
 

@@ -672,6 +672,17 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
             value_out.text = payload != nullptr ? payload->str() : std::string();
             value_out.action_kind = kind->str();
             deliver_glasses(std::move(value_out));
+        } else if (message.type == "nav_choose") {
+            // The wearer picked an alternative (or dismissed the list): the
+            // running phone_maps session decides what to do with it.
+            if (maps == nullptr) {
+                return;
+            }
+            link::NavChooseMsg pick;
+            if (!link::read_nav_choose(value, pick)) {
+                return;
+            }
+            maps->choose(pick);
         } else if (message.type == "soc_status") {
             const link::json::Value* state = value.get("state");
             const link::json::Value* battery = value.get("battery");
@@ -699,9 +710,9 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
         if (service) {
             service->poll();
         }
-        // A started phone_maps route finishes here and pushes its frames.
+        // The phone_maps session advances here: fixes, turn cards, re-plans.
         if (maps != nullptr) {
-            maps->pump();
+            maps->pump(now_ms());
         }
         deliver_link_status();
     }
