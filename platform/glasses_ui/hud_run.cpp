@@ -22,7 +22,7 @@ Widget make(WidgetType type, int x, int y, int w, int h, Rgb c) {
 
 Widget label(int x, int y, int w, const std::string& s, int size, Rgb c, bool bold = false, std::uint8_t align = 1) {
     Widget t = make(WidgetType::text, x, y, w, 0, c);
-    t.text = s;
+    t.set_text(s);
     t.size = static_cast<std::uint8_t>(size);
     t.bold = bold;
     t.align = align;

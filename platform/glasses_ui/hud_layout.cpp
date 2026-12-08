@@ -72,7 +72,7 @@ public:
             else bx -= size_, bw += size_;
         }
         Widget t = base(WidgetType::text, bx, y + size_ * 98 / 100, bw, 0, c_);  // y: the first baseline
-        t.text = s_;
+        t.set_text(s_);
         t.size = static_cast<std::uint8_t>(size_);
         t.bold = bold_;
         t.max_lines = static_cast<std::uint8_t>(lines_);
@@ -336,7 +336,7 @@ Node ring(int percent, int d, int stroke, Rgb color, const std::string& center, 
     if (!center.empty()) {
         const int size = center_size > 0 ? center_size : d / 4;
         Widget t = base(WidgetType::text, 0, d / 2 + size * 36 / 100, d, 0, palette::text);
-        t.text = center;
+        t.set_text(center);
         t.size = static_cast<std::uint8_t>(size);
         t.bold = true;
         t.align = 1;
@@ -348,7 +348,7 @@ Node ring(int percent, int d, int stroke, Rgb color, const std::string& center, 
 Node badge(const std::string& s, int size, Rgb fill, Rgb fg) {
     const int h = size * 160 / 100, w = std::max(h, text_width(s, size) + size);
     Widget b = base(WidgetType::badge, 0, 0, w, h, fill);
-    b.text = s;
+    b.set_text(s);
     b.size = static_cast<std::uint8_t>(size);
     b.bold = true;
     b.aux_color = fg;
@@ -357,7 +357,7 @@ Node badge(const std::string& s, int size, Rgb fill, Rgb fg) {
 
 Node sparkline(const std::vector<int>& values, int w, int h, Rgb color) {
     Widget s = base(WidgetType::sparkline, 0, 0, w, h, color);
-    for (int v : values) s.points.push_back(static_cast<std::int16_t>(std::clamp(v, 0, 1000)));
+    for (int v : values) s.push_point(static_cast<std::int16_t>(std::clamp(v, 0, 1000)));
     s.stroke = 3;
     return std::make_shared<FixedNode>(std::vector<Widget>{s}, w, h);
 }
@@ -370,9 +370,14 @@ Node arrow(Turn turn, int size, Rgb color) {
 
 Node image(std::shared_ptr<const std::vector<std::uint8_t>> rgb, int pw, int ph, int w, int h) {
     Widget i = base(WidgetType::image, 0, 0, w, h, palette::text);
-    i.pixels = std::move(rgb);
-    i.pw = static_cast<std::int16_t>(pw);
-    i.ph = static_cast<std::int16_t>(ph);
+    // Bounded (docs/ui-boundaries.md): the buffer is borrowed, and an image
+    // larger than kWidgetImageCap bytes is not drawn (the node still lays out,
+    // so the rest of the screen is unaffected).
+    if (rgb && static_cast<std::size_t>(pw) * ph * 3 <= kWidgetImageCap) {
+        i.pixels = std::move(rgb);
+        i.pw = static_cast<std::int16_t>(pw);
+        i.ph = static_cast<std::int16_t>(ph);
+    }
     return std::make_shared<FixedNode>(std::vector<Widget>{i}, w, h);
 }
 

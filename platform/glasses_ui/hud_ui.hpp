@@ -28,6 +28,15 @@ namespace agent::glasses {
 constexpr int kHudWidth = 640;
 constexpr int kHudHeight = 400;
 
+// Bounded elements (docs/ui-boundaries.md): a widget's text, points and image
+// have compile-time caps, so a card's memory is budgetable on an MCU. The
+// display layer may still use dynamic containers -- these are the ceilings,
+// not a "no dynamic containers" rule (that one is the core's, see
+// docs/ui-boundaries.md). Overflow is clipped / thinned, never a failure.
+constexpr std::size_t kWidgetTextCap = 512;    // bytes of one widget's text
+constexpr std::size_t kWidgetPointsCap = 256;  // int16 values (line / sparkline)
+constexpr std::size_t kWidgetImageCap = 65536; // RGB bytes of one image widget
+
 struct Rgb {
     std::uint8_t r = 255, g = 255, b = 255;
 };
@@ -78,16 +87,32 @@ struct Widget {
     bool bold = false;
     std::uint8_t align = 0;   // text: 0 left, 1 center (of x..x+w), 2 right (x+w)
     std::uint8_t value = 0;   // bar / ring: percent; arrow: Turn; icon: Icon
+    // Bounded text: at most kWidgetTextCap bytes; set_text() clips on a UTF-8
+    // boundary (never mid-character) rather than failing. The renderer also
+    // clips / ellipsizes to the widget's width when it draws.
     std::string text;
     std::uint8_t radius = 0;     // rect / frame corners
     std::uint8_t stroke = 2;     // frame / ring / line / sparkline width
     std::uint8_t max_lines = 1;  // text: wrap up to this many lines
     std::uint8_t aux = 0;        // icon: level 0-100 (battery, signal)
     Rgb aux_color{0, 0, 0};      // badge text, ring track
-    std::vector<std::int16_t> points;  // line: x, y pairs; sparkline: values 0..1000
-    std::shared_ptr<const std::vector<std::uint8_t>> pixels;  // image: RGB, pw x ph
+    // Bounded point lists: line (x, y pairs) and sparkline (values 0..1000),
+    // at most kWidgetPointsCap values. push_point() drops the overflow (a
+    // polyline thins, it does not fail).
+    std::vector<std::int16_t> points;
+    // Bounded image: RGB pixels (pw x ph), at most kWidgetImageCap bytes. The
+    // buffer is borrowed (the producer owns it and keeps it alive as long as
+    // the widget), like the realtime channel's RealtimeMediaView -- media bytes
+    // are not copied into the widget.
+    std::shared_ptr<const std::vector<std::uint8_t>> pixels;
     std::int16_t pw = 0, ph = 0;
     Anim anim = Anim::none;
+
+    // Sets text, clipped to kWidgetTextCap bytes on a UTF-8 boundary.
+    void set_text(const std::string& s);
+    // Appends one point (a line's x, y or a sparkline's value); a list already
+    // at kWidgetPointsCap drops the new point.
+    void push_point(std::int16_t v);
 };
 
 // Bottom to top. caption: the scrolling answer / translation text (hud_caption.hpp).

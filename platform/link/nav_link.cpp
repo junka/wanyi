@@ -285,4 +285,18 @@ bool read_nav_fix(const json::Value& v, NavFixMsg& f) {
     return true;
 }
 
+bool decode_nav_frame(const std::string& frame, std::string& type, NavRoutesMsg& routes, NavRouteMsg& route,
+                      NavFixMsg& fix, NavGuideMsg& guide, std::string& error) {
+    json::Value v;
+    if (!json::parse(frame, v, error)) return false;
+    const json::Value* t = v.get("type");
+    if (t == nullptr || t->kind != json::Value::Kind::string) return false;
+    type = t->str();
+    if (type == "nav_routes") return read_nav_routes(v, routes);
+    if (type == "nav_route") return read_nav_route(v, route);
+    if (type == "nav_fix") return read_nav_fix(v, fix);
+    if (type == "nav_guide") return read_nav_guide(v, guide);
+    return false;
+}
+
 }  // namespace agent::link

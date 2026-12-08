@@ -83,18 +83,7 @@ bool read_workout(const json::Value& v, WorkoutMsg& m) {
     return m.seconds >= 0 && m.meters >= 0;
 }
 
-std::string pace_text(int s) {
-    if (s <= 0 || s >= 60 * 30) return "--'--\"";
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%d'%02d\"", s / 60, s % 60);
-    return buf;
-}
-
-std::string speed_text(int s) {
-    if (s <= 0 || s >= 60 * 30) return "--";
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%.1f", 3600.0 / s);
-    return buf;
-}
+// pace_text / speed_text are inline in workout_link.hpp (pure formatting, used
+// by the UI library without this translation unit).
 
 }  // namespace agent::link

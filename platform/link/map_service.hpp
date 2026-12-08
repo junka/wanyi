@@ -251,6 +251,14 @@ public:
     bool choosing() const { return state_ == SessionState::choosing; }
     // True while a plan request is in flight with the provider.
     bool planning() const { return state_ == SessionState::planning; }
+    // The route being followed (empty when idle): the origin, line and steps
+    // as the glasses got them. For a phone-side driver that must follow the
+    // same geometry (the simulator's GPS stand-in), so it walks the line the
+    // session maps fixes onto.
+    const NavRouteMsg& route() const { return route_; }
+    // The datum of route(): true when it came from AMap (GCJ-02). A fix is
+    // converted to this before map-matching (the same flag the session uses).
+    bool route_gcj02() const { return gcj02_; }
 
 private:
     enum class SessionState : std::uint8_t { idle, planning, choosing, running };

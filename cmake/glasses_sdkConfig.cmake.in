@@ -1,0 +1,24 @@
+@PACKAGE_INIT@
+
+# The glasses app SDK (docs/glasses-sim.md §4b): the public headers and
+# glasses_sdk::glasses_ui, so a third party can build an app plugin (.so) that
+# the glasses simulator (or the firmware's app host) dlopen's.
+#
+#   find_package(glasses_sdk REQUIRED)
+#   add_library(my_app SHARED my_app.cpp)
+#   target_link_libraries(my_app PRIVATE glasses_sdk::sdk)
+#
+# glasses_sdk::sdk is an interface target: it carries the staged include
+# directory and links glasses_sdk::glasses_ui (the UI library the plugin's UI
+# calls resolve against at load).
+
+include("${CMAKE_CURRENT_LIST_DIR}/glasses_sdkTargets.cmake")
+
+if(NOT TARGET glasses_sdk::sdk)
+    add_library(glasses_sdk::sdk INTERFACE IMPORTED)
+    set_target_properties(glasses_sdk::sdk PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@"
+        INTERFACE_LINK_LIBRARIES "glasses_sdk::glasses_ui")
+endif()
+
+check_required_components(glasses_sdk)

@@ -62,6 +62,7 @@
 - **自适应的推送节奏**：`fix_interval_ms(速度)` 按约每 6 米一发，夹在 1–15 秒之间——走得快就勤，停下就是 15 秒的心跳。
 - **重新规划**：连续 `kOffRouteFixes`（3）次偏离超过 `kOffRouteM`（40 米）就从当前定位重新规划，新的 `nav_route` 推给眼镜。
 - **平台适配**：`IMapProvider` 由平台实现，和 `phone_lookup` 一样不进核心。iOS 在 `ios/AgentBridge/AGTPhoneMaps.{h,mm}`（AMap 用 `AMapSearchKit`，`__has_include` 有才启用；Google 走 Directions web 服务，`NSURLSession` 异步查），键在设置 → AI 眼镜 → 地图里填，存钥匙串；Android 是 `PhoneMapsProvider` 接口（Kotlin 侧包 `com.amap.api` / GMS）+ `AgentEngine.setPhoneMaps()`。两边的 SDK 路线解码（steps / polyline 到 `NavStepMsg`、多条备选）还没补，接入前 provider 会返回“不可用”，见 [hud-ui.md](hud-ui.md) 的局限。
+- **宿主机与模拟器里的 mock**：`platform/link/mock_map.{hpp,cpp}` 提供一个确定性的 `IMapProvider`——按 kind 决定基准（amap 返回 GCJ-02，google 返回 WGS-84，和真 SDK 一致），规划一条固定的网格路线（200 m 北、300 m 东、最后一段），能返回多条备选、可设延迟（`set_latency`，用来测异步）。配套的 `RouteWalker` 是一个跟着路线走的确定性 GPS：`fix()` 返回 WGS-84 的位置和朝向（手机 GPS 的基准），会话再按路线的基准转换，所以坐标转换这条路径被真实地走过。两者都是像 `realtime_loopback.hpp` 那样的**验证适配器**，不是产品路径：它不进 `agent_link`（手机端的 port 库链接的就是这个），只在 demo/测试开启时编成独立的 `agent_link_mock`。
 
 ## 3. 权限与隐私
 
@@ -114,6 +115,8 @@ iPhone 14（iOS 18.6.2）实测：
 ## 6. 模拟器
 
 `--phone-sim` 的 JSON 可以带 `calendar`、`reminders`、`contacts`（格式见 `sim/glasses/phone_sim.hpp`，示例在 `sim/configs/phone_day.json`）。仿真手机的 `PhoneContextEngine` 会把 `phone_lookup` 提供给模型，用 `--cloud` 接一个能调工具的模型就能看到完整流程。本地的 InternVL 1B 不会调工具，会直接编答案，所以不能用它验证这条路径。
+
+地图在模拟器里也走真实会话：`sim/glasses/phone_maps_sim.{hpp,cpp}` 是 `PhoneMapSession`——一个真实的 `PhoneMapsTool` 跑在进程内，`IMapProvider` 是 `mock_map` 的 mock（`RouteWalker` 当 GPS），会话推的每帧 JSON 都由模拟器解析后交给和链路相同的入口（`GlassesSimulator::remote_nav_message` → `link::decode_nav_frame`，链路收到的手机帧也走这同一个解码器），所以眼镜这条路和真手机完全一样。默认开启（`--no-phone-maps` 关闭）；说“导航到 X”就会规划、上备选、等选路、推 fix、重新规划、到达。会话整条生命周期在宿主机上用 mock 完整跑通（`tests/link_tests.cpp` 的 `test_mock_map`），界面一侧见 `tests/glasses_sim_tests.cpp` 的 `test_phone_maps_flow`。
 
 ## 7. 权限与场景价值的取舍
 

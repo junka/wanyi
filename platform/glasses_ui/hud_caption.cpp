@@ -130,7 +130,7 @@ HudCard caption_card(const CaptionStream& st, SimTime now, int bottom_y) {
     c.widgets.push_back(make(WidgetType::rect, 20, y, 6, h, s.accent));
     if (!s.title.empty()) {
         Widget t = make(WidgetType::text, 40, y + 28, 0, 0, s.accent);
-        t.text = s.title;
+        t.set_text(s.title);
         t.size = 16;
         t.bold = true;
         c.widgets.push_back(t);
@@ -140,7 +140,7 @@ HudCard caption_card(const CaptionStream& st, SimTime now, int bottom_y) {
         // The newest line full bright, older ones a little dimmer, all fading at the end.
         const float age_dim = 1.0f - 0.12f * static_cast<float>(lines.size() - 1 - i);
         Widget t = make(WidgetType::text, 40, by, kHudWidth - 80, 0, faded(palette::text, age_dim * st.alpha(lines[i], now)));
-        t.text = lines[i].text;
+        t.set_text(lines[i].text);
         t.size = static_cast<std::uint8_t>(s.size);
         c.widgets.push_back(t);
         by += lh;
@@ -170,8 +170,10 @@ void anchored_widgets(const CaptionStream& st, SimTime now, float ux, float uy, 
     leader.stroke = 2;
     const int lx = std::clamp(static_cast<int>(tx), bx + 16, bx + w - 16);
     const int ly = below ? by : by + h;
-    leader.points = {static_cast<std::int16_t>(lx), static_cast<std::int16_t>(ly), static_cast<std::int16_t>(tx),
-                     static_cast<std::int16_t>(ty)};
+    leader.push_point(static_cast<std::int16_t>(lx));
+    leader.push_point(static_cast<std::int16_t>(ly));
+    leader.push_point(static_cast<std::int16_t>(tx));
+    leader.push_point(static_cast<std::int16_t>(ty));
     out.push_back(leader);
     if (inside) {
         Widget mark = make(WidgetType::ring, static_cast<int>(tx) - 10, static_cast<int>(ty) - 10, 20, 20, s.accent);
@@ -184,9 +186,12 @@ void anchored_widgets(const CaptionStream& st, SimTime now, float ux, float uy, 
         const float nx = dx / len, ny = dy / len, px = -ny, py = nx;
         Widget head = make(WidgetType::line, 0, 0, 0, 0, s.accent);
         head.stroke = 4;
-        head.points = {static_cast<std::int16_t>(tx - nx * 12 + px * 10), static_cast<std::int16_t>(ty - ny * 12 + py * 10),
-                       static_cast<std::int16_t>(tx), static_cast<std::int16_t>(ty),
-                       static_cast<std::int16_t>(tx - nx * 12 - px * 10), static_cast<std::int16_t>(ty - ny * 12 - py * 10)};
+        head.push_point(static_cast<std::int16_t>(tx - nx * 12 + px * 10));
+        head.push_point(static_cast<std::int16_t>(ty - ny * 12 + py * 10));
+        head.push_point(static_cast<std::int16_t>(tx));
+        head.push_point(static_cast<std::int16_t>(ty));
+        head.push_point(static_cast<std::int16_t>(tx - nx * 12 - px * 10));
+        head.push_point(static_cast<std::int16_t>(ty - ny * 12 - py * 10));
         out.push_back(head);
     }
     Widget bg = make(WidgetType::rect, bx, by, w, h, Rgb{16, 20, 28});
@@ -197,14 +202,14 @@ void anchored_widgets(const CaptionStream& st, SimTime now, float ux, float uy, 
     border.stroke = 2;
     out.push_back(border);
     Widget title = make(WidgetType::text, bx + 16, by + 26, 0, 0, s.accent);
-    title.text = s.title;
+    title.set_text(s.title);
     title.size = 15;
     title.bold = true;
     out.push_back(title);
     int y = by + 26 + 8 + s.size;
     for (const auto& l : lines) {
         Widget t = make(WidgetType::text, bx + 16, y, w - 32, 0, faded(palette::text, st.alpha(l, now)));
-        t.text = l.text;
+        t.set_text(l.text);
         t.size = static_cast<std::uint8_t>(s.size);
         out.push_back(t);
         y += lh;

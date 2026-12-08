@@ -16,7 +16,7 @@
 #pragma GCC diagnostic ignored "-Wpedantic"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #endif
-#include "../third_party/stb/stb_truetype.h"
+#include "sim/third_party/stb/stb_truetype.h"
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
@@ -26,6 +26,8 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <memory>
 
 namespace agent::glasses {
 namespace {
@@ -408,7 +410,7 @@ void draw_icon(Framebuffer& fb, const Widget& w, int ox, int oy) {
 
 }  // namespace
 
-struct HudRasterizer::Impl {
+struct StbRasterizer::Impl {
     std::vector<std::unique_ptr<Font>> fonts;  // [0] CJK, then fallbacks
     std::map<std::uint64_t, Glyph> cache;
 
@@ -525,10 +527,10 @@ struct HudRasterizer::Impl {
     }
 };
 
-HudRasterizer::HudRasterizer() : impl_(std::make_unique<Impl>()) {}
-HudRasterizer::~HudRasterizer() = default;
+StbRasterizer::StbRasterizer() : impl_(std::make_unique<Impl>()) {}
+StbRasterizer::~StbRasterizer() = default;
 
-bool HudRasterizer::load_fonts(const std::string& font, std::string& error) {
+bool StbRasterizer::load_fonts(const std::string& font, std::string& error) {
     impl_->fonts.clear();
     impl_->cache.clear();
     std::vector<std::string> candidates;
@@ -552,9 +554,9 @@ bool HudRasterizer::load_fonts(const std::string& font, std::string& error) {
     return true;
 }
 
-bool HudRasterizer::has_font() const { return !impl_->fonts.empty(); }
+bool StbRasterizer::has_font() const { return !impl_->fonts.empty(); }
 
-void HudRasterizer::render(const std::vector<Widget>& widgets, Framebuffer& fb, int ox, int oy) {
+void StbRasterizer::render(const std::vector<Widget>& widgets, Framebuffer& fb, int ox, int oy) {
     fb.clear();
     for (const Widget& w : widgets) {
         const int x = ox + w.x, y = oy + w.y;
@@ -625,5 +627,9 @@ void HudRasterizer::render(const std::vector<Widget>& widgets, Framebuffer& fb, 
         }
     }
 }
+
+// The host renderer, behind the interface (hud_raster.hpp). A port that wants a
+// different renderer (LVGL on an MCU) returns its own IRasterizer here instead.
+std::unique_ptr<IRasterizer> make_rasterizer() { return std::make_unique<StbRasterizer>(); }
 
 }  // namespace agent::glasses

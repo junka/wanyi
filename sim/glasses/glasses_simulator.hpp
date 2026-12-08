@@ -22,6 +22,7 @@
 #include "mcu_node.hpp"
 #include "models.hpp"
 #include "navigation_replay.hpp"
+#include "phone_maps_sim.hpp"
 #include "power.hpp"
 #include "scenario.hpp"
 #include "sensors.hpp"
@@ -229,7 +230,15 @@ public:
     // Replace the projector's driver (microled_panel.hpp), e.g. another
     // part from --panel FILE.json; the MCU renders to the new spec's size.
     void set_panel(std::unique_ptr<IPanel> panel);
-    const HudRasterizer& rasterizer() const { return raster_; }
+    // The renderer that draws the widgets into the panel's frame
+    // (hud_raster.hpp). The host runs StbRasterizer (stb_truetype); a port
+    // swaps in its own IRasterizer (LVGL on an MCU) with set_rasterizer()
+    // before start() -- the templates, layout and widget semantics are
+    // untouched. Null-safe: the simulator owns one by default.
+    const IRasterizer& rasterizer() const { return *raster_; }
+    // Replace the renderer (a port's IRasterizer). Takes ownership; the new
+    // renderer is loaded with the configured font. Call before start().
+    void set_rasterizer(std::unique_ptr<IRasterizer> rasterizer);
     // The panel's pixels as a frame (shared; a new one after each change).
     const FramePtr& panel_frame() const { return panel_shot_; }
     bool phone_in_range() const { return phone_->in_range(); }
@@ -300,12 +309,14 @@ private:
     // The watch face shows for a while after the last interaction or card,
     // then the screen goes black (the emissive panel turns off).
     SimTime last_ui_ = 0;
-    // The phone during navigation: where the wearer really is (its GPS) and
-    // a fix to the glasses every few seconds.
-    void phone_nav();
-    bool phone_nav_on_ = false;
-    double phone_walked_m_ = 0;
-    SimTime next_fix_ = 0, phone_nav_at_ = 0;
+    // The phone's maps session (a real PhoneMapsTool over the mock provider):
+    // the product path, in-process. When it is on, "导航到 X" delegates to it
+    // -- it plans, offers alternatives, and pushes the link's own frames, which
+    // remote_nav_message() decodes exactly as a linked phone's would be. This
+    // replaces the old fabricated phone_nav() driver.
+    void phone_maps_tick();
+    void on_route_choice(const link::NavChooseMsg& pick);
+    std::unique_ptr<PhoneMapSession> phone_maps_;
     // A session's navigation: apply events as the clock passes them.
     void replay_navigation();
     NavigationReplay nav_replay_;
@@ -320,27 +331,27 @@ public:
     // "workout"), its workout frames come back through remote_workout.
     void set_workout_remote(std::function<bool(const std::string&)> send) { workout_remote_ = std::move(send); }
     void remote_workout(const link::WorkoutMsg& msg) { mcu_->workout(msg); }
-    // Turn-by-turn from the phone's own maps app (link nav_guide frames).
-    void remote_nav_guide(const link::NavGuideMsg& guide) { mcu_->nav_guide(guide); }
-    // A position fix from the phone (link nav_fix): the phones' GPS snaps the
-    // dead-reckoned progress to it.
-    void remote_nav_fix(const link::NavFixMsg& fix) { mcu_->nav_fix(MapPoint{fix.at.x, fix.at.y}); }
-    // The phone's route alternatives (link nav_routes): the wearer picks one on
-    // the glasses, and the pick goes back as a nav_choose frame.
-    void remote_nav_routes(const link::NavRoutesMsg& routes) { mcu_->nav_routes(routes); }
+    // One navigation frame from the phone (link nav_routes / nav_route /
+    // nav_fix / nav_guide), decoded through link::decode_nav_frame -- the one
+    // decoder the in-process phone_maps session delivers its frames through
+    // too, so a linked phone and the simulated one cannot drift. nav_routes
+    // opens the chooser (the wearer's pick goes back as a nav_choose frame);
+    // nav_route starts the route; nav_fix snaps the dead-reckoned progress;
+    // nav_guide is turn-by-turn from another maps app.
+    void remote_nav_message(const std::string& frame);
+    // A sender for the wearer's route pick (a linked phone's nav_choose frame).
+    // The in-process maps session (enable_phone_maps) is fed the pick too, so a
+    // run may have either or both.
     void set_nav_choose_remote(std::function<bool(const link::NavChooseMsg&)> send) {
         nav_choose_remote_ = std::move(send);
-        // The MCU reports the wearer's pick (or a cancel) through this.
-        mcu_->set_route_choice([this](const link::NavChooseMsg& pick) {
-            if (nav_choose_remote_) nav_choose_remote_(pick);
-        });
-    }
-    // The phone's chosen route, start_nav's path (link nav_route after a pick).
-    void remote_nav_route(const link::NavRouteMsg& route) {
-        mcu_->start_nav(route_from_msg(route));
-        if (log_) log_(now_, "导航", "开始导航到 " + route.dest + "（手机选定）");
     }
     bool choosing_route() const { return mcu_->choosing_route(); }
+    // Turn the simulated phone's maps on: a real PhoneMapsTool over the mock
+    // provider runs in-process, and "导航到 X" delegates to it. The frames it
+    // pushes are the link's JSON, decoded through the same path a linked
+    // phone's frames take (remote_nav_message). Idempotent.
+    void enable_phone_maps(PhoneMapSession::Config config = {});
+    bool phone_maps_on() const { return phone_maps_ != nullptr; }
 private:
     std::function<bool(const std::string&)> workout_remote_;
     std::function<bool(const link::NavChooseMsg&)> nav_choose_remote_;
@@ -354,9 +365,9 @@ private:
     int hr_fixed_ = 0;           // scenario override (bpm), 0: the model
     SimTime hr_lost_at_ = 0;     // the strap's signal lost since (0: fine)
     link::RunBackdrop run_view_pref_ = link::RunBackdrop::map;  // the phone's setting
-    // The panel and the frame the MCU renders for it.
+    // The panel, the renderer that draws for it, and the frame they share.
     void refresh_panel();
-    HudRasterizer raster_;
+    std::unique_ptr<IRasterizer> raster_;
     std::unique_ptr<IPanel> panel_;
     Framebuffer frame_{640, 480};
     std::uint32_t drawn_version_ = ~0u;

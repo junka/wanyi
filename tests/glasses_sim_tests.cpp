@@ -20,6 +20,7 @@
 #include "navigation_replay.hpp"
 #include "ocr.hpp"
 #include "person_detector.hpp"
+#include "plugin_loader.hpp"
 #include "sample_apps.hpp"
 #include "scene_taxonomy.hpp"
 #include "sensors.hpp"
@@ -38,11 +39,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
+#include <fstream>
 #include <iostream>
 #include <thread>
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -1499,7 +1503,7 @@ bool test_microled_panel() {
     panel.present(f, 40);
     ok = expect(!panel.on() && panel.trace().back() == "0x28", "black again: display off") && ok;
 
-    HudRasterizer raster;
+    StbRasterizer raster;
     std::string error;
     if (raster.load_fonts("", error)) {
         Framebuffer t(640, 480);
@@ -1525,6 +1529,52 @@ bool test_microled_panel() {
     pay.what = "微信收款码";
     screen.set(HudLayer::alert, pay_card(pay), 0);
     ok = expect(screen.visible().size() == 1, "a payment card owns the whole screen") && ok;
+    return ok;
+}
+
+// The renderer is an interface (hud_raster.hpp): the host runs StbRasterizer,
+// and a port swaps in its own IRasterizer with set_rasterizer() before start().
+// This checks the seam exists and works -- a fake renderer (what an LVGL port
+// would be) is accepted, loaded with the configured font, and used to draw.
+bool test_rasterizer_interface() {
+    // A minimal IRasterizer: records that it was asked to load fonts and render,
+    // and fills the frame with a known colour so the test can see it drew.
+    struct FakeRasterizer final : IRasterizer {
+        int load_fonts_calls = 0;
+        int render_calls = 0;
+        bool has_font() const override { return true; }
+        bool load_fonts(const std::string&, std::string&) override {
+            ++load_fonts_calls;
+            return true;
+        }
+        void render(const std::vector<Widget>&, Framebuffer& fb, int, int) override {
+            ++render_calls;
+            fb.clear();
+            // Paint one pixel so the test can tell this renderer drew.
+            if (!fb.rgb.empty()) {
+                fb.rgb[0] = 0xFF;
+                fb.rgb[1] = 0x00;
+                fb.rgb[2] = 0xFF;
+            }
+        }
+    };
+
+    bool ok = true;
+    // make_rasterizer() builds the host renderer behind the interface.
+    std::unique_ptr<IRasterizer> host = make_rasterizer();
+    ok = expect(host != nullptr, "make_rasterizer builds a renderer") && ok;
+
+    // The simulator accepts a swapped-in renderer and uses it.
+    SensorRig rig;
+    auto fake = std::make_unique<FakeRasterizer>();
+    FakeRasterizer* fake_ptr = fake.get();
+    rig.sim->set_rasterizer(std::move(fake));
+    ok = expect(&rig.sim->rasterizer() == fake_ptr, "set_rasterizer installs the port's renderer") && ok;
+    // A card on screen makes the simulator render; the fake renderer is called.
+    rig.sim->run_until(500);
+    rig.play("+1s end\n");
+    rig.sim->run_until(2500);
+    ok = expect(fake_ptr->render_calls > 0, "the swapped-in renderer draws the screen") && ok;
     return ok;
 }
 
@@ -1558,8 +1608,33 @@ bool test_hud_components() {
                     types.count(WidgetType::sparkline) && types.count(WidgetType::text),
                 "ring, badge, button and sparkline expand to primitives") && ok;
 
+    // Bounded elements (docs/ui-boundaries.md): a widget's text and points have
+    // compile-time caps; overflow is clipped / dropped, never a failure.
+    {
+        Widget t;
+        const std::string long_text(kWidgetTextCap + 200, 'x');  // over the cap
+        t.set_text(long_text);
+        ok = expect(t.text.size() == kWidgetTextCap, "set_text clips text to kWidgetTextCap") && ok;
+        // A multi-byte character straddling the cap is dropped whole (no partial
+        // UTF-8 tail): 3-byte characters, and the cap (512) is not a multiple
+        // of 3, so the clip walks back to the last character boundary (510 =
+        // 170 whole characters). The clipped string is a whole number of
+        // characters (size % 3 == 0) and ends on a continuation byte -- the
+        // third byte of a complete character, not a dangling lead byte.
+        Widget t2;
+        std::string cjk;
+        for (int i = 0; i < 300; ++i) cjk += "字";  // 900 bytes of 3-byte chars
+        t2.set_text(cjk);
+        const unsigned char last = static_cast<unsigned char>(t2.text.back());
+        ok = expect(t2.text.size() == 510 && (t2.text.size() % 3) == 0 && (last & 0xC0) == 0x80,
+                    "set_text clips CJK on a character boundary (whole 3-byte chars)") && ok;
+        Widget p;
+        for (std::size_t i = 0; i < kWidgetPointsCap + 50; ++i) p.push_point(static_cast<std::int16_t>(i));
+        ok = expect(p.points.size() == kWidgetPointsCap, "push_point drops points past kWidgetPointsCap") && ok;
+    }
+
     // Every icon draws inside its box; both gallery pages render.
-    HudRasterizer raster;
+    StbRasterizer raster;
     std::string error;
     raster.load_fonts("", error);
     for (int k = 0; k < static_cast<int>(Icon::count); ++k) {
@@ -1638,14 +1713,25 @@ bool test_route_map() {
             break;
         }
     }
-    // Dead reckoning on the MCU, corrected by the phone's fixes.
+    // The phone runs the maps itself: a real phone_maps session (over the mock
+    // provider) plans, offers alternatives on the glasses, and drives the route
+    // with GPS fixes -- the product path, not a built-in route. The wearer picks
+    // from the chooser, then the MCU draws the map and corrects on the fixes.
     SensorRig rig;
-    rig.play("1s say 导航到星巴克\n+30s end\n");
-    rig.sim->run_until(25000);
+    rig.sim->enable_phone_maps();
+    rig.play("1s say 导航到星巴克\n+3s tap\n+40s end\n");
+    rig.sim->run_until(2500);
+    const HudCard* chooser = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(chooser != nullptr && chooser->name == "routes" && rig.sim->mcu().choosing_route(),
+                "phone_maps: the session offers alternatives on the glasses") && ok;
+    rig.sim->run_until(4000);
+    ok = expect(!rig.sim->mcu().choosing_route() && rig.sim->mcu().navigating(), "phone_maps: the pick starts it") && ok;
+    rig.sim->run_until(30000);
     const HudCard* nav = rig.sim->display().screen().card(HudLayer::app);
     bool has_map = false;
     for (const Widget& x : nav != nullptr ? nav->widgets : std::vector<Widget>{}) has_map = has_map || x.type == WidgetType::line;
-    ok = expect(has_map && rig.logged("手机定位校正"), "navigation shows the route map; phone fixes correct the MCU") && ok;
+    ok = expect(has_map && rig.sim->mcu().navigating() && rig.logged("手机定位校正"),
+                "phone_maps: the route map is drawn; the phone's fixes correct the MCU") && ok;
     return ok;
 }
 
@@ -1733,7 +1819,9 @@ bool test_hud_scenes() {
 }
 
 // Turn-by-turn from the phone's own maps app (nav_guide): the turn card
-// without a map, a pulse before the turn, arrival, and the end.
+// without a map, a pulse before the turn, arrival, and the end. The frames go
+// through remote_nav_message -- the one decoder a linked phone's frames and the
+// in-process phone_maps session's frames share (link::decode_nav_frame).
 bool test_nav_guide() {
     const auto has_text = [](const HudCard* c, const std::string& needle) {
         if (c == nullptr) return false;
@@ -1749,13 +1837,17 @@ bool test_nav_guide() {
         }
         return false;
     };
+    // A guide as the link's JSON frame, through the shared decoder.
+    const auto send_guide = [](GlassesSimulator& sim, const link::NavGuideMsg& g) {
+        sim.remote_nav_message(link::nav_guide_frame(g));
+    };
     SensorRig rig;
     rig.play("+60s end\n");
     rig.sim->run_until(1000);
     link::NavGuideMsg g;
     g.turn = "right", g.meters = 120, g.street = "河南中路", g.dest = "星巴克";
     g.remain_meters = 1320, g.remain_seconds = 540, g.source = "amap";
-    rig.sim->remote_nav_guide(g);
+    send_guide(*rig.sim, g);
     rig.sim->run_until(2500);
     const HudCard* app = rig.sim->display().screen().card(HudLayer::app);
     bool ok = expect(app != nullptr && app->name == "nav" && has_type(app, WidgetType::arrow) &&
@@ -1763,29 +1855,29 @@ bool test_nav_guide() {
                      "nav_guide: the turn card, no route map");
     const std::uint32_t pulses = rig.sim->mcu().haptics();
     g.meters = 25;
-    rig.sim->remote_nav_guide(g);
+    send_guide(*rig.sim, g);
     rig.sim->run_until(3500);
     ok = expect(rig.sim->mcu().haptics() == pulses + 1, "nav_guide: a pulse ~30 m before the turn") && ok;
-    rig.sim->remote_nav_guide(g);
+    send_guide(*rig.sim, g);
     rig.sim->run_until(4500);
     ok = expect(rig.sim->mcu().haptics() == pulses + 1, "nav_guide: one pulse per turn") && ok;
     // Unknown remaining distance: no "剩余" line.
     g.remain_meters = -1, g.remain_seconds = -1, g.meters = 300, g.street = "中山路", g.turn = "left";
-    rig.sim->remote_nav_guide(g);
+    send_guide(*rig.sim, g);
     rig.sim->run_until(5500);
     app = rig.sim->display().screen().card(HudLayer::app);
     ok = expect(has_text(app, "左转 · 中山路") && !has_text(app, "剩余"), "nav_guide: unknown parts left out") && ok;
     g.turn = "arrive";
-    rig.sim->remote_nav_guide(g);
+    send_guide(*rig.sim, g);
     rig.sim->run_until(6500);
     ok = expect(!rig.sim->mcu().guiding() && rig.logged("已到达 星巴克"), "nav_guide: arrival") && ok;
 
     // Ending clears the card.
     g.turn = "right", g.active = true;
-    rig.sim->remote_nav_guide(g);
+    send_guide(*rig.sim, g);
     rig.sim->run_until(7500);
     g.active = false;
-    rig.sim->remote_nav_guide(g);
+    send_guide(*rig.sim, g);
     rig.sim->run_until(8500);
     app = rig.sim->display().screen().card(HudLayer::app);
     ok = expect(!rig.sim->mcu().guiding() && (app == nullptr || app->name != "nav"), "nav_guide: active=false ends it") &&
@@ -1799,7 +1891,7 @@ bool test_nav_guide() {
     w.state = link::WorkoutState::start, w.pace_s = 300, w.view = link::RunBackdrop::map;
     run.sim->remote_workout(w);
     g.active = true, g.turn = "right", g.meters = 120, g.street = "河南中路";
-    run.sim->remote_nav_guide(g);
+    send_guide(*run.sim, g);
     run.sim->run_until(3000);
     app = run.sim->display().screen().card(HudLayer::app);
     ok = expect(app != nullptr && app->name == "run" && has_type(app, WidgetType::arrow) && has_text(app, "河南中路") &&
@@ -1810,6 +1902,135 @@ bool test_nav_guide() {
 
 // The route chooser: the phone offers several routes, the wearer swipes to
 // move and taps to pick; the pick goes back through the callback.
+// End to end through the product path: the phone's maps session (a real
+// PhoneMapsTool over the mock provider) plans, the glasses offer the
+// alternatives, the wearer picks, and the MCU draws the complete vector map
+// navigation card -- driven by the session's own frames, decoded exactly as a
+// linked phone's. No built-in route, no fabricated fixes.
+bool test_phone_maps_flow() {
+    SensorRig rig;
+    rig.sim->enable_phone_maps();
+    std::vector<link::NavChooseMsg> picks;
+    rig.sim->set_nav_choose_remote([&picks](const link::NavChooseMsg& pick) {
+        picks.push_back(pick);
+        return true;
+    });
+    rig.play("1s say 导航到星巴克\n+3s tap\n+30s say 结束导航\n+3s end\n");
+
+    // The voice command reaches the phone (the SoC wakes first) and it answers
+    // with its own line; the alternatives then land as a chooser with distances.
+    bool ok = true;
+    rig.sim->run_until(2500);
+    bool spoke_reply = false;
+    for (const std::string& line : rig.sim->speaker().spoken()) {
+        if (line.find("正在规划到星巴克的路线") != std::string::npos) spoke_reply = true;
+    }
+    ok = expect(spoke_reply, "phone_maps: the phone plans on a voice command") && ok;
+    const HudCard* chooser = rig.sim->display().screen().card(HudLayer::app);
+    bool chooser_ok = chooser != nullptr && chooser->name == "routes";
+    int option_rows = 0;
+    for (const Widget& w : chooser != nullptr ? chooser->widgets : std::vector<Widget>{}) {
+        if (w.type == WidgetType::text && w.text.find("米") != std::string::npos) ++option_rows;
+    }
+    ok = expect(chooser_ok && rig.sim->mcu().choosing_route() && option_rows >= 2,
+                "phone_maps: the session offers alternatives with distances") && ok;
+
+    // The tap picks a route: the chooser closes and navigation starts.
+    rig.sim->run_until(4500);
+    ok = expect(!rig.sim->mcu().choosing_route() && picks.size() == 1 && rig.sim->mcu().navigating(),
+                "phone_maps: the pick starts navigation") && ok;
+
+    // The MCU draws the complete map card: a route line (the vector map), the
+    // turn arrow, and the progress bar -- not the compact turn card.
+    rig.sim->run_until(20000);
+    const HudCard* nav = rig.sim->display().screen().card(HudLayer::app);
+    bool map_line = false, arrow = false, bar = false, dest_text = false;
+    for (const Widget& w : nav != nullptr ? nav->widgets : std::vector<Widget>{}) {
+        if (w.type == WidgetType::line && w.stroke >= 4) map_line = true;  // the route / traveled line
+        if (w.type == WidgetType::arrow) arrow = true;
+        if (w.type == WidgetType::bar) bar = true;
+        if (w.type == WidgetType::text && w.text.find("星巴克") != std::string::npos) dest_text = true;
+    }
+    ok = expect(nav != nullptr && nav->name == "nav" && map_line && arrow && bar && dest_text,
+                "phone_maps: the complete vector-map navigation card is drawn") && ok;
+    // The session's fixes correct the MCU's dead reckoning (the mark moves onto
+    // the phone's position along the line).
+    ok = expect(rig.logged("手机定位校正"), "phone_maps: the phone's fixes correct the MCU") && ok;
+
+    // Ending navigation tears the card down.
+    rig.sim->run_until(38000);
+    const HudCard* after = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(!rig.sim->mcu().navigating() && (after == nullptr || after->name != "nav"),
+                "phone_maps: 结束导航 ends the session and clears the card") && ok;
+    return ok;
+}
+
+// The app plugin loader (sim/glasses/plugin_loader.hpp): dlopen a plugin .so,
+// read its descriptor, register its SocApp, and run it. This is the SDK's
+// delivery path end to end -- a third party builds a .so against the SDK
+// (include/glasses/app.hpp), the host loads it, and the app's on_trigger fires.
+// The plugin is tests/test_plugin.cpp, built as a shared library next to this
+// test; the counters it exports prove it was created and ran. They live in the
+// .so, so the test reads them with dlsym from the loaded handle (LoadedPlugin
+// keeps it), not by linking.
+bool test_plugin_loader() {
+    // Find the plugin .so. The build puts it next to this executable, so look
+    // there first (works for any build dir: build-core, build-strict, build, ...),
+    // then fall back to the conventional build dirs.
+    std::vector<std::string> candidates;
+    {
+        // The directory of this running executable.
+        char path[4096];
+        const ssize_t n = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
+        if (n > 0) {
+            path[n] = '\0';
+            std::string exe(path);
+            const std::size_t slash = exe.find_last_of('/');
+            if (slash != std::string::npos) candidates.push_back(exe.substr(0, slash) + "/libtest_plugin.so");
+        }
+    }
+    candidates.push_back(std::string(AGENT_SOURCE_DIR) + "/build-core/libtest_plugin.so");
+    candidates.push_back(std::string(AGENT_SOURCE_DIR) + "/build/libtest_plugin.so");
+    std::string plugin;
+    for (const std::string& c : candidates) {
+        std::ifstream probe(c);
+        if (probe.good()) {
+            plugin = c;
+            break;
+        }
+    }
+    if (plugin.empty()) {
+        // Not built (e.g. a configuration without the test plugin): skip, not fail.
+        return true;
+    }
+
+    SensorRig rig;
+    std::vector<LoadedPlugin> loaded;
+    std::string error;
+    bool ok = load_plugin(plugin, *rig.sim, loaded, error);
+    ok = expect(ok && loaded.size() == 1 && loaded[0].name == "测试插件",
+                "plugin: the .so loads and its descriptor is read") && ok;
+    if (!ok || loaded.empty()) return ok;
+
+    // The plugin's counters, read from the loaded handle.
+    auto counter = [&loaded](const char* name) -> int {
+        if (loaded.empty() || loaded[0].handle == nullptr) return -1;
+        auto fn = reinterpret_cast<int (*)()>(::dlsym(loaded[0].handle, name));
+        return fn != nullptr ? fn() : -1;
+    };
+    const int created = counter("wanyi_test_hello_created");
+    const int triggered_before = counter("wanyi_test_hello_triggered");
+    ok = expect(created == 1, "plugin: the app was created once at load") && ok;
+
+    // A tap reaches the plugin's app (it wants TriggerReason::touch).
+    rig.play("1s tap\n+3s end\n");
+    rig.sim->run_until(6000);
+    ok = expect(counter("wanyi_test_hello_triggered") > triggered_before,
+                "plugin: the app's on_trigger runs on a tap") && ok;
+    ok = expect(rig.logged("测试插件已运行"), "plugin: the app showed through SocContext") && ok;
+    return ok;
+}
+
 bool test_nav_route_chooser() {
     const auto has_text = [](const HudCard* c, const std::string& needle) {
         if (c == nullptr) return false;
@@ -1831,7 +2052,7 @@ bool test_nav_route_chooser() {
     routes.dest = "星巴克";
     routes.options.push_back({420, 360, "南京东路"});
     routes.options.push_back({610, 300, "河南中路 · 九江路"});
-    rig.sim->remote_nav_routes(routes);
+    rig.sim->remote_nav_message(link::nav_routes_frame(routes));
     rig.sim->run_until(2000);
     const HudCard* app = rig.sim->display().screen().card(HudLayer::app);
     bool ok = expect(rig.sim->choosing_route() && app != nullptr && app->name == "routes" &&
@@ -1865,7 +2086,7 @@ bool test_nav_route_chooser() {
     link::NavRoutesMsg single;
     single.dest = "外婆家";
     single.options.push_back({300, 240, "南京东路"});
-    one.sim->remote_nav_routes(single);
+    one.sim->remote_nav_message(link::nav_routes_frame(single));
     one.sim->run_until(2000);
     ok = expect(!one.sim->choosing_route() && one_picks.empty(),
                 "nav_routes: a single option is not a chooser") && ok;
@@ -2752,12 +2973,15 @@ int main() {
     ok = test_phone_pushed_notices() && ok;
     ok = test_hud_apps() && ok;
     ok = test_microled_panel() && ok;
+    ok = test_rasterizer_interface() && ok;
     ok = test_hud_components() && ok;
     ok = test_route_map() && ok;
     ok = test_hud_scenes() && ok;
     ok = test_run_hud() && ok;
     ok = test_nav_guide() && ok;
     ok = test_nav_route_chooser() && ok;
+    ok = test_phone_maps_flow() && ok;
+    ok = test_plugin_loader() && ok;
     ok = test_ride_hud() && ok;
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;

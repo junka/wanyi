@@ -115,8 +115,20 @@ public:
         std::function<void(const NavRoute&)> start;
         std::function<void()> stop;
         std::function<bool()> active;
+        // The phone plans and drives navigation itself ("导航到 X"): the SoC
+        // delegates to the phone's maps session, which offers alternatives and
+        // pushes the frames the glasses decode. Empty: no phone maps, so the
+        // app falls back to a route the session already has (phone_route).
+        std::function<std::string(const std::string& dest, const std::string& mode)> maps_route;
+        // Ends navigation on the phone's maps session too ("结束导航"), so it
+        // stops pushing fixes and does not later report an arrival. Empty: none.
+        std::function<void()> maps_stop;
     };
     void set_nav_hooks(NavHooks hooks) { nav_ = std::move(hooks); }
+    // The current hooks, so a caller can add one field (the simulator wires
+    // the phone maps' maps_route after construction).
+    NavHooks& nav_hooks() { return nav_; }
+
     // Running: commands go to the phone's workout; the backdrop to the MCU.
     struct WorkoutHooks {
         std::function<bool(const std::string&)> command;
@@ -198,6 +210,7 @@ private:
     // The session's route to this destination, if a navigation replay has one
     // (only a route line and its steps; the MCU follows fixes from there).
     bool phone_route(const std::string& dest, NavRoute& out) const override;
+    std::string maps_route(const std::string& dest, const std::string& mode) override;
     void start_navigation(const NavRoute& route) override;
     void stop_navigation() override;
     bool navigating() const override;

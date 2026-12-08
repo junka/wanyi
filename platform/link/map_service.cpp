@@ -480,7 +480,7 @@ std::size_t PhoneMapsTool::pump(std::uint64_t now_ms) {
                     route_ = result.routes.front();
                     replanning_ = false;
                     along_m_ = 0;
-                                    off_route_count_ = 0;
+                    off_route_count_ = 0;
                     guide_leg_ = 0;
                     guide_bucket_ = -1;
                     if (sink_) {
@@ -534,12 +534,17 @@ std::size_t PhoneMapsTool::pump(std::uint64_t now_ms) {
     const PhoneFix fix = fix_ ? fix_() : PhoneFix{};
     const bool fix_due = now_ms >= next_fix_;
     float kmh = 0;
+    // The fix and the route share a datum: convert the phone's WGS-84 GPS fix to
+    // the route's datum (GCJ-02 for AMap) once, before anything uses it -- both
+    // the map-matched progress below and the frame pushed to the glasses. Mixing
+    // the two datums would put the glasses' position hundreds of metres off the
+    // line (the ~500 m trap map_service.hpp warns about).
+    double fix_lat = fix.lat, fix_lon = fix.lon;
+    if (fix.has_position && gcj02_) wgs84_to_gcj02(fix.lat, fix.lon, fix_lat, fix_lon);
+    const NavPoint at = fix.has_position
+                            ? to_local(fix_lat, fix_lon, route_.origin_lat, route_.origin_lon)
+                            : NavPoint{};
     if (fix.has_position && fix_due) {
-        // The fix and the route share a datum: convert a WGS-84 GPS fix to
-        // GCJ-02 when the route is AMap's, then into local metres.
-        double lat = fix.lat, lon = fix.lon;
-        if (gcj02_) wgs84_to_gcj02(fix.lat, fix.lon, lat, lon);
-        const NavPoint at = to_local(lat, lon, route_.origin_lat, route_.origin_lon);
         double off = 0;
         const double along = route_progress(route_, at, &off);
         along_m_ = along;
@@ -588,8 +593,10 @@ std::size_t PhoneMapsTool::pump(std::uint64_t now_ms) {
     }
     if (fix_due) {
         if (sink_) {
+            // The frame carries the fix in the route's datum (already converted
+            // above), so the glasses' mark lands on the line they drew.
             const NavFixMsg out = fix.has_position
-                                      ? fix_from_latlon(fix.lat, fix.lon, route_.origin_lat, route_.origin_lon,
+                                      ? fix_from_latlon(fix_lat, fix_lon, route_.origin_lat, route_.origin_lon,
                                                         fix.heading_deg, fix.speed_kmh)
                                       : NavFixMsg{};
             sink_(nav_fix_frame(out));

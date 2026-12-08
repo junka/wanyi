@@ -165,6 +165,17 @@ public:
         (void)out;
         return false;
     }
+    // Asks the phone to plan a route and drive the glasses itself: the phone's
+    // maps session (a product phone's phone_maps; the simulator's mock) offers
+    // alternatives (nav_routes), starts the chosen route (nav_route) and pushes
+    // position fixes (nav_fix) and turn guidance (nav_guide), which the glasses
+    // decode and draw. Returns the phone's short reply to speak ("正在规划到…"),
+    // or empty when no phone/maps is available. Async: the route arrives later.
+    virtual std::string maps_route(const std::string& dest, const std::string& mode = "walking") {
+        (void)dest;
+        (void)mode;
+        return {};
+    }
     virtual void start_navigation(const NavRoute& route) { (void)route; }
     virtual void stop_navigation() {}
     virtual bool navigating() const { return false; }

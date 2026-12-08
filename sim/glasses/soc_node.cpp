@@ -381,11 +381,22 @@ bool SocNode::phone_route(const std::string& dest, NavRoute& out) const {
     return false;
 }
 
+std::string SocNode::maps_route(const std::string& dest, const std::string& mode) {
+    // The phone plans and drives: the hook starts its session, which offers
+    // alternatives on the glasses and pushes the frames later. The reply is
+    // what the phone said, to speak. No hook: no phone maps.
+    if (!nav_.maps_route) return {};
+    return nav_.maps_route(dest, mode);
+}
+
 void SocNode::start_navigation(const NavRoute& route) {
     if (nav_.start) nav_.start(route);
 }
 
 void SocNode::stop_navigation() {
+    // Stop the MCU's guidance and, when a phone drives the maps, tell it to
+    // stop its session too (or it keeps pushing fixes and reports an arrival).
+    if (nav_.maps_stop) nav_.maps_stop();
     if (nav_.stop) nav_.stop();
 }
 

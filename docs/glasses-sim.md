@@ -287,6 +287,60 @@ sim.add_app(&app);
 
 新增感知类别时，在 `sim_types.hpp` 的 `Label` 和 `label_name()` 里加一项，场景脚本就能直接使用它。
 
+### 4b. 第三方应用插件（SDK）
+
+上面的应用是**编译进**模拟器/固件的。要让第三方独立开发应用，走**插件**：应用编译成一个 `.so`，宿主（模拟器，将来的固件应用宿主）`dlopen` 它、读描述符、注册它的 `SocApp`/`McuSkill`。
+
+**SDK 的头文件表面是无依赖的**（`docs/ui-boundaries.md`）：应用 API（`app_api.hpp`）、UI 库（`platform/glasses_ui/`）、链路消息类型、核心的值类型（`agent/types.hpp`）都只用标准库和彼此，不拉进 `agent_core` 的实现。UI 库 `glasses_ui` 是共享库（`.so`），插件链接它，和模拟器加载同一份。
+
+**写一个插件**（完整例子见 `examples/hello_app/`）：
+
+```cpp
+#include <glasses/app.hpp>          // 应用 API + UI 库 + 插件入口
+using namespace agent::glasses;
+
+class MyApp final : public SocApp {
+public:
+    const char* name() const override { return "我的应用"; }
+    bool wants(const Trigger& t) const override { return t.reason == TriggerReason::touch; }
+    void on_trigger(const Trigger&, const SceneResult*, SocContext& ctx) override {
+        // 用 UI 库画卡片（有界元素，见 docs/ui-boundaries.md）
+        ctx.show_card(HudLayer::app, my_card());
+    }
+};
+
+SocApp* create() { return new MyApp(); }
+void destroy(SocApp* a) { delete a; }
+WANYI_APP("我的应用", &create, &destroy, nullptr, nullptr)   // 导出 wanyi_app_descriptor()
+```
+
+`WANYI_APP` 宏定义宿主加载器找的唯一定符号 `wanyi_app_descriptor()`，它返回一个 C 结构（名字 + 创建/销毁函数）。ABI 版本不对的 `.so` 会被拒绝，不会误读。插件和宿主用同一工具链和 libstdc++（开发模型：在 Linux 上对着模拟器开发，同一个 `.so` 跑到眼镜上），所以跨 `dlopen` 边界传 `SocApp*` 是可靠的。
+
+**构建和运行**：
+
+```sh
+# 构建模拟器（含 glasses_ui 共享库），并安装 SDK（头文件 + libglasses_ui + CMake package）
+cmake -S . -B build && cmake --build build -j
+cmake --install build --prefix /opt/wanyi-sdk        # AGENT_INSTALL_SDK=ON 时
+
+# 构建一个插件：第三方用 find_package(glasses_sdk)
+cmake -S examples/hello_app -B build-hello -DCMAKE_PREFIX_PATH=/opt/wanyi-sdk
+cmake --build build-hello
+
+# 跑：--plugin 加载一个 .so，--plugin-dir 加载一个目录下所有 .so
+./build/wanyi_glasses_sim --session sim/sessions/hud_apps.tar \
+    --plugin build-hello/libhello_app.so --view --open
+```
+
+仓库内的例子默认走免安装路径（`-DWANYI_SDK_ROOT=<wanyi 构建目录>`，头文件取自源码树、
+链接构建目录里的 `libglasses_ui.so`），所以不装 SDK 也能构建；`find_package(glasses_sdk)`
+找到已安装的包时优先用它。SDK 的 CMake package 在 `lib/cmake/glasses_sdk/`，导出
+`glasses_sdk::sdk`（接口目标：staged 头文件目录 + 链接 `glasses_sdk::glasses_ui`）。
+
+加载器在 `sim/glasses/plugin_loader.{hpp,cpp}`：`load_plugin()` 加载单个 `.so`，`load_plugins_dir()` 加载目录下全部（按名排序，确定性）。回归测试在 `tests/glasses_sim_tests.cpp::test_plugin_loader`（插件是 `tests/test_plugin.cpp`，编成 `.so` 由测试 `dlopen`，验证整条链：SDK 头 → 插件 `.so` → 宿主加载 → 应用运行）。
+
+**边界**：插件模型目前只在模拟器上验证（开发 + 运行代理）。"跑到真眼镜上"= 用真 SoC 的工具链交叉编译同一份应用代码 + 固件侧的应用宿主做同样的 `dlopen` + 注册；仓库里还没有真眼镜的交叉编译目标（`docs/porting.md` §6）。
+
 ## 5. 场景脚本
 
 ```text

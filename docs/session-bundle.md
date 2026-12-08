@@ -103,7 +103,7 @@ session.tar
 - `fix`：手机 GPS 的位置修正，MCU 在两次修正之间自行推算。
 - `guide`：没有路线线、只有转弯提示（另一款地图 App 的播报转录）。
 
-会话里没有路线时，`导航到…` 退回模拟器自带的演示路线。
+包里有 `navigation.jsonl` 时，回放的 route/fix/guide 就是这次运行的手机；没有时，模拟器用进程内的真实 `phone_maps` 会话（mock provider + GPS 步行者，见 [phone-tools.md](phone-tools.md) 的模拟器一节）来规划和驱动导航——说“导航到 X”就走这套，不再有内置的演示路线。两者不同时驱动，避免两条“手机”互抢路线。
 
 ### 网络 `network.jsonl`
 

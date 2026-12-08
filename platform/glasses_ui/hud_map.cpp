@@ -70,8 +70,10 @@ void add_path(const std::vector<MapPoint>& pts, const Projector& proj, int x, in
         if (!clip(x0, y0, x1, y1, x + m, y + m, x + w - m, y + h - m)) continue;
         Widget l = make(WidgetType::line, 0, 0, 0, 0, c);
         l.stroke = static_cast<std::uint8_t>(stroke);
-        l.points = {static_cast<std::int16_t>(std::lround(x0)), static_cast<std::int16_t>(std::lround(y0)),
-                    static_cast<std::int16_t>(std::lround(x1)), static_cast<std::int16_t>(std::lround(y1))};
+        l.push_point(static_cast<std::int16_t>(std::lround(x0)));
+        l.push_point(static_cast<std::int16_t>(std::lround(y0)));
+        l.push_point(static_cast<std::int16_t>(std::lround(x1)));
+        l.push_point(static_cast<std::int16_t>(std::lround(y1)));
         out.push_back(std::move(l));
     }
 }
@@ -169,7 +171,7 @@ void map_widgets(const MapView& v, int x, int y, int w, int h, std::vector<Widge
         out.push_back(make(WidgetType::circle, static_cast<int>(sx) - 4, static_cast<int>(sy) - 4, 9, 9, palette::warn));
         Widget t = make(WidgetType::text, static_cast<int>(sx) + 8, static_cast<int>(sy) + 6,
                         std::max(0, x + w - 8 - (static_cast<int>(sx) + 8)), 0, palette::dim);
-        t.text = r.pois[k].first;
+        t.set_text(r.pois[k].first);
         t.size = 14;
         out.push_back(t);
     }
@@ -196,12 +198,17 @@ void map_widgets(const MapView& v, int x, int y, int w, int h, std::vector<Widge
     Widget bar = make(WidgetType::line, 0, 0, 0, 0, palette::dim);
     bar.stroke = 2;
     const int bx = x + 14, by = y + h - 14;
-    bar.points = {static_cast<std::int16_t>(bx), static_cast<std::int16_t>(by - 5), static_cast<std::int16_t>(bx),
-                  static_cast<std::int16_t>(by), static_cast<std::int16_t>(bx + px), static_cast<std::int16_t>(by),
-                  static_cast<std::int16_t>(bx + px), static_cast<std::int16_t>(by - 5)};
+    bar.push_point(static_cast<std::int16_t>(bx));
+    bar.push_point(static_cast<std::int16_t>(by - 5));
+    bar.push_point(static_cast<std::int16_t>(bx));
+    bar.push_point(static_cast<std::int16_t>(by));
+    bar.push_point(static_cast<std::int16_t>(bx + px));
+    bar.push_point(static_cast<std::int16_t>(by));
+    bar.push_point(static_cast<std::int16_t>(bx + px));
+    bar.push_point(static_cast<std::int16_t>(by - 5));
     out.push_back(bar);
     Widget label = make(WidgetType::text, bx + px + 6, by + 2, 0, 0, palette::dim);
-    label.text = meters >= 1000 ? std::to_string(meters / 1000) + " km" : std::to_string(meters) + " m";
+    label.set_text(meters >= 1000 ? std::to_string(meters / 1000) + " km" : std::to_string(meters) + " m");
     label.size = 14;
     out.push_back(label);
     // North: a small N where north points, near the top-right corner.
@@ -213,11 +220,13 @@ void map_widgets(const MapView& v, int x, int y, int w, int h, std::vector<Widge
     out.push_back(n_ring);
     Widget needle = make(WidgetType::line, 0, 0, 0, 0, palette::bad);
     needle.stroke = 3;
-    needle.points = {static_cast<std::int16_t>(ncx), static_cast<std::int16_t>(ncy),
-                     static_cast<std::int16_t>(ncx + nx * 11), static_cast<std::int16_t>(ncy - ny * 11)};
+    needle.push_point(static_cast<std::int16_t>(ncx));
+    needle.push_point(static_cast<std::int16_t>(ncy));
+    needle.push_point(static_cast<std::int16_t>(ncx + nx * 11));
+    needle.push_point(static_cast<std::int16_t>(ncy - ny * 11));
     out.push_back(needle);
     Widget n = make(WidgetType::text, ncx - 20, ncy + 30, 40, 0, palette::dim);
-    n.text = "N";
+    n.set_text("N");
     n.size = 12;
     n.align = 1;
     n.bold = true;

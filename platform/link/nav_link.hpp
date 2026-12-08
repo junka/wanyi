@@ -140,4 +140,16 @@ bool read_nav_guide(const claude::json::Value& frame, NavGuideMsg& guide);
 bool read_nav_routes(const claude::json::Value& frame, NavRoutesMsg& routes);
 bool read_nav_choose(const claude::json::Value& frame, NavChooseMsg& choose);
 
+// Decodes one frame a phone sent (nav_routes / nav_route / nav_fix / nav_guide)
+// into its message: type says which, the frame is parsed, and the matching
+// out-parameter is filled. The one decoder both ends of the glasses use: the
+// app dispatches a linked phone's frames through it, and the simulator's
+// in-process phone_maps session delivers its frames through it too, so the two
+// paths cannot drift. Returns false for a frame that is not one of those
+// types, or one of that type that fails to decode (error says why on a parse
+// failure). nav_choose is not here: the phone receives it (the wearer's pick),
+// the glasses send it (read_nav_choose decodes it).
+bool decode_nav_frame(const std::string& frame, std::string& type, NavRoutesMsg& routes,
+                      NavRouteMsg& route, NavFixMsg& fix, NavGuideMsg& guide, std::string& error);
+
 }  // namespace agent::link

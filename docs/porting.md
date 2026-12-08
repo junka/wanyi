@@ -5,6 +5,7 @@
 ## 1. 移植原则
 
 - **核心不感知 OS**：不在核心引入 JNI、Objective-C、POSIX、RTOS 头文件或平台 SDK。
+- **核心无动态容器，UI 有界元素**：核心值类型用 `FixedText`/`std::array`，超限失败返回；UI 图元允许动态容器但数量上限是编译期常量。两者边界、超限行为和移植时各层纪律见 [ui-boundaries.md](ui-boundaries.md)。
 - **能力按端注入**：某端没有本地 LLM、网络或系统工具时，对应可选依赖传 `nullptr`；调用到该能力时核心返回明确错误。
 - **主路径有界**：`tick()`、队列操作、存储操作和 `poll()` 不应长时间阻塞。慢操作交给 worker/RTOS 任务处理。
 - **内存预算先行**：统计对象静态大小、任务栈、线程/任务栈、DMA 与推理 arena；调低类型容量时同步更新测试和上下游协议。
@@ -131,6 +132,7 @@ ISR / DMA
 - 在 FreeRTOS/Zephyr 任务内单线程调用 `tick()`。给模型/网络能力传 `nullptr`，并保证规则、输出与必要 memory adapter 可用。
 - `RealtimePayload`/`RealtimeEvent` 只含元数据，媒体字节通过 `RealtimeMediaView` 非拥有视图或在 adapter 自有媒体池中传递，所以事件本身可安全放入有界队列。但 Linux loopback 仍静态预留上传/事件环形队列和媒体池（上传 4 槽 + 下行 8 槽 × 1 KiB）；小 SRAM MCU 不应实例化该 loopback 或把大媒体池放进核内，应由手机/网关承载实时媒体，MCU 只发送轻量传感器事件。若必须直连 MCU 媒体，应实现基于静态 DMA pool 的 `IRealtimeSession`，`borrow_media()` 返回 DMA 缓冲视图，并维持同样的背压、帧序号和取消语义。
 - 通过静态任务栈、静态队列和链接脚本控制内存。当前代码避免动态容器，但 C++ 虚接口、RTOS adapter、libc、启动代码及第三方库是否分配，仍需全链路审计。
+- 显示路径单独评估：核心无动态容器不约束 UI 图元（`Widget`/`HudCard` 是有界元素，数量上限编译期定死）。MCU 上渲染用 LVGL 一类库时，模板帧 → 图元的展开允许有界分配，但要审计字体、折线点位、像素缓冲的占用；是否把 `Widget` 也固定容量化见 [ui-boundaries.md](ui-boundaries.md) §5。
 - `FixedText` 是字节数组，不是 Unicode 字符容器；UTF-8 文本截断/长度需由边界层按字节容量校验，禁止在码点中间截断。
 - `noexcept` 不能替代无分配证明。用 map 文件、heap hook、链接符号检查和运行期分配监控确认目标固件没有非预期堆使用。
 - 评估 `uint32_t` 时间回绕、任务 ID 回绕、时钟单调性、掉电写入和 NVM 擦写寿命。

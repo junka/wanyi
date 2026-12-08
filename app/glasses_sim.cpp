@@ -45,6 +45,7 @@
 #include "vlm_prompts.hpp"
 #include "imu.hpp"
 #include "person_detector.hpp"
+#include "plugin_loader.hpp"
 #include "sample_apps.hpp"
 #include "app_network.hpp"
 #include "location_replay.hpp"
@@ -138,6 +139,10 @@ struct Options {
     // A simulated phone service in this process: its own endpoint answers the
     // SoC over the real link protocol (docs/session-bundle.md).
     bool phone_service = false;
+    // The simulated phone's maps: a real phone_maps session over the mock map
+    // provider runs in-process, so "导航到 X" plans and drives navigation the
+    // way a product phone does (no built-in route). On by default.
+    bool phone_maps = true;
     std::uint16_t port = link::kDefaultPort;
     std::string pair_code;
     bool mdns = true;
@@ -149,6 +154,10 @@ struct Options {
     bool prefer_phone = true;
     std::uint32_t seed = 1;
     bool apps = true;
+    // App plugins (.so) to load: a file (--plugin) or every .so in a directory
+    // (--plugin-dir). Loaded after the built-in sample apps, before start().
+    std::vector<std::string> plugins;
+    std::string plugin_dir;
     // Whether the matching flag was given, so a session's manifest only fills
     // what the command line did not say.
     bool width_set = false, mcu_fps_set = false, soc_fps_set = false;
@@ -213,6 +222,7 @@ bool parse(int argc, char** argv, Options& o) {
         }
         else if (a == "--phone") o.phone = true;
         else if (a == "--phone-service") o.phone_service = true;
+        else if (a == "--no-phone-maps") o.phone_maps = false;
         else if (a == "--port" && v) o.port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
         else if (a == "--pair-code" && v) o.pair_code = argv[++i];
         else if (a == "--no-mdns") o.mdns = false;
@@ -224,6 +234,8 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--prefer" && v) o.prefer_phone = std::string(argv[++i]) != "cloud";
         else if (a == "--seed" && v) o.seed = static_cast<std::uint32_t>(std::atoi(argv[++i]));
         else if (a == "--no-apps") o.apps = false;
+        else if (a == "--plugin" && v) o.plugins.emplace_back(argv[++i]);
+        else if (a == "--plugin-dir" && v) o.plugin_dir = argv[++i];
         else return false;
     }
     if (o.open_browser && o.view_port < 0) o.view_port = 8090;
@@ -422,9 +434,9 @@ int main(int argc, char** argv) {
                      " [--soc-vlm-max-tokens N] [--panel FILE.json]"
                      " [--phone-sim FILE.json] [--notify-rules FILE.json]"
                      " [--fast] [--speed N] [--until SEC] [--loop [N]] [--view [PORT]] [--open]"
-                     " [--phone | --phone-service] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
+                     " [--phone | --phone-service] [--no-phone-maps] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
                      " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL] [--cloud-max-tokens N]"
-                     " [--prefer phone|cloud] [--seed N] [--no-apps]\n"
+                     " [--prefer phone|cloud] [--seed N] [--no-apps] [--plugin FILE.so] [--plugin-dir DIR]\n"
                      " [--window] [--font FILE]\n"
                      "The simulation's data (video, IMU, sensors, location, navigation, network,\n"
                      "notifications, scenario) comes from the session bundle; see docs/session-bundle.md.\n"
@@ -655,35 +667,15 @@ int main(int argc, char** argv) {
                         }
                         sim_ptr->remote_workout(run);
                     }
-                } else if (message.type == "nav_routes" && sim_ptr != nullptr) {
-                    // The phone's alternatives for a destination (phone_maps):
-                    // shown as a chooser; the pick goes back as nav_choose.
-                    claude::json::Value v;
-                    link::NavRoutesMsg routes;
-                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_routes(v, routes)) {
-                        log(sim_ptr->now(), "手机→眼镜", "到 " + routes.dest + " 有 " +
-                                                      std::to_string(routes.options.size()) + " 条路线");
-                        sim_ptr->remote_nav_routes(routes);
-                    }
-                } else if (message.type == "nav_route" && sim_ptr != nullptr) {
-                    // The chosen route: start following it (the fixes follow).
-                    claude::json::Value v;
-                    link::NavRouteMsg route;
-                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_route(v, route)) {
-                        sim_ptr->remote_nav_route(route);
-                    }
-                } else if (message.type == "nav_fix" && sim_ptr != nullptr) {
-                    claude::json::Value v;
-                    link::NavFixMsg fix;
-                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_fix(v, fix)) {
-                        sim_ptr->remote_nav_fix(fix);
-                    }
-                } else if (message.type == "nav_guide" && sim_ptr != nullptr) {
-                    claude::json::Value v;
-                    link::NavGuideMsg guide;
-                    if (claude::json::parse(message.json, v, input_error) && link::read_nav_guide(v, guide)) {
-                        sim_ptr->remote_nav_guide(guide);
-                    }
+                } else if (message.type == "nav_routes" || message.type == "nav_route" ||
+                           message.type == "nav_fix" || message.type == "nav_guide") {
+                    // A phone's navigation frame (phone_maps): the alternatives,
+                    // the chosen route, a position fix, or a turn guide. All four
+                    // go through the one decoder (GlassesSimulator::remote_nav_message
+                    // -> link::decode_nav_frame) the in-process phone_maps session's
+                    // frames use too, so a linked phone and the simulated one cannot
+                    // drift.
+                    sim_ptr->remote_nav_message(message.json);
                 } else if (message.type == "notify_rules" && sim_ptr != nullptr) {
                     // The phone's notification settings, applied on the MCU.
                     claude::json::Value v;
@@ -1121,6 +1113,15 @@ int main(int argc, char** argv) {
     if (round > 0) log(0, "循环", "第 " + std::to_string(round + 1) + " 轮");
     auto sim = std::make_unique<GlassesSimulator>(config, backends, log, std::move(tiny), std::move(scene));
     sim_ptr = sim.get();
+    // The simulated phone's maps: a real phone_maps session over the mock
+    // provider, so "导航到 X" plans and drives navigation in-process. It is not
+    // used when a real iPhone (--phone) or an out-of-process phone service
+    // (--phone-service) provides the maps (they send nav frames over the link),
+    // nor when the session bundle carries its own recorded navigation (that
+    // bundle is the phone then, and two phones would fight over the route).
+    if (o.phone_maps && !o.phone && !o.phone_service && navigation_replay.events().empty()) {
+        sim->enable_phone_maps();
+    }
     if (endpoint) {
         // "开始跑步" said to the glasses: the connected phone records the run.
         link::LinkEndpoint* e = endpoint.get();
@@ -1296,6 +1297,22 @@ int main(int argc, char** argv) {
     SampleApps apps = SampleApps::create();
     if (o.apps) {
         apps.install(*sim);
+    }
+    // App plugins (.so): loaded after the built-in apps, before start(), so a
+    // plugin's SocApp / McuSkill join the same dispatch. A plugin that fails to
+    // load is reported and skipped; the rest still load.
+    std::vector<LoadedPlugin> plugins;
+    for (const std::string& so : o.plugins) {
+        std::string plugin_error;
+        if (!load_plugin(so, *sim, plugins, plugin_error)) {
+            log(0, "插件", plugin_error);
+        }
+    }
+    if (!o.plugin_dir.empty()) {
+        std::string plugin_error;
+        const std::size_t n = load_plugins_dir(o.plugin_dir, *sim, plugins, plugin_error);
+        log(0, "插件", "从 " + o.plugin_dir + " 载入 " + std::to_string(n) + " 个应用" +
+                           (plugin_error.empty() ? "" : "（" + plugin_error + "）"));
     }
     if (!sim->start(error)) {
         std::cerr << error << '\n';

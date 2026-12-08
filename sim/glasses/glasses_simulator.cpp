@@ -43,6 +43,7 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
       tiny_model_(config_.seed, config_.tiny_model),
       scene_model_(config_.scene_model_ms),
       local_llm_(config_.local_llm_ms),
+      raster_(make_rasterizer()),
       panel_(make_panel(config_.panel)) {
     custom_tiny_ = std::move(tiny);
     ITinyModel& model = custom_tiny_ ? *custom_tiny_ : static_cast<ITinyModel&>(tiny_model_);
@@ -85,9 +86,13 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     };
     captions.capture = [mcu](float x, float y) { return mcu->capture_anchor(x, y); };
     soc_->set_caption_hooks(std::move(captions));
+    // The wearer's route pick fans out to the phone's in-process maps session
+    // (when one is on) and to any remote sender (a linked phone). One handler
+    // owns the MCU callback so both can be live at once.
+    mcu_->set_route_choice([this](const link::NavChooseMsg& pick) { on_route_choice(pick); });
     // The micro-display: fonts for the MCU's renderer, and the panel's power-on.
     std::string font_error;
-    if (!raster_.load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
+    if (!raster_->load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
     panel_->init(0);
     power_.set(rail::kDisplay, panel_->power_mw(), 0);
     // The speaker bills an amplifier burst on the "amp" rail, created on
@@ -143,6 +148,16 @@ void GlassesSimulator::set_panel(std::unique_ptr<IPanel> panel) {
     panel_->init(now_);
     power_.set(rail::kDisplay, panel_->power_mw(), now_);
     drawn_version_ = ~0u;  // redraw into the new frame memory
+}
+
+// Swap the renderer (a port's IRasterizer, hud_raster.hpp). The new one is
+// loaded with the configured font, as the constructor does for the host's.
+void GlassesSimulator::set_rasterizer(std::unique_ptr<IRasterizer> rasterizer) {
+    if (!rasterizer) return;
+    raster_ = std::move(rasterizer);
+    std::string font_error;
+    if (!raster_->load_fonts(config_.font, font_error) && log_) log_(0, "显示屏", font_error);
+    drawn_version_ = ~0u;  // redraw with the new renderer
 }
 
 void GlassesSimulator::set_ipc_link(std::unique_ptr<IIpcLink> link) {
@@ -283,34 +298,81 @@ void GlassesSimulator::swipe(bool forward) {
     mcu_->on_sensor_event(e);
 }
 
-// The phone follows the walk with GPS (the IMU script's speed, or a steady
-// 4 km/h walker) and sends a position fix every 5 s; between fixes the MCU
-// dead-reckons from its own activity estimate.
-void GlassesSimulator::phone_nav() {
-    constexpr SimTime kFixMs = 5000;
-    const bool on = mcu_->navigating();
-    if (on && !phone_nav_on_) {
-        phone_walked_m_ = 0;
-        phone_nav_at_ = now_;
-        next_fix_ = now_ + kFixMs;
-    }
-    phone_nav_on_ = on;
-    if (!on) return;
+// The phone's maps session (a real PhoneMapsTool over the mock provider) runs
+// on the simulator's clock: it advances its GPS stand-in and pushes whatever is
+// due as the link's own frames, which remote_nav_message() decodes and hands to
+// the MCU. This is the product path (phone_maps on the phone), not a built-in
+// route: plan, alternatives, the pick, adaptive-cadence fixes, re-planning and
+// arrival all come from the session.
+void GlassesSimulator::phone_maps_tick() {
+    if (phone_maps_ == nullptr) return;
     const ImuSimulator* imu = this->imu();
-    float kmh = imu != nullptr ? imu->gps_speed(now_) : -1.0f;
-    if (kmh < 0) kmh = 4.0f;
-    phone_walked_m_ += kmh / 3.6 * static_cast<double>(now_ - phone_nav_at_) / 1000.0;
-    phone_nav_at_ = now_;
-    if (now_ < next_fix_) return;
-    next_fix_ = now_ + kFixMs;
-    // Over the link this is a nav_fix frame (nav_link.hpp) the SoC passes on.
-    mcu_->nav_fix(route_position(mcu_->nav_route(), phone_walked_m_));
+    const float kmh = imu != nullptr ? imu->gps_speed(now_) : -1.0f;
+    phone_maps_->tick(now_, kmh);
+}
+
+// The one navigation-frame entry point: decodes the frame (link::decode_nav_frame)
+// and applies it to the MCU. Both a linked phone's frames (the app dispatch) and
+// the simulated phone's frames (the phone_maps session's sink, below) come
+// through here, so the two paths cannot drift.
+void GlassesSimulator::remote_nav_message(const std::string& frame) {
+    link::NavRoutesMsg routes;
+    link::NavRouteMsg route;
+    link::NavFixMsg fix;
+    link::NavGuideMsg guide;
+    std::string type, error;
+    if (!link::decode_nav_frame(frame, type, routes, route, fix, guide, error)) return;
+    if (type == "nav_routes") {
+        if (log_) log_(now_, "手机→眼镜", "到 " + routes.dest + " 有 " + std::to_string(routes.options.size()) +
+                                               " 条路线");
+        mcu_->nav_routes(routes);
+    } else if (type == "nav_route") {
+        mcu_->start_nav(route_from_msg(route));
+        if (log_) log_(now_, "导航", "开始导航到 " + route.dest + "（手机选定）");
+    } else if (type == "nav_fix") {
+        mcu_->nav_fix(MapPoint{fix.at.x, fix.at.y});
+    } else if (type == "nav_guide") {
+        mcu_->nav_guide(guide);
+    }
+}
+
+// The wearer's route pick (or cancel) fans out: to the phone's in-process
+// session (which starts the chosen route and begins pushing fixes) and to any
+// remote sender (a linked phone gets a nav_choose frame). Both may be set; the
+// MCU reports a pick through this single handler.
+void GlassesSimulator::on_route_choice(const link::NavChooseMsg& pick) {
+    if (log_) {
+        log_(now_, "眼镜→手机", "选择路线 " + std::to_string(pick.index + 1) + (pick.go ? "" : "（取消）") +
+                                     " → " + pick.dest);
+    }
+    if (phone_maps_ != nullptr) phone_maps_->choose(pick);
+    if (nav_choose_remote_) nav_choose_remote_(pick);  // a linked phone, over the link
+}
+
+void GlassesSimulator::enable_phone_maps(PhoneMapSession::Config config) {
+    if (phone_maps_ != nullptr) return;
+    phone_maps_ = std::make_unique<PhoneMapSession>(
+        config, [this](const std::string& frame) { remote_nav_message(frame); });
+    // The SoC delegates "导航到 X" to this session; the MCU's pick goes back.
+    SocNode::NavHooks nav = soc_->nav_hooks();
+    nav.maps_route = [this](const std::string& dest, const std::string& mode) {
+        return phone_maps_ != nullptr ? phone_maps_->route(dest, mode) : std::string();
+    };
+    nav.maps_stop = [this] {
+        if (phone_maps_ != nullptr) phone_maps_->stop();
+    };
+    soc_->set_nav_hooks(std::move(nav));
+    if (log_) log_(now_, "手机", "仿真手机地图已启动（真实 phone_maps 会话 + mock 地图）");
 }
 
 // A session's navigation (navigation_replay.hpp): a route once, then fixes
 // and guides, the same path a connected phone's frames take.
 void GlassesSimulator::replay_navigation() {
     const std::vector<NavEvent>& events = nav_replay_.events();
+    // A recorded navigation and the live phone maps session are two phones: the
+    // session drives the route itself, so the replay yields it the fixes and
+    // guides (a bundle route is still offered to apps, for the fallback path).
+    const bool live = phone_maps_ != nullptr;
     while (next_nav_event_ < events.size() && events[next_nav_event_].t <= now_) {
         const NavEvent& e = events[next_nav_event_++];
         switch (e.kind) {
@@ -319,16 +381,16 @@ void GlassesSimulator::replay_navigation() {
                 // guidance at this time when the session means it to, marked
                 // by a "start":true field. Without one the user's own command
                 // ("导航到外婆家") starts navigation with this route.
-                if (e.start) {
+                if (e.start && !live) {
                     mcu_->start_nav(route_from_msg(e.route));
                     if (log_) log_(now_, "导航", "开始导航到 " + e.route.dest);
                 }
                 break;
             case NavEvent::Kind::fix:
-                mcu_->nav_fix(MapPoint{e.fix.at.x, e.fix.at.y});
+                if (!live) mcu_->nav_fix(MapPoint{e.fix.at.x, e.fix.at.y});
                 break;
             case NavEvent::Kind::guide:
-                mcu_->nav_guide(e.guide);
+                if (!live) mcu_->nav_guide(e.guide);
                 break;
         }
     }
@@ -419,7 +481,7 @@ void GlassesSimulator::refresh_panel() {
     if (frame_.width != spec.width || frame_.height != spec.height) {
         frame_ = Framebuffer(spec.width, spec.height);
     }
-    raster_.render(widgets, frame_, (frame_.width - kHudWidth) / 2, (frame_.height - kHudHeight) / 2);
+    raster_->render(widgets, frame_, (frame_.width - kHudWidth) / 2, (frame_.height - kHudHeight) / 2);
     panel_->present(frame_, now_);
     power_.set(rail::kDisplay, panel_->power_mw(), now_);
     if (panel_->stats().version != shot_version_) {
@@ -742,7 +804,7 @@ void GlassesSimulator::step(SimTime t) {
         next_home_ = now_ + 1000;
         refresh_home();
     }
-    phone_nav();
+    phone_maps_tick();
     replay_navigation();
     phone_run();
     refresh_panel();

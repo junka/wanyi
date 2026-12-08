@@ -14,6 +14,7 @@
 #include "ancs_session.hpp"
 #include "nav_link.hpp"
 #include "map_service.hpp"
+#include "mock_map.hpp"
 #include "notify_filter.hpp"
 #include "workout_link.hpp"
 #include "phone_agent.hpp"
@@ -1865,6 +1866,176 @@ bool test_capability_lists() {
     return ok;
 }
 
+// The mock provider drives a real phone_maps session on real geometry: a
+// route with a line, a GPS stand-in (RouteWalker) walking it, the adaptive
+// cadence, map-matched progress, off-route re-planning and arrival -- the
+// whole session exercised without an SDK, on the host.
+bool test_mock_map() {
+    bool ok = true;
+    link::MockMapProvider amap(link::MapProvider::amap);
+    link::MockMapProvider google(link::MapProvider::google);
+    link::MapService svc(&amap, &google);
+
+    // The region decides the SDK, as with a real provider pair.
+    ok = expect(svc.provider_for_position(31.23, 121.47) == link::MapProvider::amap,
+                "mock: a Shanghai fix picks AMap") && ok;
+    ok = expect(svc.provider_for_position(48.85, 2.35) == link::MapProvider::google,
+                "mock: a Paris fix picks Google") && ok;
+
+    // A plan: the request's origin is the phone's WGS-84 fix; the answer comes
+    // back in the provider's datum (GCJ-02 for AMap) with more than one route.
+    link::MapRouteRequest req;
+    req.destination = "星巴克";
+    req.origin_lat = 31.2367;
+    req.origin_lon = 121.4805;
+    req.has_origin = true;
+    RequestId id = 0;
+    ok = expect(svc.request_route(req, id), "mock: the plan is accepted") && ok;
+    link::MapRouteResult result;
+    PollStatus status = PollStatus::pending;
+    for (int i = 0; i < 100 && status == PollStatus::pending; ++i) status = svc.poll_route(id, result);
+    ok = expect(status == PollStatus::ready && result.error.empty() && result.gcj02 &&
+                    result.routes.size() == 2,
+                "mock: AMap returns two GCJ-02 alternatives") && ok;
+    ok = expect(!result.routes[0].line.empty() && result.routes[0].seconds > 0 &&
+                    static_cast<int>(result.routes[1].line.size()) == static_cast<int>(result.routes[0].line.size()),
+                "mock: each route has a line and a provider time") && ok;
+    const double a_len = link::route_length(result.routes[0]);
+    const double b_len = link::route_length(result.routes[1]);
+    ok = expect(a_len > 100 && b_len > a_len, "mock: the detour option is longer") && ok;
+    // The line runs from the (converted) origin: its first point is local 0,0.
+    ok = expect(std::abs(result.routes[0].line.front().x) < 0.5 && std::abs(result.routes[0].line.front().y) < 0.5,
+                "mock: the route starts at the origin") && ok;
+
+    // A single-route provider: the session starts it without a chooser.
+    link::MockMapProvider one(link::MapProvider::amap);
+    one.set_alternatives(1);
+    link::MapService one_svc(&one, nullptr);
+    std::vector<std::string> one_frames;
+    link::RouteWalker single_walker;
+    link::PhoneMapsTool single(one_svc, [&one_frames](const std::string& f) { one_frames.push_back(f); },
+                               [&single_walker] { return single_walker.fix(); });
+    ok = expect(single.call("route 星巴克", 192).find("正在规划") != std::string::npos,
+                "mock: the single-route call plans") && ok;
+    single.pump(0);  // poll: the provider answers at once
+    ok = expect(single.navigating() && !one_frames.empty() &&
+                    one_frames.front().find("\"type\":\"nav_route\"") != std::string::npos,
+                "mock: one route starts directly with a nav_route") && ok;
+
+    // The full session with a walker: plan, offer, pick, follow to arrival.
+    link::MockMapProvider walk_amap(link::MapProvider::amap);
+    link::MapService walk_svc(&walk_amap, nullptr);
+    std::vector<std::string> frames;
+    link::RouteWalker walker;
+    link::PhoneMapsTool tool(walk_svc, [&frames](const std::string& f) { frames.push_back(f); },
+                             [&walker] { return walker.fix(); });
+    ok = expect(tool.call("route 星巴克", 192).find("正在规划") != std::string::npos && tool.planning(),
+                "mock: the walk call plans") && ok;
+    std::uint64_t t = 0;
+    tool.pump(t);
+    link::NavRoutesMsg offered;
+    bool saw_routes = false;
+    for (const std::string& f : frames) {
+        claude::json::Value v;
+        std::string err;
+        if (f.find("\"type\":\"nav_routes\"") != std::string::npos && claude::json::parse(f, v, err) &&
+            link::read_nav_routes(v, offered)) {
+            saw_routes = true;
+        }
+    }
+    ok = expect(saw_routes && tool.choosing() && offered.options.size() == 2 &&
+                    offered.options[0].meters > 0 && !offered.options[0].via.empty(),
+                "mock: the alternatives reach the glasses with a summary") && ok;
+    frames.clear();
+    ok = expect(tool.choose({"星巴克", 0, true}) == "开始导航" && tool.navigating(),
+                "mock: the pick starts the session") && ok;
+    // Follow the route to the end: the walker advances, the session maps the
+    // fix on and pushes fixes and a turn guide on the adaptive cadence.
+    walker.set_route(tool.route(), tool.route_gcj02());
+    bool saw_fix = false, saw_guide = false, arrived = false;
+    const double total = link::route_length(tool.route());
+    for (int step = 0; step < 4000 && !arrived; ++step) {
+        walker.advance(4.5f, 200);
+        std::uint64_t dt = 200;
+        t += dt;
+        tool.pump(t);
+        for (const std::string& f : frames) {
+            if (f.find("\"type\":\"nav_fix\"") != std::string::npos) {
+                saw_fix = true;
+                // The pushed fix must lie on the drawn route: the session
+                // converts the WGS-84 GPS fix to the route's GCJ-02 datum
+                // before to_local(), so the glasses' mark is on the line.
+                claude::json::Value v;
+                std::string err;
+                link::NavFixMsg fix;
+                if (claude::json::parse(f, v, err) && link::read_nav_fix(v, fix)) {
+                    double off = 0;
+                    link::route_progress(tool.route(), fix.at, &off);
+                    ok = expect(off < 2.0, "mock: every pushed nav_fix is on the route") && ok;
+                }
+            }
+            if (f.find("\"type\":\"nav_guide\"") != std::string::npos) {
+                saw_guide = true;
+                if (f.find("\"active\":false") != std::string::npos || f.find("\"turn\":\"arrive\"") != std::string::npos) {
+                    arrived = true;
+                }
+            }
+        }
+        frames.clear();
+        if (walker.along_m() >= total) break;
+    }
+    ok = expect(saw_fix && saw_guide && arrived && !tool.navigating(),
+                "mock: walking the route pushes fixes and a turn guide, then arrival ends it") && ok;
+
+    // Off-route: a detour of kOffRouteM+ for kOffRouteFixes fixes re-plans.
+    link::MockMapProvider off_amap(link::MapProvider::amap);
+    link::MapService off_svc(&off_amap, nullptr);
+    std::vector<std::string> off_frames;
+    link::RouteWalker off_walker;
+    link::PhoneMapsTool off(off_svc, [&off_frames](const std::string& f) { off_frames.push_back(f); },
+                            [&off_walker] { return off_walker.fix(); });
+    off.call("route 星巴克", 192);
+    off.pump(0);
+    off.choose({"星巴克", 0, true});
+    off_walker.set_route(off.route(), off.route_gcj02());
+    off_frames.clear();
+    off_walker.set_side_m(link::kOffRouteM + 20);  // walk parallel, off the line
+    bool replanned = false;
+    for (int i = 0; i < 50 && !replanned; ++i) {
+        // Move slowly so the cadence spaces the fixes apart, as on a phone loop.
+        t += 3000;
+        off_walker.advance(1.0f, 3000);
+        off.pump(t);
+        for (const std::string& f : off_frames) {
+            if (f.find("\"type\":\"nav_route\"") != std::string::npos) replanned = true;
+        }
+        off_frames.clear();
+    }
+    ok = expect(replanned && off_amap.last_request().has_origin,
+                "mock: a sustained detour re-plans from the wearer's position") && ok;
+
+    // A walker's fix and the route share the datum: on the line, off_route ~ 0.
+    link::RouteWalker probe_walker;
+    probe_walker.set_route(result.routes[0], true);
+    probe_walker.seek(a_len / 2);
+    const link::PhoneMapsTool::PhoneFix raw = probe_walker.fix();
+    const link::NavPoint at = link::to_local(raw.lat, raw.lon, result.routes[0].origin_lat,
+                                             result.routes[0].origin_lon);
+    // The walker reports WGS-84; the route is GCJ-02, so an unconverted point
+    // lands ~500 m off -- the session converts first. Check the conversion
+    // closes that gap (the same path pump() takes).
+    double off_route = 0;
+    link::route_progress(result.routes[0], at, &off_route);
+    double glat = 0, glon = 0;
+    link::wgs84_to_gcj02(raw.lat, raw.lon, glat, glon);
+    const link::NavPoint at2 = link::to_local(glat, glon, result.routes[0].origin_lat, result.routes[0].origin_lon);
+    double off_route2 = 0;
+    link::route_progress(result.routes[0], at2, &off_route2);
+    ok = expect(off_route2 < 1.0, "mock: the walker's WGS-84 fix, converted, lies on the GCJ-02 route") && ok;
+    ok = expect(off_route2 < off_route, "mock: the conversion is what closes the datum gap") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_crypto();
     ok = test_noise() && ok;
@@ -1883,6 +2054,7 @@ int main() {
     ok = test_ancs_session() && ok;
     ok = test_nav_link() && ok;
     ok = test_map_service() && ok;
+    ok = test_mock_map() && ok;
     if (!ok) {
         return 1;
     }

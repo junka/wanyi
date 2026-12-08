@@ -10,6 +10,11 @@ option(AGENT_WITH_SQLITE "Build the durable SQLite task store (needs SQLite >= 3
 # android/CMakeLists.txt links; verifying it here means the port cannot drift
 # from the sources this build tests.
 option(AGENT_BUILD_PORT_LIBRARY "Build and check the shared port source list (cmake/port_library.cmake)" OFF)
+# Install the glasses app SDK (headers + libglasses_ui + a CMake package) so a
+# third party can find_package(glasses_sdk) and build an app plugin against it
+# (docs/glasses-sim.md §4b). On by default with the demo/tests, since the SDK is
+# the glasses_ui library they build anyway.
+option(AGENT_INSTALL_SDK "Install the glasses app SDK (headers, libglasses_ui, CMake package)" ON)
 
 add_library(agent_core
     src/agent_core.cpp
@@ -43,17 +48,29 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     endif()
 endif()
 
+# The minimal JSON reader/writer (mini_json): a standalone, dependency-free
+# translation unit. It used to live inside agent_llm, which drags in agent_core;
+# the glasses UI library and the app SDK need only this, so it is its own
+# target. agent_llm and everyone else that uses JSON links agent_json.
+add_library(agent_json platform/claude/mini_json.cpp)
+target_include_directories(agent_json PUBLIC platform/claude)
+target_compile_features(agent_json PUBLIC cxx_std_17)
+# PIC so it can be linked into the shared glasses_ui (and any shared plugin).
+set_target_properties(agent_json PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(agent_json PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # Model API mappings without a transport: Claude Messages and the
 # OpenAI-compatible Chat Completions dialect (DeepSeek, Qwen, Kimi, GLM,
 # Ollama, ...). Apple platforms send them over NSURLSession, Linux over curl.
 add_library(agent_llm
     platform/claude/claude_messages.cpp
     platform/claude/claude_router.cpp
-    platform/claude/mini_json.cpp
     platform/openai/openai_chat.cpp
 )
 target_include_directories(agent_llm PUBLIC platform/claude platform/openai)
-target_link_libraries(agent_llm PUBLIC agent_core)
+target_link_libraries(agent_llm PUBLIC agent_core agent_json)
 target_compile_features(agent_llm PUBLIC cxx_std_17)
 
 # SoC <-> phone link (docs/soc-link.md): POSIX TCP, pairing, RPC adapters,
@@ -104,6 +121,20 @@ foreach(target agent_llm agent_link)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endforeach()
+
+# The maps mock (platform/link/mock_map.cpp): a deterministic IMapProvider and
+# GPS walker for the host, like platform/linux/realtime_loopback. A verification
+# adapter, not a product path: it stays out of agent_link (which the phone-side
+# port libraries link) and is built only for the demo and the tests.
+if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
+    add_library(agent_link_mock platform/link/mock_map.cpp)
+    target_include_directories(agent_link_mock PUBLIC platform/link)
+    target_link_libraries(agent_link_mock PUBLIC agent_link)
+    target_compile_features(agent_link_mock PUBLIC cxx_std_17)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(agent_link_mock PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
 
 if(AGENT_WITH_CLAUDE)
     find_package(CURL)
@@ -200,6 +231,125 @@ if(AGENT_WITH_BLUEZ AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 
+# The glasses UI framework (docs/ui-boundaries.md): what to draw (widgets,
+# cards, layers, templates, the layout engine, the vector map, captions, the
+# run screen) and how a frame reaches a panel (IPanel). It depends on nothing
+# but the standard library, the link's message types (nav_link / workout_link)
+# and mini_json -- not on the agent core, the MCU/SoC nodes or the rest of the
+# simulator -- so it builds and links on its own. The host renderer
+# (hud_raster.cpp, stb_truetype) and the reference panel driver
+# (microled_panel.cpp, MIPI DCS) are platform adapters that live here for now;
+# a port swaps them (LVGL on an MCU) without touching the templates.
+if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
+    # SHARED so an app plugin (.so) can link it: the plugin calls the UI's
+    # functions (ui::text, layout, the templates), and a shared library resolves
+    # those against this one copy at load. The simulator links the same library.
+    add_library(glasses_ui SHARED
+        platform/glasses_ui/hud_ui.cpp
+        platform/glasses_ui/hud_layout.cpp
+        platform/glasses_ui/hud_map.cpp
+        platform/glasses_ui/hud_caption.cpp
+        platform/glasses_ui/hud_run.cpp
+        platform/glasses_ui/hud_raster.cpp
+        platform/glasses_ui/microled_panel.cpp
+    )
+    # The UI's own headers; sim/glasses for sim_types.hpp (SimTime), which the
+    # UI still borrows until it owns its clock type; the repo root so the host
+    # renderer can reach sim/third_party/stb (stb_truetype.h). The PUBLIC
+    # interface is export-safe: at build time the source dirs, at install time
+    # the staged SDK include dir (the package config points there), so the
+    # exported target carries no absolute build paths.
+    target_include_directories(glasses_ui PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/glasses_ui>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sim/glasses>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<INSTALL_INTERFACE:include>)
+    # The UI needs only the JSON writer (agent_json) and the link's message
+    # types (nav_link.hpp / workout_link.hpp, header-only; pace_text/speed_text
+    # are inline in workout_link.hpp). It does NOT link agent_link or agent_core.
+    # agent_json is an implementation detail (the UI's .cpp use it for hud_json
+    # and the panel config), so it is PRIVATE: the exported SDK package does not
+    # have to carry it, and a plugin that does not touch JSON does not link it.
+    target_link_libraries(glasses_ui PRIVATE agent_json)
+    target_include_directories(glasses_ui PRIVATE platform/link)
+    target_compile_features(glasses_ui PUBLIC cxx_std_17)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(glasses_ui PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    # --- The glasses app SDK package (docs/glasses-sim.md §4b) ---------------
+    # A third party builds an app plugin (.so) against this: find_package(glasses_sdk)
+    # gives the public headers and glasses_sdk::glasses_ui to link. The headers are
+    # staged flat under <prefix>/include (glasses/ and agent/ keep their subdirs) so
+    # the bare-name includes inside them resolve; the UI library is the shared lib
+    # the plugin's UI calls resolve against at load.
+    if(AGENT_INSTALL_SDK)
+        include(GNUInstallDirs)
+        include(CMakePackageConfigHelpers)
+
+        # Stage the public headers. Everything a plugin may include, with the
+        # subdirs the bare-name includes need (glasses/, agent/) and the rest flat.
+        set(GLASSES_SDK_HEADERS
+            include/glasses/app.hpp
+            include/glasses/plugin.hpp
+            include/agent/types.hpp
+            include/agent/fixed_text.hpp
+            sim/glasses/app_api.hpp
+            sim/glasses/sensors.hpp
+            sim/glasses/sim_types.hpp
+            platform/glasses_ui/hud_ui.hpp
+            platform/glasses_ui/hud_layout.hpp
+            platform/glasses_ui/hud_map.hpp
+            platform/glasses_ui/hud_caption.hpp
+            platform/glasses_ui/hud_run.hpp
+            platform/glasses_ui/hud_raster.hpp
+            platform/glasses_ui/microled_panel.hpp
+            platform/link/nav_link.hpp
+            platform/link/workout_link.hpp
+        )
+        foreach(h ${GLASSES_SDK_HEADERS})
+            get_filename_component(_dir "${h}" DIRECTORY)
+            get_filename_component(_name "${h}" NAME)
+            # glasses/ and agent/ keep their subdir under include/; the rest go
+            # flat under include/. (_dir is like "include/glasses", so strip the
+            # leading "include/" to get the subdir relative to the install include
+            # dir -- otherwise it would double up to include/include/.)
+            if(_dir MATCHES "^include/(glasses|agent)$")
+                string(REGEX REPLACE "^include/" "" _sub "${_dir}")
+                install(FILES "${h}" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${_sub}")
+            else()
+                install(FILES "${h}" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+            endif()
+        endforeach()
+
+        # The UI library, exported as glasses_sdk::glasses_ui.
+        install(TARGETS glasses_ui
+            EXPORT glasses_sdk-targets
+            LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+        install(EXPORT glasses_sdk-targets
+            FILE glasses_sdkTargets.cmake
+            NAMESPACE glasses_sdk::
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/glasses_sdk")
+
+        # The package config: find_package(glasses_sdk) loads this, which pulls in
+        # the exported targets and points the include directory at the staged headers.
+        write_basic_package_version_file(
+            "${CMAKE_CURRENT_BINARY_DIR}/glasses_sdkConfigVersion.cmake"
+            VERSION ${PROJECT_VERSION}
+            COMPATIBILITY SameMajorVersion)
+        configure_package_config_file(
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/glasses_sdkConfig.cmake.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/glasses_sdkConfig.cmake"
+            INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/glasses_sdk")
+        install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/glasses_sdkConfig.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/glasses_sdkConfigVersion.cmake"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/glasses_sdk")
+    endif()
+endif()
+
 # AI glasses simulator (docs/glasses-sim.md): MCU + SoC + MIPI camera, the
 # app API and sample apps; the phone link and cloud models as backends.
 if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
@@ -212,13 +362,6 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/glasses_simulator.cpp
         sim/glasses/imu.cpp
         sim/glasses/ipc.cpp
-        sim/glasses/hud_ui.cpp
-        sim/glasses/hud_layout.cpp
-        sim/glasses/hud_map.cpp
-        sim/glasses/hud_caption.cpp
-    sim/glasses/hud_run.cpp
-        sim/glasses/hud_raster.cpp
-        sim/glasses/microled_panel.cpp
         sim/glasses/jpeg.cpp
         sim/glasses/llama_server.cpp
         sim/glasses/location_replay.cpp
@@ -228,7 +371,9 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/navigation_replay.cpp
         sim/glasses/ocr.cpp
         sim/glasses/person_detector.cpp
+        sim/glasses/phone_maps_sim.cpp
         sim/glasses/phone_sim.cpp
+        sim/glasses/plugin_loader.cpp
         sim/glasses/power.cpp
         sim/glasses/sample_apps.cpp
         sim/glasses/scenario.cpp
@@ -248,7 +393,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         set_source_files_properties(sim/glasses/jpeg.cpp PROPERTIES COMPILE_OPTIONS "-O2")
     endif()
-    target_link_libraries(glasses_sim PUBLIC agent_link agent_linux)
+    target_link_libraries(glasses_sim PUBLIC glasses_ui agent_link agent_link_mock agent_linux)
     # Optional real MCU model on the host (ST model zoo ONNX via ONNX Runtime).
     # Optional QR decoding on the SoC (zxing-cpp, Apache-2.0).
     option(AGENT_WITH_ZXING "Decode QR codes in the glasses simulator" ON)
@@ -312,9 +457,21 @@ if(AGENT_BUILD_TESTS)
     target_compile_definitions(glasses_sim_tests PRIVATE AGENT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     add_test(NAME glasses_sim_tests COMMAND glasses_sim_tests)
 
+    # A minimal app plugin the loader test dlopen's (tests/test_plugin.cpp): it
+    # proves the SDK header -> plugin .so -> host loader -> running SocApp chain.
+    # Built next to the test so the test can find it by a known path.
+    if(UNIX AND NOT APPLE)
+        add_library(test_plugin SHARED tests/test_plugin.cpp)
+        target_link_libraries(test_plugin PRIVATE glasses_ui)
+        target_include_directories(test_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/sim/glasses ${CMAKE_SOURCE_DIR}/platform/glasses_ui ${CMAKE_SOURCE_DIR}/platform/link ${CMAKE_SOURCE_DIR}/include/agent)
+        add_dependencies(glasses_sim_tests test_plugin)
+        set_property(TARGET glasses_sim_tests PROPERTY
+            ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:glasses_ui>")
+    endif()
+
     if(APPLE OR UNIX)
         add_executable(link_tests tests/link_tests.cpp)
-        target_link_libraries(link_tests PRIVATE agent_link agent_linux)
+        target_link_libraries(link_tests PRIVATE agent_link agent_link_mock agent_linux)
         add_test(NAME link_tests COMMAND link_tests)
     endif()
 

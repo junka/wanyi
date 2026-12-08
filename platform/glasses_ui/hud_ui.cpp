@@ -18,7 +18,7 @@ Widget text(int x, int y, const std::string& s, int size, Rgb color, bool bold =
     t.x = static_cast<std::int16_t>(x);
     t.y = static_cast<std::int16_t>(y);
     t.w = static_cast<std::int16_t>(w);
-    t.text = s;
+    t.set_text(s);
     t.size = static_cast<std::uint8_t>(size);
     t.color = color;
     t.bold = bold;
@@ -265,7 +265,7 @@ std::vector<Widget> HudScreen::compose(SimTime now) const {
         if (slot == &slots_[static_cast<std::size_t>(HudLayer::toast)] && !queue_.empty()) {
             Widget b;
             b.type = WidgetType::badge;
-            b.text = "还有 " + std::to_string(queue_.size()) + " 条";
+            b.set_text("还有 " + std::to_string(queue_.size()) + " 条");
             b.size = 14;
             b.w = 84;
             b.h = 24;
@@ -671,6 +671,25 @@ HudCard pay_card(const PayView& v) {
     c.widgets.push_back(text(100, 300, v.link ? "轻触或说“确认”在手机打开" : "轻触或说“确认”付款", 20, palette::text,
                              false, 1, 440));
     return c;
+}
+
+// Bounded elements (docs/ui-boundaries.md): text and points have compile-time
+// caps. set_text clips on a UTF-8 boundary (never mid-character); push_point
+// drops the overflow. Neither fails -- a clipped or thinned element still
+// draws. The clip walks back from the cap over continuation bytes (10xxxxxx),
+// so a multi-byte character straddling the cap is dropped whole.
+void Widget::set_text(const std::string& s) {
+    if (s.size() <= kWidgetTextCap) {
+        text = s;
+        return;
+    }
+    std::size_t n = kWidgetTextCap;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    text.assign(s, 0, n);
+}
+
+void Widget::push_point(std::int16_t v) {
+    if (points.size() < kWidgetPointsCap) points.push_back(v);
 }
 
 }  // namespace agent::glasses

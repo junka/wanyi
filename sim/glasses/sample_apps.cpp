@@ -501,9 +501,18 @@ public:
         if (run_voice(said, ctx)) return;
         const std::string dest = nav_destination(said);
         if (!dest.empty()) {
-            // On a product the phone's maps app computes the walking route;
-            // the session supplies it (navigation.jsonl, phone_route). Without
-            // one there is no route to follow, so say so.
+            // The phone runs the maps: the SoC asks it to plan and drive, and
+            // the phone offers alternatives (nav_routes) and pushes the frames
+            // the glasses decode. The reply is the phone's own line. This is a
+            // product build's path (phone_maps on the phone).
+            const std::string reply = ctx.maps_route(dest);
+            if (!reply.empty()) {
+                ctx.speak(reply);
+                return;
+            }
+            // No phone maps: fall back to a route the session already has
+            // (navigation.jsonl, phone_route). Without one there is nothing to
+            // follow, so say so.
             NavRoute route;
             if (!ctx.phone_route(dest, route)) {
                 ctx.show("手机上没有到" + dest + "的路线");

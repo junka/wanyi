@@ -26,6 +26,7 @@
 //   sport   run | ride (absent: run). A ride shows speed (km/h) instead of
 //           pace; pace and avg stay seconds per km on the wire.
 
+#include <cstdio>
 #include <string>
 
 namespace agent::claude::json {
@@ -60,9 +61,21 @@ bool parse_backdrop(const std::string& id, RunBackdrop& view);
 std::string workout_frame(const WorkoutMsg& msg);
 bool read_workout(const claude::json::Value& frame, WorkoutMsg& msg);
 
-// 5'12" for 312 s/km; --'--" when not moving.
-std::string pace_text(int seconds_per_km);
+// 5'12" for 312 s/km; --'--" when not moving. Pure formatting (no link state),
+// so it lives here inline: the UI library uses it without linking workout_link's
+// translation unit (which needs mini_json).
+inline std::string pace_text(int seconds_per_km) {
+    if (seconds_per_km <= 0 || seconds_per_km >= 60 * 30) return "--'--\"";
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%d'%02d\"", seconds_per_km / 60, seconds_per_km % 60);
+    return buf;
+}
 // 11.5 for 312 s/km (km/h, one decimal); -- when not moving.
-std::string speed_text(int seconds_per_km);
+inline std::string speed_text(int seconds_per_km) {
+    if (seconds_per_km <= 0 || seconds_per_km >= 60 * 30) return "--";
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%.1f", 3600.0 / seconds_per_km);
+    return buf;
+}
 
 }  // namespace agent::link
