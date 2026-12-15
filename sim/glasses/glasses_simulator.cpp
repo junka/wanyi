@@ -105,6 +105,18 @@ GlassesSimulator::GlassesSimulator(GlassesConfig config, SocBackends backends, L
     phone_ = std::move(gatt);
     ancs_ = std::make_unique<link::AncsSession>(phone_->ble(), soc_->notify().listener());
     soc_->set_notify_worn([mcu] { return mcu->worn(); });
+    // The head, for head-controlled apps (a game aims by turning the head): the
+    // MCU's integrated yaw plus its steadiness, as one HeadInput.
+    soc_->set_head_input([mcu] {
+        HeadInput h;
+        const HeadPose p = mcu->head_pose();
+        const HeadState s = mcu->head();
+        h.yaw_deg = p.yaw_deg;
+        h.pitch_deg = p.pitch_deg;
+        h.rate = s.rate;
+        h.still_ms = s.still_ms;
+        return h;
+    });
     ancs_->start(0);
     phone_->connect();
 }
@@ -603,6 +615,14 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
         } else {
             HeadAction h;
             h.from = now_;
+            if (a == "rotate") {
+                // A sustained head rotation for mouse-drag steering: the rate
+                // (rad/s, positive = left) the head holds until changed; 0 stops
+                // it (the head is still, an app can aim).
+                const float rate = std::strtof(b.empty() ? "0" : b.c_str(), nullptr);
+                imu->set_head_rotation(rate);
+                return true;
+            }
             if (a == "turn") {
                 h.kind = b == "right" ? HeadAction::Kind::turn_right : HeadAction::Kind::turn_left;
                 h.until = now_ + 600;
@@ -611,7 +631,7 @@ bool GlassesSimulator::apply(const ScenarioStep& step, std::string& error) {
                 h.pitch_deg = std::strtof(b.empty() ? "25" : b.c_str(), nullptr);
                 h.until = now_ + static_cast<SimTime>((c > 0 ? c : 3.0f) * 1000);
             } else {
-                error = "head takes turn left|right, or dwell <pitch degrees> <seconds>";
+                error = "head takes turn left|right, dwell <pitch degrees> <seconds>, or rotate <rad/s>";
                 return false;
             }
             imu->add_head(h);

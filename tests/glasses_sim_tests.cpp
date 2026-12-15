@@ -5,6 +5,7 @@
 
 #include "actions.hpp"
 #include "app_network.hpp"
+#include "archery_game.hpp"
 #include "frame_source.hpp"
 #include "glasses_simulator.hpp"
 #include "hud_caption.hpp"
@@ -1259,6 +1260,20 @@ struct SensorRig {
         return false;
     }
     bool logged(const char* needle) const { return log.find(needle) != std::string::npos; }
+    bool spoke(const char* needle) const {
+        for (const std::string& line : sim->speaker().spoken()) {
+            if (line.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    }
+    // How many times a needle appears in the log (to bound repeats, e.g. that a
+    // card logs once rather than on every redraw).
+    std::size_t log_count(const char* needle) const {
+        const std::string n(needle);
+        std::size_t count = 0;
+        for (std::size_t at = log.find(n); at != std::string::npos; at = log.find(n, at + n.size())) ++count;
+        return count;
+    }
 };
 
 // The on-device vision model, when it runs, answers the road ask itself: no
@@ -2915,6 +2930,78 @@ bool test_local_model_failure_is_counted() {
     return ok;
 }
 
+// The AR archery mini-game (sim/glasses/archery_game.cpp): a demo of the SDK's
+// head control (HeadInput) and the app loop (on_tick). It starts on a voice
+// command, turns with the head, aims when still, and fires on a cadence.
+bool test_archery_game() {
+    SensorRig rig;
+    // Start the game by voice; the SoC wakes, the game starts and keeps itself
+    // awake. Then turn the head and hold still to aim.
+    rig.play("500ms say 开始射箭\n"
+             "+2s head turn left\n"      // look around: yaw changes
+             "+1s head turn right\n"
+             "+1s head dwell 0 30\n"     // hold still -> aiming -> auto-fire
+             "+40s end\n");
+
+    bool ok = true;
+    // While the game runs (before it ends), its card is on the app layer and
+    // the loop spawns zombies. Check at ~5 s, well within the run.
+    rig.sim->run_until(5000);
+    const HudCard* card = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(card != nullptr && card->name == "archery",
+                "archery: the game's card is on screen after 开始射箭") && ok;
+    ok = expect(rig.logged("射箭：僵尸从"),
+                "archery: on_tick runs and zombies spawn") && ok;
+    // The game read the head and fired: a hit is logged once a zombie is close
+    // and aligned. Zombies appear inside arrow range, so with the head held
+    // still the bow fires every 450 ms and a hit lands within the run.
+    rig.sim->run_until(46000);
+    ok = expect(rig.logged("射箭：命中"),
+                "archery: aiming and firing score a hit") && ok;
+    // The run ends on its own (health depleted or the time limit), and the end
+    // is logged -- the game does not run forever. end() logs "射箭：<why>，得分 N".
+    ok = expect(rig.logged("射箭：被攻破了") || rig.logged("射箭：时间到"),
+                "archery: the game ends and logs it") && ok;
+    // The card is rebuilt at a bounded rate, not on every simulated
+    // millisecond: on_tick runs at 1 kHz, and a redraw each tick made the
+    // whole simulation crawl (a 12 s run took 44 s of wall time) and starved
+    // the panel. The log only records a card's name when it changes, so the
+    // count of card log lines bounds the redraws.
+    rig.sim->run_until(50000);
+    const std::size_t cards = rig.log_count("界面：archery");
+    ok = expect(cards <= 2, "archery: the card logs once, not once per redraw") && ok;
+    return ok;
+}
+
+// While the game runs it owns the voice channel: an utterance the game does
+// not handle must not fall through to the voice assistant, which in a session
+// with no phone or network can only answer "这个问题需要手机或网络" -- spoken
+// over the running game. Every utterance during play is answered by the game;
+// once it ends the assistant is back.
+bool test_archery_owns_voice() {
+    SensorRig rig;
+    rig.play("500ms say 开始射箭\n"
+             "+2s say 你好\n"          // not a game command, but said over the game
+             "+2s say 开始射箭\n"      // restarting while already playing
+             "+2s say 结束\n"          // the way out
+             "+20s end\n");
+    rig.sim->run_until(6000);          // the game is running; 你好 was said at ~2.5 s
+    bool ok = true;
+    ok = expect(rig.logged("射箭：僵尸从"), "archery: the game is running") && ok;
+    ok = expect(rig.spoke("正在射箭"), "archery: the game answers speech during play") && ok;
+    ok = expect(!rig.logged("需要手机或网络"),
+                "archery: an utterance never reaches the no-backend reply") && ok;
+    ok = expect(!rig.logged("听到：说 你好"),
+                "archery: the voice assistant does not hear speech over the game") && ok;
+    rig.sim->run_until(9000);          // 结束 was said at ~6.5 s
+    ok = expect(rig.logged("射箭：已结束"), "archery: 结束 ends the game") && ok;
+    rig.sim->say("你好");              // after the game: the assistant answers again
+    rig.sim->run_until(12000);
+    ok = expect(rig.spoke("你好，我在"),
+                "archery: the voice assistant works again once the game ends") && ok;
+    return ok;
+}
+
 bool test_scenario_and_determinism() {
     Scenario s;
     std::string error;
@@ -2994,6 +3081,8 @@ int main() {
     ok = test_local_model_tier() && ok;
     ok = test_local_model_failure_is_counted() && ok;
     ok = test_llama_server_failures() && ok;
+    ok = test_archery_game() && ok;
+    ok = test_archery_owns_voice() && ok;
     ok = test_scenario_and_determinism() && ok;
     if (!ok) {
         return 1;

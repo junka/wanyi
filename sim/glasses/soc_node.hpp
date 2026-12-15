@@ -101,6 +101,9 @@ public:
     void radio_wake(SimTime busy_ms = 300);
     // Whether the glasses are worn (the MCU's proximity sensor).
     void set_notify_worn(std::function<bool()> worn) { notify_worn_ = std::move(worn); }
+    // The head's orientation and steadiness, from the MCU's IMU (the simulator
+    // wires this to McuNode::head_input()). Apps poll it through SocContext.
+    void set_head_input(std::function<HeadInput()> head) { head_input_ = std::move(head); }
     // Recorded phone traffic (app_network.hpp): an app's answer by URL, if a
     // session supplied one. Set by the simulator when a bundle has network.jsonl.
     void set_app_network(const AppNetwork* network) { app_network_v_ = network; }
@@ -151,7 +154,12 @@ public:
     // SoC CSI receiver (SoC tap of the MIPI splitter).
     void on_frame(const FramePtr& frame);
     // The user's words after the wake word, buffered by the audio front end.
-    void set_utterance(const std::string& text) { utterance_ = text; }
+    // A new command clears any previous claim, so each trigger's words can be
+    // claimed once.
+    void set_utterance(const std::string& text) {
+        utterance_ = text;
+        utterance_claimed_ = false;
+    }
     // Input from the phone (Wi-Fi wake): ask the agent directly.
     void remote_input(const AgentEvent& event);
 
@@ -192,11 +200,18 @@ private:
 
     // SocContext
     SimTime now() const override { return now_; }
+    // The head's orientation and steadiness, from the MCU's IMU via a hook the
+    // simulator wires (GlassesSimulator). Zero when there is no IMU or no hook.
+    HeadInput head_input() const override { return head_input_ ? head_input_() : HeadInput{}; }
     void show(const std::string& text) override;
     void speak(const std::string& text) override;
     std::uint32_t ask(const std::string& text, Escalation where) override;
     void keep_awake(SimTime ms) override;
     std::string take_utterance() override;
+    std::string utterance() const override { return utterance_; }
+    // Take the words and mark them handled: the first app to claim gets them,
+    // later apps get "" (so exactly one app acts on one command).
+    std::string claim_utterance() override;
     bool phone_connected() const override;
     void log(const std::string& text) override;
     bool local_vision_model() const override { return backends_.local_model != nullptr; }
@@ -254,6 +269,7 @@ private:
     std::deque<Pending> triggers_;
     SceneJob scene_job_;
     std::string utterance_;
+    bool utterance_claimed_ = false;  // an app has claimed this trigger's words
     SocApp* current_app_ = nullptr;
     struct Asker {
         SocApp* app = nullptr;
@@ -305,7 +321,9 @@ private:
     std::unique_ptr<NotifyCenter> notify_;
     SimTime bt_until_ = 0;
     std::function<bool()> notify_worn_;
+    std::function<HeadInput()> head_input_;
     Display* display_ = nullptr;
+    std::string shown_card_;  // the card last logged, so a redraw is not a new log line
     const AppNetwork* app_network_v_ = nullptr;
     const std::vector<link::NavRouteMsg>* phone_routes_ = nullptr;
     NavHooks nav_;

@@ -36,8 +36,15 @@ case "$name" in
     sensors)      duration=30 ;;
     pov_taps)     duration=75 ;;
     road_watch)   duration=75 ;;
-    *) echo "unknown session '$name' (nanjing_walk, hud_apps, run_hud, sensors, pov_taps, road_watch)" >&2; exit 2 ;;
+    archery)      duration=50 ;;
+    *) echo "unknown session '$name' (nanjing_walk, hud_apps, run_hud, sensors, pov_taps, road_watch, archery)" >&2; exit 2 ;;
 esac
+
+# The archery demo is a game screen: it needs no phone traffic, notifications
+# or navigation (those would cover the game), and the IMU only drives the head.
+# Minimal sessions skip those members; the manifest is built from what exists.
+minimal=0
+[ "$name" = "archery" ] && minimal=1
 
 # --- video: an H.264 clip, decoded by ffmpeg as the camera -----------------
 # A real first-person walk when one was fetched (sim/tools/fetch_session_video.sh
@@ -82,14 +89,17 @@ cat > "$work/sensors.json" <<'JSON'
 JSON
 
 # --- location: the phone's GPS along Nanjing Road --------------------------
+if [ "$minimal" -eq 0 ]; then
 cat > "$work/location.jsonl" <<'JSONL'
 # t, place and GPS; each line changes only the fields it names.
 {"t":0,"lat":31.2367,"lon":121.4805,"accuracy_m":15,"place":"南京东路步行街","category":"商业街","locality":"上海市黄浦区","country":"中国","activity":"walking","activity_confidence":80,"speed_kmh":4,"course_deg":90,"pressure_kpa":101.2,"local_time":"周五 18:40","battery":76}
 {"t":15,"activity":"cycling","activity_confidence":90,"speed_kmh":16,"course_deg":45,"local_time":"周五 18:41"}
 {"t":45,"activity":"walking","speed_kmh":4,"place":"外婆家（来福士店）","category":"餐厅","local_time":"周五 18:42"}
 JSONL
+fi
 
 # --- navigation: a route once, then fixes, then turn-by-turn ----------------
+if [ "$minimal" -eq 0 ]; then
 cat > "$work/navigation.jsonl" <<'JSONL'
 # The phone's maps app sends the route once and position fixes afterwards.
 {"t":0,"type":"route","dest":"外婆家","steps":[["straight",0,"南京东路"],["right",120,"河南中路"],["left",90,"福州路"],["arrive",60,"外婆家"]],"line":[0,0,2,60,0,120,45,122,90,120,92,195,90,270],"pois":[["外婆家",90,120],["地铁 2 号线",-30,100]]}
@@ -104,16 +114,20 @@ cat > "$work/navigation.jsonl" <<'JSONL'
 {"t":55,"type":"guide","turn":"arrive","meters":40,"street":"外婆家","remain_meters":40,"remain_seconds":36,"dest":"外婆家","active":true}
 {"t":58,"type":"guide","turn":"arrive","meters":0,"street":"外婆家","remain_meters":0,"remain_seconds":0,"dest":"外婆家","active":false}
 JSONL
+fi
 
 # --- network: the recorded answers behind the table code -------------------
+if [ "$minimal" -eq 0 ]; then
 cat > "$work/network.jsonl" <<'JSONL'
 # The menu the ordering service returns for the table code (app_network.hpp).
 {"t":0,"method":"GET","url":"wanyi-menu://外婆家?table=12","status":200,"body":{"shop":"外婆家","table":"12 号桌","items":[["茶香鸡",48],["西湖醋鱼",68],["东坡肉",58],["麻婆豆腐",22],["米饭",3]]}}
 # The order confirmation, when "下单" is confirmed.
 {"t":0,"method":"POST","url":"wanyi-order://外婆家","status":200,"body":{"order_id":"A1037","wait_minutes":12}}
 JSONL
+fi
 
 # --- notifications: WeChat, a missed call, a late-night message ------------
+if [ "$minimal" -eq 0 ]; then
 cat > "$work/notifications.jsonl" <<'JSONL'
 # ANCS notifications and calls over the phone link (phone-notify.md).
 {"t":2,"type":"notify","app":"com.tencent.xin","category":"social","title":"张三","message":"晚上一起吃饭吗"}
@@ -121,6 +135,7 @@ cat > "$work/notifications.jsonl" <<'JSONL'
 {"t":30,"type":"clock","time":"23:30"}
 {"t":32,"type":"notify","app":"com.tencent.xin","category":"social","title":"王五","message":"睡了吗"}
 JSONL
+fi
 
 # --- scenario: what the user does, per session -----------------------------
 case "$name" in
@@ -218,13 +233,27 @@ TXT
 +6s   end
 TXT
     ;;
+  archery)
+    cat > "$work/scenario.txt" <<'TXT'
+# The AR archery game (sim/glasses/archery_game.cpp): start by voice, turn the
+# head to look around, hold still to aim and fire. Zombies come from all sides.
+1s    say   开始射箭
++3s   head  turn left
++2s   head  turn right
++1s   head  dwell 0 40
++40s  end
+TXT
+    ;;
 esac
 
 # --- configuration members --------------------------------------------------
 # The filter rules and the simulated phone's data (calendar / reminders /
-# contacts). Copied from sim/configs/ when present.
-cp "$root/sim/configs/notify_rules.json" "$work/notify_rules.json" 2>/dev/null || true
-cp "$root/sim/configs/phone_day.json" "$work/phone.json" 2>/dev/null || true
+# contacts). Copied from sim/configs/ when present. Skipped for a minimal
+# session: those would put a phone UI over the game screen.
+if [ "$minimal" -eq 0 ]; then
+    cp "$root/sim/configs/notify_rules.json" "$work/notify_rules.json" 2>/dev/null || true
+    cp "$root/sim/configs/phone_day.json" "$work/phone.json" 2>/dev/null || true
+fi
 
 # --- manifest ---------------------------------------------------------------
 # Built from the members that actually exist, so a missing optional input is

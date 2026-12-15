@@ -213,7 +213,21 @@ void Viewer::State::stream_frames(int fd, const std::string& name) {
                       "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n")) {
         return;
     }
+    // Send the newest frame at once, then one per change: a page that connects
+    // while the picture is static (a game on pause) must still see it.
     std::uint64_t seen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = streams.find(name);
+        if (it != streams.end() && !it->second.jpeg.empty()) {
+            const std::string header = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                                       std::to_string(it->second.jpeg.size()) + "\r\n\r\n";
+            if (!send_all(fd, header) || !send_all(fd, it->second.jpeg) || !send_all(fd, "\r\n")) {
+                return;
+            }
+            seen = it->second.version;
+        }
+    }
     while (!stopping) {
         std::string jpeg;
         {
@@ -301,7 +315,12 @@ void Viewer::State::serve(int fd) {
     const std::size_t space1 = request.find(' ');
     const std::size_t space2 = request.find(' ', space1 + 1);
     const std::string method = request.substr(0, space1);
-    const std::string path = request.substr(space1 + 1, space2 - space1 - 1);
+    // The path without its query string: the page appends a cache-buster to
+    // every stream and frame URL (?v=3, ?1755…), and that must not become part
+    // of the stream's name -- "/stream/oled?1755" used to look up a stream
+    // called "oled?1755", find nothing, and leave the display blank.
+    std::string path = request.substr(space1 + 1, space2 - space1 - 1);
+    if (const std::size_t query = path.find('?'); query != std::string::npos) path.resize(query);
 
     if (method == "GET" && path == "/") {
         const std::string page = viewer_page();

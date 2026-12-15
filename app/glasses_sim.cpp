@@ -1573,12 +1573,7 @@ int main(int argc, char** argv) {
                 status += nums;
             }
             status += "]";
-            // The micro-display: its pixels as the "oled" stream when they change, and the driver.
             const IPanel& panel = sim->panel();
-            if (enc != nullptr && panel.stats().version != published_panel && sim->panel_frame()) {
-                published_panel = panel.stats().version;
-                enc->submit("oled", sim->panel_frame(), false);
-            }
             const IPanel::Stats& ps = panel.stats();
             char pnum[400];
             std::snprintf(pnum, sizeof(pnum),
@@ -1599,6 +1594,22 @@ int main(int argc, char** argv) {
             }
             status += "]}}";
             view->publish_state(status);
+        }
+        // Publish the micro-display's pixels whenever they change, every loop
+        // pass: tying it to the 250 ms status cadence capped the panel at 4 Hz,
+        // so a head-controlled app updated in visible steps.
+        if (enc != nullptr) {
+            const std::uint32_t version = sim->panel().stats().version;
+            if (version != published_panel && sim->panel_frame()) {
+                published_panel = version;
+                enc->submit("oled", sim->panel_frame(), false);
+            }
+        }
+        // Drain the viewer's commands every loop pass, not only when a status
+        // snapshot is due: mouse-drag steering sends /head rotate at ~30 ms
+        // intervals, and holding them for the 250 ms status cadence would make
+        // the head lag the pointer.
+        if (view != nullptr) {
             std::string line;
             while (view->next_command(line)) {
                 handle(line);

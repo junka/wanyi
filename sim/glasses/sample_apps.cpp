@@ -1,6 +1,7 @@
 #include "sample_apps.hpp"
 
 #include "actions.hpp"
+#include "archery_game.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -480,8 +481,13 @@ public:
         return intent_of(utterance) != GlassesAction::none && !pending_.menu.active;
     }
     void on_trigger(const Trigger&, const SceneResult* scene, SocContext& ctx) override {
+        // Claim the command. If words were said but another app already claimed
+        // them (a game starting on "开始射箭"), stay out of the way rather than
+        // answering "我在，请说" over it.
+        const bool something_said = !ctx.utterance().empty();
         const std::string said = ctx.take_utterance();
         if (said.empty()) {
+            if (something_said) return;  // claimed by another app: silent
             ctx.show("我在，请说");
             ctx.keep_awake(5000);
             return;
@@ -820,6 +826,11 @@ SampleApps SampleApps::create() {
     apps.skills.push_back(std::make_unique<SoundSkill>());
     apps.skills.push_back(std::make_unique<GazeSkill>());
     apps.pending = std::make_shared<PendingAction>();
+    // The AR archery mini-game: a demo of the SDK's head control (HeadInput)
+    // and the app loop (on_tick). Starts on "开始射箭" / "打僵尸". Registered
+    // before the voice assistant so it claims that command first (the assistant
+    // then sees it claimed and stays out of the way).
+    apps.apps.push_back(std::make_unique<ArcheryGame>());
     apps.apps.push_back(std::make_unique<VoiceAssistant>(*apps.pending));
     apps.apps.push_back(std::make_unique<PersonReminder>());
     apps.apps.push_back(std::make_unique<TextTranslator>(*apps.pending));

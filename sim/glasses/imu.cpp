@@ -365,6 +365,11 @@ ImuSample ImuSimulator::synthesize(SimTime t, Activity mode) {
             out.gy += sign * 2.5f * std::sin(kPi * phase);
         }
     }
+    // A sustained head rotation (mouse-drag steering): a constant yaw rate that
+    // lasts until changed, on top of any brief turn above. Dragging turns the
+    // view continuously; releasing sets it to 0, so the head is still and an
+    // app can aim.
+    if (head_rotation_ != 0.0f) out.gy += head_rotation_;
     // A fall: 400 ms of free fall, a 60 ms impact, then lying still (gravity
     // along z, the head on its side or face up).
     for (SimTime f : script_.falls) {

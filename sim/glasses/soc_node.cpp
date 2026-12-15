@@ -336,10 +336,18 @@ void SocNode::keep_awake(SimTime ms) {
     }
 }
 
-std::string SocNode::take_utterance() {
-    std::string text;
-    text.swap(utterance_);
-    return text;
+std::string SocNode::take_utterance() { return claim_utterance(); }
+
+// Take the words and mark them handled: the first app to claim gets them, later
+// apps get "" (so exactly one app acts on one command -- a game starting on
+// "开始射箭" while the voice assistant also hears it stays out of its way).
+// The words themselves stay in utterance_ (the peek still shows them), so an
+// app that peeks and then finds the claim empty can tell "claimed by another"
+// from "nothing was said".
+std::string SocNode::claim_utterance() {
+    if (utterance_claimed_) return {};
+    utterance_claimed_ = true;
+    return utterance_;
 }
 
 bool SocNode::phone_connected() const { return backends_.phone_up && backends_.phone_up(); }
@@ -357,7 +365,13 @@ bool SocNode::hand_off(const std::string& kind, const std::string& payload) {
 
 void SocNode::show_card(HudLayer layer, HudCard card) {
     if (display_ == nullptr) return;
-    if (log_) log_(now_, "SoC", "界面：" + card.name);
+    // Log the card when it changes, not on every redraw: an app with a loop
+    // (the archery game) rebuilds its card ~20 times a second, and one log
+    // line each turned the log into noise. A different name is a new screen.
+    if (log_ && card.name != shown_card_) {
+        shown_card_ = card.name;
+        log_(now_, "SoC", "界面：" + card.name);
+    }
     display_->set_card(now_, layer, std::move(card));
 }
 
@@ -642,6 +656,12 @@ void SocNode::tick(SimTime now) {
         last_watch_ = now_;
     }
     run_scene();
+    // Apps with a loop of their own (a game, an animation) advance here, every
+    // tick while the SoC is awake. Default on_tick does nothing, so apps without
+    // a loop are unaffected.
+    for (SocApp* app : apps_) {
+        app->on_tick(now_, *this);
+    }
     core_->tick(static_cast<std::uint32_t>(now_));
     if (busy()) {
         last_busy_ = now_;

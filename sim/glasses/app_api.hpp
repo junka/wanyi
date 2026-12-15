@@ -101,11 +101,28 @@ private:
     SimTime quiet_until_ = 0;
 };
 
+// The head, as an app sees it: where it points and how steady it is. Polled
+// from on_tick (or on_trigger) for head-controlled interaction -- a game aims
+// by turning the head and firing while it is still. yaw_deg is the integrated
+// gyro (turning left is positive); pitch_deg positive looking down; rate the
+// current angular speed (rad/s); still_ms how long the head has been still
+// (|gyro| under ~0.25 rad/s). All from the MCU's IMU; zero/unknown when there
+// is no IMU.
+struct HeadInput {
+    float yaw_deg = 0;
+    float pitch_deg = 0;
+    float rate = 0;        // rad/s
+    SimTime still_ms = 0;
+};
+
 // What a SoC app may do.
 class SocContext {
 public:
     virtual ~SocContext() = default;
     virtual SimTime now() const = 0;
+    // The head's orientation and steadiness (HeadInput), from the MCU's IMU.
+    // Zero when there is no IMU. Poll it from on_tick for head control.
+    virtual HeadInput head_input() const { return {}; }
     // Display (sent to the MCU, which drives the panel) and speaker (TTS).
     virtual void show(const std::string& text) = 0;
     virtual void speak(const std::string& text) = 0;
@@ -115,7 +132,20 @@ public:
     virtual std::uint32_t ask(const std::string& text, Escalation where = Escalation::automatic) = 0;
     // Stay awake at least this long (e.g. waiting for a follow-up).
     virtual void keep_awake(SimTime ms) = 0;
-    // What the user said after the wake word (ASR on the SoC), once.
+    // What the user said after the wake word (ASR on the SoC). Three views on
+    // the same words, for the case where more than one app hears one command
+    // (a game starting on "开始射箭" while the voice assistant also hears it):
+    //   utterance()       peek -- the words, without consuming them. Anyone can
+    //                     read it; empty when nothing was said.
+    //   claim_utterance() take the words AND mark them handled: returns them the
+    //                     first time, "" afterwards, so exactly one app acts on
+    //                     a command. An app that decides to handle a command
+    //                     claims it; others that peek first and see it claimed
+    //                     stay out of the way.
+    //   take_utterance()  the old consuming take, kept for compatibility; it is
+    //                     claim_utterance().
+    virtual std::string utterance() const { return {}; }
+    virtual std::string claim_utterance() { return take_utterance(); }
     virtual std::string take_utterance() = 0;
     virtual bool phone_connected() const = 0;
     virtual void log(const std::string& text) = 0;
@@ -215,6 +245,15 @@ public:
     }
     // scene is null when needs_scene was false.
     virtual void on_trigger(const Trigger& trigger, const SceneResult* scene, SocContext& ctx) = 0;
+    // Called every tick while the SoC is awake (docs/glasses-sim.md). For apps
+    // with a loop of their own -- a game, an animation, anything that advances
+    // with time rather than only on triggers. Read the head with ctx.head_input()
+    // and keep the SoC awake with ctx.keep_awake() while it runs. Default: does
+    // nothing, so existing apps are unaffected.
+    virtual void on_tick(SimTime now, SocContext& ctx) {
+        (void)now;
+        (void)ctx;
+    }
     // The agent answered a question this app asked. Return false to let the
     // default output (show + speak) happen, true when the app handled it.
     virtual bool on_reply(const AgentResponse& response, Escalation answered_by, SocContext& ctx) {

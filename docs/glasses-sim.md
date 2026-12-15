@@ -57,6 +57,8 @@
 
 页面通过 `/events`（SSE）接收事件，按虚拟时间淡出显示行。相机画面走 `/stream/camera.h264`：模拟器把已经解码好的帧编码成一路 Annex-B H.264（同一个流给所有页面，只编码一次），页面用 WebCodecs `VideoDecoder` 解码后画到 canvas 上，满 30 fps，没有逐帧请求。MCU 和 SoC 两个小窗不再单独推流，而是从这张 canvas 里采样：MCU 每秒一次、缩成 64×48（N6 的 NN 通路是边长 nn_size 的方形）并转灰度，SoC 清醒时每 100 ms 一次全帧。微显示屏（`/frame/oled.jpg`）仍然走 JPEG——它是面板自己的像素，不是相机画面。
 
+微显示屏的刷新不能挂在状态快照上。它原来在每次状态事件（每 250 ms 仿真时间）里才换图，于是最高 4 Hz：一个由头部控制的应用（射箭游戏）转起头来是一格一格跳的。现在面板像素在一轮主循环里只要版本号变了就编码推送（`enc->submit("oled", …)`），页面用自驱动的 JPEG 轮询（一个请求在飞，`onload` 立刻发下一个）尽快取帧，实测跟着游戏的重绘率约 17–20 fps。查询串（`?r=…`）在 `Viewer::State::serve` 里被剥掉再匹配路径——否则 `/stream/oled?1755` 会被当成一个叫 `oled?1755` 的流，页面就是黑的。
+
 没有 WebCodecs 的浏览器（或 H.264 编码器起不来时）自动退回旧路径：`/frame/<camera|mcu|soc>.jpg` 轮询，相机 15 fps。`/stream/<名字>` 仍是 MJPEG，可以用 `ffplay http://127.0.0.1:8090/stream/camera` 播放。JPEG 由内置的基线编码器在单独线程里生成，只编码最新帧，模拟线程从不等待编码。H.264 流里每个关键帧都自带 SPS/PPS（编码器本来就每个 IDR 前重发一次，切分器再缓存一份、缺了就补），所以中途打开的页面在下一个关键帧（最多 0.5 s）就能开始解码。
 
 编码默认先试 VAAPI（`h264_vaapi`，本机 Intel/AMD 核显），不行就用 x264 `superfast -tune zerolatency -g 15`。实测 640×360 下，H.264 路径整机 CPU 约 24%（模拟器 2%，解码 ffmpeg 15%，编码 ffmpeg 6%），JPEG 路径约 27%；1280 宽下差距更大（36% vs 51%），因为内置 JPEG 编码器是纯软件、没有 SIMD。带宽也从 480 KB/s 降到约 70 KB/s（640 宽）。
@@ -246,7 +248,15 @@ agent.set_preprocessor([](const InferenceRequest& whole, link::PhoneTask& task, 
 | 部分 | 运行在 | 约束 | 能做什么 |
 | --- | --- | --- | --- |
 | `McuSkill` | MCU 感知/传感任务 | 有界、无堆分配、不阻塞（将来按 FreeRTOS 编译） | 看每个小模型结果和传感器事件；`show()`、`haptic()`；填写 `Trigger` 唤醒 SoC |
-| `SocApp` | SoC（Linux） | 普通 C++ | 声明要哪些触发（`wants`），是否需要中模型分析（`needs_scene`）；`show`、`speak`、`ask`（可指定 `Escalation`）、`keep_awake`、`take_utterance`、`sensor(id)`；在 `on_reply` 里处理 Agent 的回答 |
+| `SocApp` | SoC（Linux） | 普通 C++ | 声明要哪些触发（`wants`），是否需要中模型分析（`needs_scene`）；`show`、`speak`、`ask`（可指定 `Escalation`）、`keep_awake`、`take_utterance`/`utterance`/`claim_utterance`、`sensor(id)`、`head_input()`；在 `on_reply` 里处理 Agent 的回答；在 `on_tick` 里跑自己的循环（游戏、动画） |
+
+**头部控制与应用循环**（为体感交互和小游戏加的，都向后兼容）：
+
+- `SocContext::head_input()` → `HeadInput{yaw_deg, pitch_deg, rate, still_ms}`：头部的朝向和稳定度，来自 MCU 的 IMU（yaw 是陀螺仪积分，向左转为正；`still_ms` 是头静止多久，`|gyro| < 0.25 rad/s` 算静止）。在 `on_tick` 里轮询它做头部控制——转动看四周、静止瞄准。没有 IMU 时全零。
+- `SocApp::on_tick(now, ctx)`：SoC 清醒时每个 tick 调用一次（默认空实现，老应用不受影响）。游戏、动画这类"随时间推进而非只随触发"的应用在这里跑循环；用 `ctx.keep_awake()` 保持清醒。
+- 语音命令的共享：`utterance()` 是窥探（不消费），`claim_utterance()`/`take_utterance()` 是认领（消费并标记，第一个认领的应用拿到，后面的拿到空）。多个应用听到同一条命令时（游戏用"开始射箭"启动、语音助手也听到），先认领的处理，其余的让开——游戏在 `SampleApps::create()` 里注册在语音助手之前，所以它能先认领自己的命令。
+- 游戏运行期间独占语音通道：射箭游戏在运行中认领**所有**说法，而不是只认领"结束"。放给语音助手会更糟——在既没有手机也没有网络的会话里（`archery` 就是），助手只能回答"这个问题需要手机或网络，眼镜现在都连不上"，这句话会盖在正在跑的游戏上。所以游戏运行中听到任何话都自己回一句（"正在射箭，转动头部瞄准，说'结束'退出"），退出后语音助手恢复。这是"谁在占屏谁答话"的一条通用规则：一个正在跑的应用应当接管语音，而不是让别人的无关回答覆盖它的界面。
+- 重绘要限速：`on_tick` 每毫秒调用一次，而重建一张卡片是一次整屏光栅化加面板差分。每个 tick 都重绘会把仿真拖慢（实测一次 12 秒的虚拟时间要 44 秒墙钟），面板也就跟不上头部。射箭游戏按 `kDrawMs = 50`（20 Hz）重绘，状态照旧每 tick 推进。
 
 两个上下文都能读传感器：`McuContext::sensor(id)` 读 MCU 上常开的传感器，`SocContext::sensor(id)` 读 SoC 清醒时读的那些（[sensors.md](sensors.md) 第 0 节）。不认识的返回 null。
 
@@ -283,7 +293,7 @@ sim.add_skill(&skill);
 sim.add_app(&app);
 ```
 
-`sample_apps.cpp` 里的示例可以当模板用：语音助手、熟人提醒（指定交给手机，只显示不播报）、文字翻译（外文交给手机或云端，中文直接显示）、危险提醒（MCU 先振动，SoC 再播报）、前方道路（MCU 由道路检测主动唤醒，交给能看图的本地或云端模型，字幕显示不播报）、跌倒求助（MCU 告警，SoC 让手机通知紧急联系人）、看一看（轻触后由本地中模型描述画面）。
+`sample_apps.cpp` 里的示例可以当模板用：语音助手、熟人提醒（指定交给手机，只显示不播报）、文字翻译（外文交给手机或云端，中文直接显示）、危险提醒（MCU 先振动，SoC 再播报）、前方道路（MCU 由道路检测主动唤醒，交给能看图的本地或云端模型，字幕显示不播报）、跌倒求助（MCU 告警，SoC 让手机通知紧急联系人）、看一看（轻触后由本地中模型描述画面）、射箭小游戏（`archery_game.cpp`，头部控制的 demo：说"开始射箭"开始，转头看四周，静止瞄准自动射击，僵尸从四周过来）。
 
 新增感知类别时，在 `sim_types.hpp` 的 `Label` 和 `label_name()` 里加一项，场景脚本就能直接使用它。
 

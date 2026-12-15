@@ -123,6 +123,13 @@ public:
     void add_sound(const SoundSpec& sound) { script_.sounds.push_back(sound); }
     void set_ambient(Ambient ambient, SimTime now);
     void add_head(const HeadAction& action) { script_.head.push_back(action); }
+    // A sustained head rotation, for mouse-drag steering (the viewer's display
+    // area): set the yaw rate (rad/s, positive = turning left) the head holds
+    // from now on. 0 stops it (the head is still -> an app can aim). Unlike a
+    // HeadAction turn (a brief half-sine), this is a constant rate that lasts
+    // until changed, so dragging turns the view continuously.
+    void set_head_rotation(float rad_per_s) { head_rotation_ = rad_per_s; }
+    float head_rotation() const { return head_rotation_; }
     bool worn(SimTime now) const;
     Ambient ambient(SimTime now) const;
     // Appends the sound events with last < t <= now.
@@ -160,6 +167,7 @@ private:
     bool sounds_started_ = false;
     SimTime last_sound_ = 0;
     float gyro_rate_ = 0;
+    float head_rotation_ = 0;  // sustained yaw rate (rad/s) from mouse-drag steering; 0 = still
     std::size_t next_raw_ = 0;
     bool overridden_ = false;
     Activity override_mode_ = Activity::still;

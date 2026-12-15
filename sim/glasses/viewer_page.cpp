@@ -68,9 +68,11 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; pa
   background: rgba(10, 12, 16, .82); color: var(--dim); line-height: 1.4; font-size: 13px; }
 .sub { font-size: 12px; color: var(--dim); margin-top: 6px; }
 
-/* The micro-display itself (monochrome green panel). */
+/* The micro-display itself (monochrome green panel). Dragging it left/right
+   steers the head (the IMU's sustained yaw rate), so a head-controlled app --
+   the archery game -- can be played with the mouse. */
 #oledImg { width: 100%; aspect-ratio: 640 / 480; display: block; background: #000; border-radius: 10px;
-  outline: 1px solid #262a33; image-rendering: pixelated; }
+  outline: 1px solid #262a33; image-rendering: pixelated; cursor: ew-resize; touch-action: none; }
 .drv { margin-top: 6px; font-size: 12px; }
 .dcs { margin-top: 6px; font: 11px/1.45 ui-monospace, Menlo, monospace; color: #59606c; white-space: pre; overflow: hidden; }
 .oled { background: #000; border-radius: 8px; padding: 10px 12px; min-height: 120px;
@@ -261,7 +263,7 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
         <div class="code" id="pairCode">––––––</div>
       </div>
       <img id="oledImg" alt="显示屏像素">
-      <div class="sub" id="hudLayers">640×480 MicroLED · 黑色像素不发光（在光波导上是透明的）</div>
+      <div class="sub" id="hudLayers">640×480 MicroLED · 黑色像素不发光（在光波导上是透明的）· 在画面上按住左右拖动＝转头</div>
       <div class="grid2 drv" id="panelInfo"></div>
       <div class="dcs" id="dcsTrace"></div>
       <div class="sub" style="margin-top:8px">显示记录</div>
@@ -569,6 +571,56 @@ function sayIt() { const v = $('say').value.trim(); if (v) { cmd(v); $('say').va
 $('say').addEventListener('keydown', e => { if (e.key === 'Enter') sayIt(); });
 function scene() { cmd(('/scene ' + $('label').value + ' ' + $('detail').value).trim()); }
 
+// Mouse-drag steering: press and drag on the display to turn the head. The drag
+// speed maps to a sustained yaw rate (rad/s) sent as /head rotate; releasing
+// sets it to 0, so the head is still and a head-controlled app can aim. This is
+// the continuous control the discrete 转头/低头 buttons cannot give.
+//
+// The rate decays on its own when the pointer stops moving: a drag that halts
+// without lifting must stop the head too, or the last non-zero rate would keep
+// it spinning. A short timer flushes it to 0 once no pointermove has arrived.
+(function headDrag() {
+  const img = $('oledImg');
+  let dragging = false, lastX = 0, lastT = 0, sending = false, idle = null;
+  const maxRate = 3.0;  // rad/s at the edge of a fast drag; the IMU integrates it to yaw
+  const send = (rate) => { if (!sending) { sending = true; cmd('/head rotate ' + rate.toFixed(2));
+    setTimeout(() => { sending = false; }, 30); } };
+  // No movement for this long means the drag stopped where it is: stop the head.
+  const armIdle = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => { if (dragging) send(0); }, 90);
+  };
+  img.addEventListener('pointerdown', (e) => {
+    dragging = true; lastX = e.clientX; lastT = performance.now();
+    img.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  img.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const now = performance.now();
+    const dt = Math.max(1, now - lastT);
+    // Horizontal speed in px/ms -> a yaw rate. Dragging right turns right
+    // (negative, since positive yaw is left); a full-width swipe in ~0.3 s is a
+    // brisk turn.
+    const vx = (e.clientX - lastX) / dt;             // px per ms
+    const rate = Math.max(-maxRate, Math.min(maxRate, -vx * 6.0));
+    send(rate);
+    lastX = e.clientX; lastT = now;
+    armIdle();
+    e.preventDefault();
+  });
+  const stop = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    clearTimeout(idle);
+    send(0);                                          // release: the head is still
+    if (e && e.pointerId != null) { try { img.releasePointerCapture(e.pointerId); } catch (_) {} }
+  };
+  img.addEventListener('pointerup', stop);
+  img.addEventListener('pointercancel', stop);
+  img.addEventListener('pointerleave', stop);
+})();
+
 // The MCU's detections, drawn on the camera view and on the MCU's input
 // (both are stretched views of the same frame, so boxes map directly).
 function renderBoxes() {
@@ -833,19 +885,30 @@ function drawHud(ui) {
   $('hudLayers').textContent = '640×400 全彩 · 黑色在光波导上是透明的 · 当前：' + (ui.layers.join(' + ') || '空');
 }
 
-// The micro-display: the panel's pixels (the "oled" stream) and its driver.
-let panelVersion = -1;
-function loadOled(v) {
+// The micro-display: the panel's pixels, polled as fast as the browser will
+// take them. Each response is one JPEG; onload starts the next request, so the
+// rate is set by the simulator (it re-encodes only when the panel changed),
+// not by the 250 ms status snapshot. A multipart/x-mixed-replace stream was
+// tried first and does not render in a plain <img> on Chrome, so the display
+// stayed black; the self-driven poll is what the page already used, just
+// without the status-cadence gate.
+let oledBusy = false;
+function loadOled() {
+  if (oledBusy) return;
+  oledBusy = true;
   const img = $('oledImg');
-  img.onerror = () => setTimeout(() => { if (panelVersion === v) img.src = '/frame/oled.jpg?v=' + v + '&r=' + Date.now(); }, 300);
-  img.src = '/frame/oled.jpg?v=' + v;
-  // The JPEG is encoded off the simulation thread: fetch once more so a
-  // screen that then stays still is not left on the previous frame.
-  setTimeout(() => { if (panelVersion === v) img.src = '/frame/oled.jpg?v=' + v + '&again=1'; }, 400);
+  const next = () => {
+    if (!oledBusy) return;
+    oledBusy = false;
+    setTimeout(loadOled, 16);   // one frame in flight; ~60 Hz ceiling
+  };
+  img.onload = next;
+  img.onerror = next;           // a missing frame (sim restarting) retries
+  img.src = '/frame/oled.jpg?r=' + Date.now();
 }
 function panel(p, ui) {
   if (!p) return;
-  if (p.version !== panelVersion) { panelVersion = p.version; loadOled(p.version); }
+  loadOled();
   $('hudLayers').textContent = p.name + ' · 当前：' + ((ui && ui.layers.join(' + ')) || '空') +
     (p.font ? '' : ' · 未找到中文字体');
   const rows = [
