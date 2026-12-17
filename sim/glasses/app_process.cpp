@@ -57,6 +57,9 @@ struct AppProcess::Impl {
     LogSink owner_log;
     // The hook table SocNode fills in (devices). Read by serve().
     const AppProcess::Host* host = nullptr;
+    Authorizer* auth = nullptr;
+    SimTime keep_awake_max_ms = 60000;
+    std::uint32_t tick_hz = 60;
     // A copy, because the app's process cannot hold a pointer into the host's.
     mutable SensorReading sensor_snapshot;
 
@@ -126,74 +129,100 @@ bool AppProcess::Impl::serve(const appipc::Message& message, appipc::Frame& out)
     out = appipc::Frame{};
     out.type = appipc::MsgType::reply;
     std::string extra;
+    const Authorizer& auth = *this->auth;
+    auto deny = [&](AppCapability cap, const char* why) {
+        if (owner_log) {
+            owner_log(0, "应用宿主", "应用[" + config.name + "] " + capability_name(cap) +
+                                         " 被拒绝（" + why + "）");
+        }
+        extra = ",\"error\":\"denied\"";
+        appipc::append_member(extra, "cap", capability_name(cap));
+        out.json = appipc::reply_payload(message.seq(), false, extra);
+    };
     if (op == "show") {
-        // A toast is the only layer `show(text)` writes to, so the toast grant
-        // is what decides whether the app can put words on the screen.
-        if (config.grant.toast && host != nullptr && host->show) host->show(message.text("text"));
+        if (!auth.check(AppCapability::display_toast)) return deny(AppCapability::display_toast, "show"), true;
+        if (host != nullptr && host->show) host->show(message.text("text"));
     } else if (op == "speak") {
-        // Denied is not silence: without the grant the app's speak is dropped,
-        // which is what "TTS interrupts the wearer" requires.
-        if (config.grant.speak && host != nullptr && host->speak) host->speak(message.text("text"));
+        if (!auth.check(AppCapability::audio_speak)) return deny(AppCapability::audio_speak, "speak"), true;
+        if (host != nullptr && host->speak) host->speak(message.text("text"));
     } else if (op == "log") {
         if (host != nullptr && host->log) host->log(message.text("text"));
     } else if (op == "keep_awake") {
         if (host != nullptr && host->keep_awake) {
-            // The grant caps it and the log says so, rather than silently
-            // doing less than asked (docs/app-host.md §7).
             SimTime ms = static_cast<SimTime>(message.number("ms", 0));
-            if (ms > config.grant.keep_awake_max_ms) {
+            if (ms > keep_awake_max_ms) {
                 if (owner_log) {
                     owner_log(0, "应用宿主",
                               config.name + "：keep_awake " + std::to_string(ms) + " ms 超过授权 " +
-                                  std::to_string(config.grant.keep_awake_max_ms) + " ms，已截断");
+                                  std::to_string(keep_awake_max_ms) + " ms，已截断");
                 }
-                ms = config.grant.keep_awake_max_ms;
+                ms = keep_awake_max_ms;
             }
             host->keep_awake(ms);
         }
     } else if (op == "clear_card") {
         const auto layer = static_cast<HudLayer>(static_cast<int>(message.number("layer", 0)));
+        const AppCapability cap = layer == HudLayer::app ? AppCapability::display_app
+                              : layer == HudLayer::toast ? AppCapability::display_toast
+                              : AppCapability::display_alert;
+        if (!auth.check_layer(layer)) return deny(cap, "layer not granted"), true;
+        // The app layer belongs to the front app (docs §8): a background app
+        // cannot clear the foreground app's card.
+        if (layer == HudLayer::app && host != nullptr && host->foreground && !host->foreground()) {
+            if (owner_log) owner_log(0, "应用宿主", "应用[" + config.name + "] display.app 被拒绝（不在前台）");
+            extra = ",\"error\":\"denied\"";
+            appipc::append_member(extra, "cap", capability_name(AppCapability::display_app));
+            out.json = appipc::reply_payload(message.seq(), false, extra);
+            return true;
+        }
         if (host != nullptr && host->clear_card) host->clear_card(layer);
     } else if (op == "release_focus") {
         if (host != nullptr && host->release_focus) host->release_focus();
     } else if (op == "show_card") {
-        // The card is the binary tail: a bounded CardFrame, the same bytes the
-        // in-process path produces. It is decoded (and thus validated) here
-        // before anything reaches the display.
         CardFrame frame;
         std::string decode_error;
         const auto layer = static_cast<HudLayer>(static_cast<int>(message.number("layer", 0)));
+        const AppCapability cap = layer == HudLayer::app ? AppCapability::display_app
+                              : layer == HudLayer::toast ? AppCapability::display_toast
+                              : AppCapability::display_alert;
+        if (!auth.check_layer(layer)) return deny(cap, "layer not granted"), true;
         if (!decode_card_frame(message.frame.binary.data(), message.frame.binary.size(), frame,
                                decode_error)) {
             last_error = "card refused: " + decode_error;
             if (owner_log) owner_log(0, "应用宿主", config.name + "：卡片被拒绝：" + decode_error);
-        } else if (layer != HudLayer::app && !config.grant.toast) {
-            last_error = "card refused: layer not granted";
         } else if (host != nullptr && host->show_card) {
             host->show_card(layer, std::move(frame.card));
         }
     } else if (op == "ask") {
-        if (!config.grant.ask) {
-            extra = "";  // denied: no id, the app sees "no answer"
-        } else if (host != nullptr && host->ask) {
+        if (!auth.check(AppCapability::agent_ask)) return deny(AppCapability::agent_ask, "ask"), true;
+        if (host != nullptr && host->ask) {
             const auto where = static_cast<Escalation>(static_cast<int>(message.number("escalation", 0)));
             appipc::append_number(extra, "id", host->ask(message.text("text"), where));
         }
     } else if (op == "utterance" || op == "claim_utterance") {
+        if (!auth.check(AppCapability::voice_hear)) return deny(AppCapability::voice_hear, "voice"), true;
         if (host != nullptr && host->utterance) {
             appipc::append_member(extra, "text", host->utterance(op == "claim_utterance"));
         }
     } else if (op == "phone_connected") {
+        if (!auth.check(AppCapability::link_status)) return deny(AppCapability::link_status, "status"), true;
         appipc::append_bool(extra, "value",
                             host != nullptr && host->phone_connected && host->phone_connected());
     } else if (op == "hand_off") {
-        const bool allowed =
-            config.grant.handoff && host != nullptr && host->hand_off &&
-            host->hand_off(message.text("kind"), message.text("payload"));
+        const std::string kind = message.text("kind");
+        if (!auth.check(AppCapability::link_handoff, kind)) {
+            return deny(AppCapability::link_handoff, "kind"), true;
+        }
+        const bool allowed = host != nullptr && host->hand_off &&
+                             host->hand_off(kind, message.text("payload"));
         appipc::append_bool(extra, "value", allowed);
     } else if (op == "sensor") {
+        const std::string id = message.text("id");
+        if (!auth.check(AppCapability::sensor_read, id)) {
+            return deny(AppCapability::sensor_read, "id"), true;
+        }
         const SensorReading* reading =
-            host != nullptr && host->sensor ? host->sensor(message.text("id")) : nullptr;
+            host != nullptr && host->sensor ? host->sensor(id) : nullptr;
         if (reading != nullptr) sensor_snapshot = *reading;
         if (reading == nullptr) {
             appipc::append_bool(extra, "found", false);
@@ -215,12 +244,38 @@ bool AppProcess::Impl::serve(const appipc::Message& message, appipc::Frame& out)
 AppProcess::AppProcess(Config config)
     : impl_(std::make_unique<Impl>()),
       name_(config.name.empty() ? config.executable : config.name),
-      grant_(config.grant),
+      dev_grant_(config.grant),
       limits_(config.limits),
       log_(config.log) {
+    if (config.use_manifest) {
+        const GrantRecord* record = config.has_record ? &config.record : nullptr;
+        authorizer_ = Authorizer::derive(config.manifest, config.policy, record);
+    } else {
+        EffectiveGrant dev;
+        dev.camera = dev_grant_.camera;
+        dev.camera_w = dev_grant_.camera_w;
+        dev.camera_h = dev_grant_.camera_h;
+        dev.camera_fps = 10;
+        dev.camera_slots = dev_grant_.camera_slots;
+        dev.audio_speak = dev_grant_.speak;
+        dev.agent_ask = dev_grant_.ask;
+        dev.link_handoff = dev_grant_.handoff;
+        dev.handoff_kinds = dev_grant_.handoff_kinds;
+        dev.display_toast = dev_grant_.toast;
+        dev.display_app = dev_grant_.app_layer;
+        dev.voice_hear = dev_grant_.voice_hear;
+        dev.link_status = dev_grant_.link_status;
+        dev.sensors = dev_grant_.sensors;
+        dev.tick_hz = dev_grant_.tick_hz;
+        dev.keep_awake_max_ms = dev_grant_.keep_awake_max_ms;
+        authorizer_ = Authorizer::for_dev(dev, config.policy);
+    }
     impl_->owner_log = log_;
     impl_->config = std::move(config);
     impl_->config.name = name_;
+    impl_->auth = &authorizer_;
+    impl_->keep_awake_max_ms = dev_grant_.keep_awake_max_ms;
+    impl_->tick_hz = dev_grant_.tick_hz;
 }
 
 AppProcess::~AppProcess() { stop(); }
@@ -245,10 +300,13 @@ bool AppProcess::start(std::string& error) {
     appipc::Channel host_side, app_side;
     if (!appipc::Channel::pair(host_side, app_side, error)) return false;
 
-    appipc::SharedRing::Geometry geometry;
-    geometry.slot_count = grant_.camera_slots;
-    geometry.slot_bytes = grant_.camera_w * grant_.camera_h * 3;
-    if (!impl_->camera_ring.create(geometry, error)) return false;
+    const EffectiveGrant& grant = authorizer_.grant();
+    if (grant.camera) {
+        appipc::SharedRing::Geometry geometry;
+        geometry.slot_count = grant.camera_slots;
+        geometry.slot_bytes = grant.camera_w * grant.camera_h * 3;
+        if (!impl_->camera_ring.create(geometry, error)) return false;
+    }
 
     impl_->retry_at = 0;
     const pid_t pid = ::fork();
@@ -261,7 +319,9 @@ bool AppProcess::start(std::string& error) {
         // two numbers the client expects; everything else of the host's is
         // gone with the exec.
         ::dup2(app_side.fd(), kChannelFd);
-        ::dup2(impl_->camera_ring.fd(), kCameraFd);
+        // fd 4 only when the camera was granted: an app without the
+        // permission has no ring to map (docs/app-host.md §6.5).
+        if (grant.camera) ::dup2(impl_->camera_ring.fd(), kCameraFd);
         std::string exe = impl_->config.executable;
         char* argv[] = {const_cast<char*>(exe.c_str()), nullptr};
         // The child gets exactly the environment it was configured with --
@@ -295,17 +355,42 @@ bool AppProcess::start(std::string& error) {
     hello.type = appipc::MsgType::hello;
     std::string json = "{\"proto\":1";
     appipc::append_member(json, "app", name_);
-    appipc::append_bool(json, "camera", grant_.camera);
-    appipc::append_number(json, "camera_w", static_cast<double>(grant_.camera_w));
-    appipc::append_number(json, "camera_h", static_cast<double>(grant_.camera_h));
-    appipc::append_number(json, "camera_slots", static_cast<double>(grant_.camera_slots));
-    appipc::append_number(json, "tick_hz", static_cast<double>(grant_.tick_hz));
-    appipc::append_number(json, "keep_awake_max_ms", static_cast<double>(grant_.keep_awake_max_ms));
-    appipc::append_bool(json, "speak", grant_.speak);
-    appipc::append_bool(json, "ask", grant_.ask);
-    appipc::append_bool(json, "handoff", grant_.handoff);
-    appipc::append_bool(json, "toast", grant_.toast);
-    json += '}';
+    appipc::append_bool(json, "camera", grant.camera);
+    appipc::append_number(json, "camera_w", static_cast<double>(grant.camera_w));
+    appipc::append_number(json, "camera_h", static_cast<double>(grant.camera_h));
+    appipc::append_number(json, "camera_slots", static_cast<double>(grant.camera_slots));
+    appipc::append_number(json, "tick_hz", static_cast<double>(grant.tick_hz));
+    appipc::append_number(json, "keep_awake_max_ms", static_cast<double>(grant.keep_awake_max_ms));
+    appipc::append_bool(json, "speak", grant.audio_speak);
+    appipc::append_bool(json, "ask", grant.agent_ask);
+    appipc::append_bool(json, "handoff", grant.link_handoff);
+    appipc::append_bool(json, "toast", grant.display_toast);
+    appipc::append_bool(json, "app_layer", grant.display_app);
+    appipc::append_bool(json, "voice_hear", grant.voice_hear);
+    appipc::append_bool(json, "link_status", grant.link_status);
+    json += ",\"kinds\":[";
+    for (std::size_t i = 0; i < grant.handoff_kinds.size(); ++i) {
+        if (i > 0) json += ',';
+        appipc::append_string_raw(json, grant.handoff_kinds[i]);
+    }
+    json += "],\"sensors\":[";
+    for (std::size_t i = 0; i < grant.sensors.size(); ++i) {
+        if (i > 0) json += ',';
+        appipc::append_string_raw(json, grant.sensors[i]);
+    }
+    json += "],\"caps\":[";
+    bool first_cap = true;
+    for (int i = 0; i < static_cast<int>(AppCapability::count); ++i) {
+        const auto cap = static_cast<AppCapability>(i);
+        bool allowed = authorizer_.check(cap);
+        if (cap == AppCapability::sensor_read) allowed = !grant.sensors.empty();
+        if (cap == AppCapability::link_handoff) allowed = grant.link_handoff && !grant.handoff_kinds.empty();
+        if (!allowed) continue;
+        if (!first_cap) json += ',';
+        first_cap = false;
+        appipc::append_string_raw(json, capability_name(cap));
+    }
+    json += "]}";
     hello.json = std::move(json);
     if (!impl_->send_frame(hello)) {
         error = "hello: " + impl_->last_error;
@@ -443,7 +528,20 @@ void AppProcess::restart_if_due(SimTime now) {
 
 void AppProcess::push_camera_frame(const Frame& frame) {
     if (!impl_->alive || !impl_->camera_ring.valid()) return;
+    if (!authorizer_.check(AppCapability::camera_frames)) return;
     impl_->camera_ring.write(frame.rgb.data(), frame.rgb.size());
+}
+
+bool AppProcess::camera_allowed() const { return authorizer_.check(AppCapability::camera_frames); }
+
+bool AppProcess::camera_ring_has_frame() const {
+    return impl_->camera_ring.published_seq() > 0;
+}
+
+void AppProcess::clear_camera_ring() {
+    // Zero the whole mapping, header included: the app's read then sees
+    // write_seq == 0 and gets nothing, not a stale picture (docs §4.6).
+    if (impl_->camera_ring.valid()) impl_->camera_ring.zero();
 }
 
 // ---------------------------------------------------------------- SocApp
@@ -621,6 +719,63 @@ bool AppProcess::on_reply(const AgentResponse& response, Escalation answered_by,
     }
     return reply.boolean("handled", false);
 }
+
+bool AppProcess::revoke_capability(AppCapability cap, const std::string& detail) {
+    const std::string cap_name = capability_name(cap);
+    if (!authorizer_.revoke(cap, detail)) return false;
+    if (cap == AppCapability::camera_frames) clear_camera_ring();
+    // Persist the revocation if a store was configured (decision false for
+    // the whole capability).
+    if (!impl_->config.grant_store_path.empty() && impl_->config.use_manifest && detail.empty()) {
+        GrantRecord record = impl_->config.record;
+        record.decisions[cap_name] = false;
+        std::string store_error;
+        GrantStore store(impl_->config.grant_store_path);
+        if (!store.upsert(record, store_error)) {
+            if (impl_->owner_log) impl_->owner_log(0, "应用宿主", "授权写盘失败：" + store_error);
+        } else {
+            impl_->config.record = record;
+        }
+    }
+    // Tell the running app (it may ignore it; the host enforces regardless).
+    if (impl_->alive && impl_->channel.valid()) {
+        appipc::Frame event;
+        event.type = appipc::MsgType::event;
+        std::string json = "{\"event\":\"grant_changed\"";
+        appipc::append_bool(json, "granted", false);
+        appipc::append_member(json, "cap", cap_name);
+        json += '}';
+        event.json = std::move(json);
+        std::string send_error;
+        (void)impl_->channel.send(event, send_error);
+    }
+    if (impl_->owner_log) {
+        impl_->owner_log(0, "应用宿主", "应用[" + name_ + "] " + cap_name + " 已被撤销");
+    }
+    return true;
+}
+
+bool AppProcess::restore_capability(AppCapability cap, const std::string& detail) {
+    const std::string cap_name = capability_name(cap);
+    if (!authorizer_.restore(cap, detail)) return false;
+    if (impl_->alive && impl_->channel.valid()) {
+        appipc::Frame event;
+        event.type = appipc::MsgType::event;
+        std::string json = "{\"event\":\"grant_changed\"";
+        appipc::append_bool(json, "granted", true);
+        appipc::append_member(json, "cap", cap_name);
+        json += '}';
+        event.json = std::move(json);
+        std::string send_error;
+        (void)impl_->channel.send(event, send_error);
+    }
+    if (impl_->owner_log) {
+        impl_->owner_log(0, "应用宿主", "应用[" + name_ + "] " + cap_name + " 已恢复");
+    }
+    return true;
+}
+
+const Authorizer& AppProcess::authorizer() const { return authorizer_; }
 
 void AppProcess::note_crash() {
     // The process stopped answering a callback: it did not exit cleanly, it

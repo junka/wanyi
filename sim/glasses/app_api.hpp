@@ -249,10 +249,50 @@ inline const char* resume_reason_name(ResumeReason why) noexcept {
     return "?";
 }
 
+// The closed capability catalog's names (docs/app-host.md §6.5). An app asks
+// ctx.granted(capability::kCameraFrames) instead of guessing from a call's
+// outcome; the host's ruling is the `caps` array of the hello message.
+namespace capability {
+inline constexpr const char* kDisplayApp = "display.app";
+inline constexpr const char* kDisplayToast = "display.toast";
+inline constexpr const char* kDisplayAlert = "display.alert";
+inline constexpr const char* kAudioSpeak = "audio.speak";
+inline constexpr const char* kVoiceHear = "voice.hear";
+inline constexpr const char* kCameraFrames = "camera.frames";
+inline constexpr const char* kAgentAsk = "agent.ask";
+inline constexpr const char* kSensorRead = "sensor.read";
+inline constexpr const char* kLinkStatus = "link.status";
+inline constexpr const char* kLinkHandoff = "link.handoff";
+}  // namespace capability
+
+// What the host said about the app's last SocContext request. A capability the
+// app did not get is answered `denied` explicitly (host reply ok=false,
+// error="denied") and shows up here -- never as a silent no-op the app cannot
+// tell from success (docs/app-host.md §6.5).
+enum class CallStatus : std::uint8_t { ok, denied, failed };
+inline const char* call_status_name(CallStatus status) noexcept {
+    switch (status) {
+        case CallStatus::ok: return "ok";
+        case CallStatus::denied: return "denied";
+        case CallStatus::failed: return "failed";
+    }
+    return "?";
+}
+
 // What a SoC app may do.
 class SocContext {
 public:
     virtual ~SocContext() = default;
+    // Whether the host granted `capability` right now (one of capability::k*).
+    // In-process compiled-in apps are first-party and always allowed. A
+    // process-mode app reads the host's ruling from the hello and sees
+    // runtime revocations as events, so this is a local, cheap check.
+    virtual bool granted(const char* cap) const {
+        (void)cap;
+        return true;
+    }
+    // The outcome of the last synchronous/awaited capability call.
+    virtual CallStatus last_status() const { return CallStatus::ok; }
     virtual SimTime now() const = 0;
     // The head's orientation and steadiness (HeadInput), from the MCU's IMU.
     // Zero when there is no IMU. Poll it from on_tick for head control.

@@ -16,6 +16,7 @@
 #include "card_frame.hpp"
 
 #include <cstdio>
+#include <set>
 #include <cstring>
 #include <vector>
 
@@ -32,6 +33,24 @@ void default_log(const char* text) {
 class ClientContext final : public SocContext {
 public:
     ClientContext(appipc::Channel& channel, SimTime now) : channel_(channel), now_(now) {}
+
+    void set_grant(const agent::claude::json::Value& hello);
+    void revoke(const std::string& cap) {
+        caps_.erase(cap);
+        if (cap == capability::kCameraFrames) {
+            cached_.reset();
+            ring_ = nullptr;
+        }
+    }
+    void note_status(appipc::Message& reply) const {
+        if (reply.boolean("ok", true)) {
+            status_ = CallStatus::ok;
+        } else {
+            status_ = reply.text("error") == "denied" ? CallStatus::denied : CallStatus::failed;
+        }
+    }
+    bool granted(const char* cap) const override { return caps_.count(cap) != 0; }
+    CallStatus last_status() const override { return status_; }
 
     void set_now(SimTime now) { now_ = now; }
     void set_head(const HeadInput& head) { head_ = head; }
@@ -57,10 +76,18 @@ public:
     bool hand_off(const std::string& kind, const std::string& payload) override;
     void show_card(HudLayer layer, HudCard card) override;
     void clear_card(HudLayer layer) override;
+    const SensorReading* sensor(const std::string& id) const override;
     void release_focus() override;
 
 private:
     void oneway(const char* op, const std::string& text);
+    // Sends a capability call by name; records the host's ok/denied ruling in
+    // status_ (used by callers that need only the status).
+    bool call_op(const std::string& json, appipc::Message& reply) const {
+        return call(json, reply);
+    }
+    std::set<std::string> caps_;
+    mutable CallStatus status_ = CallStatus::ok;
     std::string ask_text(const char* op) const;
     bool ask_bool(const char* op) const;
     // Sends a call and waits for its reply. Returns false when the channel is
@@ -75,6 +102,7 @@ private:
     std::uint32_t h_ = 0;
     mutable FramePtr cached_;
     mutable SimTime cached_at_ = 0;
+    mutable SensorReading sensor_snapshot_;
 };
 
 void ClientContext::oneway(const char* op, const std::string& text) {
@@ -100,7 +128,9 @@ bool ClientContext::call(const std::string& json, appipc::Message& reply) const 
     // is gone, which the next read in the loop will confirm.
     appipc::Frame answer;
     if (!channel_.recv(answer, 5000, error)) return false;
-    return appipc::parse_message(answer, reply);
+    if (!appipc::parse_message(answer, reply)) return false;
+    note_status(reply);
+    return true;
 }
 
 std::string ClientContext::ask_text(const char* op) const {
@@ -117,7 +147,7 @@ bool ClientContext::ask_bool(const char* op) const {
     appipc::append_member(json, "op", op);
     json += '}';
     appipc::Message reply;
-    return call(json, reply) && reply.boolean("value", false);
+    return call(json, reply) && reply.boolean("ok", true) && reply.boolean("value", false);
 }
 
 std::uint32_t ClientContext::ask(const std::string& text, Escalation where) {
@@ -128,6 +158,7 @@ std::uint32_t ClientContext::ask(const std::string& text, Escalation where) {
     json += '}';
     appipc::Message reply;
     if (!call(json, reply)) return 0;
+    if (!reply.boolean("ok", true)) return 0;
     return static_cast<std::uint32_t>(reply.number("id", 0));
 }
 
@@ -151,7 +182,7 @@ bool ClientContext::hand_off(const std::string& kind, const std::string& payload
     appipc::append_member(json, "payload", payload);
     json += '}';
     appipc::Message reply;
-    return call(json, reply) && reply.boolean("value", false);
+    return call(json, reply) && reply.boolean("ok", true) && reply.boolean("value", false);
 }
 
 void ClientContext::show_card(HudLayer layer, HudCard card) {
@@ -202,7 +233,39 @@ void ClientContext::release_focus() {
     (void)channel_.send(frame, error);
 }
 
+const SensorReading* ClientContext::sensor(const std::string& id) const {
+    if (!granted(capability::kSensorRead)) {
+        status_ = CallStatus::denied;
+        return nullptr;
+    }
+    std::string json = "{\"seq\":0";
+    appipc::append_member(json, "op", "sensor");
+    appipc::append_member(json, "id", id);
+    json += '}';
+    appipc::Message reply;
+    if (!call(json, reply) || !reply.boolean("ok", true) || !reply.boolean("found", false)) {
+        return nullptr;
+    }
+    sensor_snapshot_ = SensorReading{};
+    sensor_snapshot_.id = id;
+    sensor_snapshot_.t = static_cast<SimTime>(reply.number("t", 0));
+    sensor_snapshot_.count = static_cast<std::uint8_t>(reply.number("count", 0));
+    sensor_snapshot_.valid = true;
+    return &sensor_snapshot_;
+}
+
+void ClientContext::set_grant(const agent::claude::json::Value& hello) {
+    caps_.clear();
+    const agent::claude::json::Value* caps = hello.get("caps");
+    if (caps != nullptr && caps->kind == agent::claude::json::Value::Kind::array) {
+        for (const agent::claude::json::Value& v : caps->array) {
+            if (v.kind == agent::claude::json::Value::Kind::string) caps_.insert(v.string);
+        }
+    }
+}
+
 FramePtr ClientContext::camera_frame() const {
+    if (!granted(capability::kCameraFrames)) return nullptr;
     if (ring_ == nullptr || !ring_->valid()) return nullptr;
     std::size_t size = 0;
     const std::uint8_t* slot = const_cast<appipc::SharedRing*>(ring_)->read(size);
@@ -291,6 +354,7 @@ int run_app_process(SocApp& app, const AppProcessOptions& options) {
     }
 
     ClientContext ctx(channel, 0);
+    ctx.set_grant(grant.root);
     ctx.set_camera(camera ? &camera_ring : nullptr,
                    static_cast<std::uint32_t>(grant.number("camera_w", 0)),
                    static_cast<std::uint32_t>(grant.number("camera_h", 0)));
@@ -321,6 +385,14 @@ int run_app_process(SocApp& app, const AppProcessOptions& options) {
         if (!appipc::parse_message(frame, message)) {
             log(message.error.c_str());
             return 1;
+        }
+        if (frame.type == appipc::MsgType::event) {
+            // Out-of-band host events: a runtime revocation. The app sees it
+            // through ctx.granted() (the host enforces regardless).
+            if (message.text("event") == "grant_changed" && !message.boolean("granted", true)) {
+                ctx.revoke(message.text("cap"));
+            }
+            continue;
         }
         if (frame.type != appipc::MsgType::call) {
             log("unexpected message from the host");

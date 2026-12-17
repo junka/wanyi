@@ -477,6 +477,17 @@ bool SharedRing::attach(int fd, const Geometry& geometry, bool writable, std::st
     return true;
 }
 
+std::uint64_t SharedRing::published_seq() const {
+    if (base_ == nullptr) return 0;
+    return get_u64(base_);
+}
+
+void SharedRing::zero() {
+    if (base_ == nullptr) return;
+    std::memset(base_, 0, bytes_);
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
 bool SharedRing::write(const void* data, std::size_t size) {
     if (base_ == nullptr || !writable_) return false;
     if (size > geometry_.slot_bytes) return false;  // never truncate

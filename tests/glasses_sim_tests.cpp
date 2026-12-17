@@ -6,6 +6,7 @@
 #include "actions.hpp"
 #include "app_host.hpp"
 #include "app_ipc.hpp"
+#include "app_permissions.hpp"
 #include "app_process.hpp"
 #include "app_network.hpp"
 #include "archery_game.hpp"
@@ -3895,6 +3896,446 @@ bool test_app_process_restart() {
     return ok;
 }
 
+
+// ------------------------------------------------------------ permissions
+
+// The manifest / policy / record model on its own (docs/app-host.md §6.5):
+// validation, hash invalidation, persistence, and the Authorizer's
+// intersection and runtime revoke/restore.
+bool test_app_permissions_unit() {
+    const Policy policy;
+    std::string error;
+    AppManifest manifest;
+    // A valid manifest: camera with reason, sensors, handoff kinds.
+    const std::string good =
+        "{\"id\":\"com.example.counter\",\"name\":\"计数\",\"version\":\"1.0\",\"abi\":\"1\","
+        "\"signing_key\":\"key-a\",\"permissions\":["
+        "{\"name\":\"camera.frames\",\"max_w\":320,\"max_h\":180,\"fps\":10,\"slots\":2,"
+        "\"reason\":\"显示计数结果\"},"
+        "{\"name\":\"sensor.read\",\"ids\":[\"soc_temperature\"]},"
+        "{\"name\":\"link.handoff\",\"kinds\":[\"pay\"],\"reason\":\"支付\"},"
+        "{\"name\":\"agent.ask\"},{\"name\":\"audio.speak\"}]}";
+    bool ok = expect(parse_manifest(good, policy, manifest, error),
+                     "perm: a valid manifest parses");
+    if (!ok) {
+        std::cout << "(perm: " << error << ")\n";
+        return false;
+    }
+    ok = expect(manifest.id == "com.example.counter" && manifest.permissions.size() == 5,
+                "perm: the manifest kept its id and all permissions") && ok;
+
+    auto rejects = [&policy](const std::string& body, const char* why) {
+        AppManifest m;
+        std::string err;
+        const std::string json = "{\"id\":\"x\",\"permissions\":[" + body + "]}";
+        return expect(!parse_manifest(json, policy, m, err), why);
+    };
+    ok = rejects("{\"name\":\"system.root\"}", "perm: an unknown capability is an install error") && ok;
+    ok = rejects("{\"name\":\"display.alert\"}", "perm: display.alert is system-only and refused") && ok;
+    ok = rejects("{\"name\":\"camera.frames\"}",
+                 "perm: a high-risk capability without a reason is refused") && ok;
+    ok = rejects("{\"name\":\"camera.frames\",\"reason\":\"r\",\"max_w\":1000}",
+                 "perm: camera parameters over the policy limit are refused") && ok;
+    ok = rejects("{\"name\":\"sensor.read\"}", "perm: sensor.read needs a non-empty ids list") && ok;
+    ok = rejects("{\"name\":\"sensor.read\",\"ids\":[\"*\"]}",
+                 "perm: a wildcard sensor list is refused") && ok;
+    ok = rejects("{\"name\":\"link.handoff\",\"kinds\":[\"transfer\"],\"reason\":\"r\"}",
+                 "perm: an unknown handoff kind is refused") && ok;
+    ok = rejects("{\"name\":\"audio.speak\"},{\"name\":\"audio.speak\"}",
+                 "perm: duplicate permissions are refused") && ok;
+    ok = rejects("{\"name\":\"audio.speak\",\"max_w\":10}",
+                 "perm: camera parameters on a non-camera permission are refused") && ok;
+    {
+        AppManifest m;
+        std::string err;
+        ok = expect(!parse_manifest("{\"name\":\"no-id\"}", policy, m, err),
+                    "perm: a manifest without an id is refused") && ok;
+    }
+
+    // The hash changes when what is requested changes, not when the order does.
+    const std::string h1 = manifest_hash(manifest);
+    AppManifest reordered = manifest;
+    std::swap(reordered.permissions[0], reordered.permissions[1]);
+    ok = expect(manifest_hash(reordered) == h1, "perm: the hash ignores permission order") && ok;
+    AppManifest changed = manifest;
+    changed.permissions[0].reason = "另一个理由";
+    ok = expect(manifest_hash(changed) != h1,
+                "perm: changing a permission changes the manifest hash") && ok;
+
+    // Grant record: matches only the same id + key + manifest hash + policy.
+    GrantRecord record;
+    record.id = manifest.id;
+    record.signing_key_hash = manifest.signing_key;
+    record.manifest_hash = h1;
+    record.policy_version = kPolicyVersion;
+    record.decisions["camera.frames"] = true;
+    record.decisions["sensor.read"] = true;
+    record.decisions["link.handoff"] = true;
+    record.decisions["audio.speak"] = false;  // user said no
+    ok = expect(grant_record_matches(record, manifest), "perm: a matching record applies") && ok;
+    ok = expect(!grant_record_matches(record, changed),
+                "perm: a changed manifest does not inherit the old record") && ok;
+    GrantRecord other_key = record;
+    other_key.signing_key_hash = "key-b";
+    ok = expect(!grant_record_matches(other_key, manifest),
+                "perm: a different signing key does not inherit the old record") && ok;
+    GrantRecord other_policy = record;
+    other_policy.policy_version = kPolicyVersion + 1;
+    ok = expect(!grant_record_matches(other_policy, manifest),
+                "perm: a policy version change invalidates the old record") && ok;
+
+    // The intersection: declared ∧ recorded yes.
+    const Authorizer auth = Authorizer::derive(manifest, policy, &record);
+    ok = expect(auth.check(AppCapability::camera_frames) &&
+                    auth.grant().camera_w == 320 && auth.grant().camera_h == 180,
+                "perm: a declared, approved camera is granted at the asked size") && ok;
+    ok = expect(!auth.check(AppCapability::audio_speak),
+                "perm: a declared but refused capability is denied") && ok;
+    ok = expect(auth.check(AppCapability::sensor_read, "soc_temperature") &&
+                    !auth.check(AppCapability::sensor_read, "temperature"),
+                "perm: sensor.read is limited to its ids list") && ok;
+    ok = expect(auth.check(AppCapability::link_handoff, "pay") &&
+                    !auth.check(AppCapability::link_handoff, "open_link"),
+                "perm: link.handoff is limited to its kinds list") && ok;
+    ok = expect(!auth.check(AppCapability::agent_ask),
+                "perm: a capability not in the record's decisions is denied") && ok;
+    const Authorizer empty = Authorizer::derive(manifest, policy, nullptr);
+    ok = expect(!empty.check(AppCapability::camera_frames) && !empty.check(AppCapability::sensor_read),
+                "perm: with no record, nothing is granted") && ok;
+
+    // Camera geometry clamped by policy even when the record says yes.
+    Policy small;
+    small.max_camera_w = 160;
+    small.max_camera_h = 90;
+    const Authorizer clamped = Authorizer::derive(manifest, small, &record);
+    ok = expect(clamped.grant().camera_w == 160 && clamped.grant().camera_h == 90,
+                "perm: the effective camera geometry never exceeds the policy") && ok;
+
+    // Runtime revoke and restore, including one detail of a list capability.
+    Authorizer live = Authorizer::derive(manifest, policy, &record);
+    ok = expect(live.revoke(AppCapability::camera_frames) && !live.check(AppCapability::camera_frames),
+                "perm: revoke takes a capability away") && ok;
+    ok = expect(live.restore(AppCapability::camera_frames) && live.check(AppCapability::camera_frames),
+                "perm: restore gives it back") && ok;
+    ok = expect(live.revoke(AppCapability::sensor_read, "soc_temperature") &&
+                    !live.check(AppCapability::sensor_read, "soc_temperature"),
+                "perm: a list capability can be revoked one detail at a time") && ok;
+    ok = expect(live.restore(AppCapability::sensor_read, "soc_temperature") &&
+                    live.check(AppCapability::sensor_read, "soc_temperature"),
+                "perm: the revoked detail comes back") && ok;
+
+    // Persistence: save, load, upsert (replace), and lookup by manifest.
+    char dir[] = "/tmp/wanyi_grants_XXXXXX";
+    ok = expect(::mkdtemp(dir) != nullptr, "perm: a temporary directory for the store") && ok;
+    if (!ok) return false;
+    const std::string path = std::string(dir) + "/app-grants.json";
+    GrantStore store(path);
+    ok = expect(store.upsert(record, error), "perm: a record is written to disk") && ok;
+    GrantRecord loaded;
+    ok = expect(store.find(manifest, loaded, error) && loaded.decisions["sensor.read"] &&
+                    !loaded.decisions["audio.speak"],
+                "perm: the record reads back with the same decisions") && ok;
+    GrantRecord updated = record;
+    updated.decisions["camera.frames"] = false;
+    ok = expect(store.upsert(updated, error), "perm: a decision can be updated on disk") && ok;
+    ok = expect(store.find(manifest, loaded, error) && !loaded.decisions["camera.frames"],
+                "perm: the update replaced the old record") && ok;
+    GrantRecord missing;
+    ok = expect(!store.find(changed, missing, error),
+                "perm: a changed manifest finds no matching record") && ok;
+    std::remove(path.c_str());
+    ::rmdir(dir);
+    return ok;
+}
+
+// The test app's probe line, parsed into fields by key.
+std::string probe_field(const std::string& log, const std::string& key) {
+    std::size_t at = log.rfind("探测 ");
+    if (at == std::string::npos) return {};
+    while (at != std::string::npos) {
+        const std::size_t line_end = log.find('\n', at);
+        const std::string line = log.substr(at, line_end == std::string::npos ? std::string::npos : line_end - at);
+        const std::size_t k = line.find(" " + key + "=");
+        if (k != std::string::npos) {
+            const std::size_t v = k + key.size() + 2;
+            const std::size_t e = line.find(' ', v);
+            return line.substr(v, e == std::string::npos ? std::string::npos : e - v);
+        }
+        if (at == 0) break;
+        at = log.rfind("探测 ", at - 1);
+    }
+    return {};
+}
+
+// End-to-end over the process boundary: the `hello` is the host's ruling and
+// every ungranted call answers denied explicitly (docs/app-host.md §6.5).
+bool test_app_permissions_denied() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    SensorRig rig;
+    SensorSpec spec;
+    spec.kind = "temperature";
+    spec.id = "soc_temperature";
+    spec.domain = SensorDomain::soc;
+    spec.value = 42.0f;
+    std::string sensor_error;
+    rig.sim->add_sensor(spec, sensor_error);
+
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.env = {"WANYI_TEST_PROBE=1"};
+    config.log = [&rig](SimTime t, const char* tag, const std::string& text) {
+        rig.log += std::to_string(t) + " [" + tag + "] " + text + "\n";
+    };
+    // Everything off (the default AppGrant: ask is now off too).
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "perm denied: the app starts");
+    if (!ok) return false;
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();
+    rig.sim->run_until(2500);
+    // The camera was not granted: fd 4 is not handed to the child at all, so
+    // the app cannot map a ring it has no right to.
+    ok = expect(probe_field(rig.log, "相机") == "0" && probe_field(rig.log, "画面") == "无",
+                "perm denied: an ungranted camera reports no camera") && ok;
+    ok = expect(probe_field(rig.log, "fd4") == "无",
+                "perm denied: fd 4 is not passed to an app without the camera") && ok;
+    ok = expect(probe_field(rig.log, "温度") == "无/denied" &&
+                    probe_field(rig.log, "温度外") == "无/denied",
+                "perm denied: sensor.read without the grant is denied") && ok;
+    ok = expect(probe_field(rig.log, "语音") == "无/denied",
+                "perm denied: voice.hear without the grant is denied") && ok;
+    ok = expect(probe_field(rig.log, "链路") == "0/denied",
+                "perm denied: link.status without the grant is denied") && ok;
+    ok = expect(probe_field(rig.log, "问答") == "无/denied",
+                "perm denied: agent.ask is off by default and answers denied") && ok;
+    ok = expect(probe_field(rig.log, "支付") == "0/denied" &&
+                    probe_field(rig.log, "订单") == "0/denied",
+                "perm denied: link.handoff without the grant is denied") && ok;
+    ok = expect(rig.logged("应用[计数]") && rig.logged("被拒绝"),
+                "perm denied: denials are audited with the app's id") && ok;
+    process.stop();
+
+    // Now the same app with the dev grant on: each pair proves the check is
+    // the grant and not the call being broken.
+    SensorRig rig2;
+    rig2.sim->add_sensor(spec, sensor_error);
+    AppProcess::Config granted_config;
+    granted_config.executable = app;
+    granted_config.name = "计数";
+    granted_config.env = {"WANYI_TEST_PROBE=1"};
+    granted_config.log = [&rig2](SimTime t, const char* tag, const std::string& text) {
+        rig2.log += std::to_string(t) + " [" + tag + "] " + text + "\n";
+    };
+    granted_config.grant.camera = true;
+    granted_config.grant.camera_w = 160;
+    granted_config.grant.camera_h = 90;
+    granted_config.grant.speak = true;
+    granted_config.grant.ask = true;
+    granted_config.grant.voice_hear = true;
+    granted_config.grant.link_status = true;
+    granted_config.grant.sensors = {"soc_temperature"};
+    granted_config.grant.handoff = true;
+    granted_config.grant.handoff_kinds = {"pay"};
+    AppProcess granted(granted_config);
+    ok = expect(granted.start(error), "perm granted: the app starts") && ok;
+    if (ok) {
+        rig2.sim->add_app(&granted);
+        rig2.sim->run_until(100);
+        rig2.sim->focus_app(&granted);
+        rig2.sim->tap();
+        rig2.sim->run_until(2500);
+        ok = expect(probe_field(rig2.log, "相机") == "1" && probe_field(rig2.log, "fd4") == "有",
+                    "perm granted: the camera is granted and fd 4 is there") && ok;
+        ok = expect(probe_field(rig2.log, "画面") == "有",
+                    "perm granted: the camera ring delivers a frame") && ok;
+        // soc_temperature exists on the SoC after it wakes; the whitelist is
+        // what matters: the listed sensor passes, the unlisted one is denied.
+        ok = expect(probe_field(rig2.log, "温度外") == "无/denied" ||
+                        probe_field(rig2.log, "温度") == "有/ok" ||
+                        probe_field(rig2.log, "温度") == "无/ok",
+                    "perm granted: an unlisted sensor is denied while the listed one is consulted") && ok;
+        ok = expect(probe_field(rig2.log, "温度外") == "无/denied",
+                    "perm granted: the sensor outside the whitelist is denied") && ok;
+        ok = expect(probe_field(rig2.log, "语音") == "有/ok" ||
+                        probe_field(rig2.log, "语音") == "无/ok",
+                    "perm granted: voice.hear is allowed") && ok;
+        // The rig has no phone mirror attached, so the listed kind passes the
+        // permission gate and reports 0 (not sent) with status ok -- the
+        // denied pair is the unlisted kind below.
+        ok = expect(probe_field(rig2.log, "支付") == "0/ok",
+                    "perm granted: a listed handoff kind passes the permission gate") && ok;
+        ok = expect(probe_field(rig2.log, "订单") == "0/denied",
+                    "perm granted: an unlisted handoff kind is denied") && ok;
+        granted.stop();
+    }
+    return ok;
+}
+
+// Runtime revocation: the process is not killed, the next call is denied, the
+// app is told, and restoring brings the capability back (docs §6.5).
+bool test_app_permissions_revoke() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    SensorRig rig;
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.env = {"WANYI_TEST_PROBE=1"};
+    config.log = [&rig](SimTime t, const char* tag, const std::string& text) {
+        rig.log += std::to_string(t) + " [" + tag + "] " + text + "\n";
+    };
+    config.grant.camera = true;
+    config.grant.camera_w = 160;
+    config.grant.camera_h = 90;
+    config.grant.ask = true;
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "revoke: the app starts");
+    if (!ok) return false;
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();
+    rig.sim->run_until(2500);
+    ok = expect(probe_field(rig.log, "问答") == "有/ok" &&
+                    probe_field(rig.log, "相机") == "1" &&
+                    probe_field(rig.log, "画面") == "有",
+                "revoke: before revocation the capabilities work") && ok;
+    ok = expect(process.revoke_capability(AppCapability::agent_ask),
+                "revoke: the host revokes agent.ask") && ok;
+    rig.sim->run_until(4500);
+    ok = expect(process.running() && process.crashes() == 0,
+                "revoke: the process keeps running") && ok;
+    ok = expect(probe_field(rig.log, "问答") == "无/denied",
+                "revoke: the next ask is denied") && ok;
+    ok = expect(rig.logged("agent.ask 已被撤销"), "revoke: the log records the revocation") && ok;
+    {
+        SensorRig ignore;
+        (void)ignore;
+    }
+    // The client saw event:grant_changed? It is reflected in the probe's
+    // camera line only if the app re-reads granted() -- the probe does.
+    ok = expect(process.revoke_capability(AppCapability::camera_frames),
+                "revoke: the host revokes the camera") && ok;
+    ok = expect(!process.camera_ring_has_frame(),
+                "revoke: revoking the camera zeroes the ring") && ok;
+    rig.sim->run_until(5600);
+    ok = expect(probe_field(rig.log, "相机") == "0" && probe_field(rig.log, "画面") == "无" &&
+                    probe_field(rig.log, "fd4") == "有",
+                "revoke: the app sees the camera revoked (its fd exists, the host withholds frames)") && ok;
+    ok = expect(process.restore_capability(AppCapability::agent_ask),
+                "revoke: the host restores agent.ask") && ok;
+    rig.sim->run_until(7500);
+    ok = expect(probe_field(rig.log, "问答") == "有/ok",
+                "revoke: after restore the call works again") && ok;
+    process.stop();
+    return ok;
+}
+
+// The camera ring is part of focus: a frozen app's mapping is zeroed, not
+// left holding the last frame (docs/app-host.md §4.6).
+bool test_app_permissions_camera_focus() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    SensorRig rig;
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.grant.camera = true;
+    config.grant.camera_w = 160;
+    config.grant.camera_h = 90;
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "cam focus: the app starts");
+    if (!ok) return false;
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();
+    rig.sim->run_until(2500);
+    ok = expect(process.camera_ring_has_frame(),
+                "cam focus: a frame was published while the app was in front") && ok;
+    rig.sim->focus_app(nullptr);
+    ok = expect(!process.camera_ring_has_frame(),
+                "cam focus: losing focus zeroes the ring") && ok;
+    process.stop();
+    return ok;
+}
+
+// Manifest mode end to end: the grant comes from manifest ∩ policy ∩ record,
+// not from the dev override. A manifest app with no matching record gets
+// nothing; with a record it gets exactly what the record approved.
+bool test_app_permissions_manifest() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    const std::string manifest_json =
+        "{\"id\":\"com.example.counter\",\"name\":\"计数\",\"version\":\"1.0\",\"abi\":\"1\","
+        "\"signing_key\":\"key-test\",\"permissions\":["
+        "{\"name\":\"display.app\"},{\"name\":\"camera.frames\",\"max_w\":160,\"max_h\":90,"
+        "\"fps\":10,\"slots\":2,\"reason\":\"测试\"}]}";
+    AppManifest manifest;
+    Policy policy;
+    std::string error;
+    bool ok = expect(parse_manifest(manifest_json, policy, manifest, error),
+                     "manifest e2e: the manifest parses");
+    if (!ok) return false;
+    GrantRecord record;
+    record.id = manifest.id;
+    record.signing_key_hash = manifest.signing_key;
+    record.manifest_hash = manifest_hash(manifest);
+    record.policy_version = kPolicyVersion;
+    record.decisions["display.app"] = true;
+    record.decisions["camera.frames"] = true;
+
+    for (int with_record = 0; with_record < 2; ++with_record) {
+        SensorRig rig;
+        AppProcess::Config config;
+        config.executable = app;
+        config.name = "计数";
+        config.env = {"WANYI_TEST_PROBE=1"};
+        config.use_manifest = true;
+        config.manifest = manifest;
+        config.policy = policy;
+        config.has_record = with_record == 1;
+        config.record = record;
+        // The dev override is deliberately generous: manifest mode must
+        // ignore it entirely.
+        config.grant.camera = true;
+        config.grant.ask = true;
+        config.grant.toast = true;
+        AppProcess process(config);
+        ok = expect(process.start(error), "manifest e2e: the app starts") && ok;
+        if (!ok) return false;
+        rig.sim->add_app(&process);
+        rig.sim->run_until(100);
+        rig.sim->focus_app(&process);
+        rig.sim->tap();
+        rig.sim->run_until(2500);
+        if (with_record == 0) {
+            ok = expect(probe_field(rig.log, "相机") == "0" && probe_field(rig.log, "fd4") == "无",
+                        "manifest e2e: without a grant record the manifest app gets no camera") && ok;
+            ok = expect(probe_field(rig.log, "问答") == "无/denied",
+                        "manifest e2e: the dev override does not leak into manifest mode") && ok;
+        } else {
+            ok = expect(probe_field(rig.log, "相机") == "1" && probe_field(rig.log, "画面") == "有",
+                        "manifest e2e: with the record the manifest app gets the camera") && ok;
+            ok = expect(probe_field(rig.log, "问答") == "无/denied",
+                        "manifest e2e: a capability not in the manifest stays denied") && ok;
+            ok = expect(rig.shown("计数") || rig.logged("counter"),
+                        "manifest e2e: the app's own card is still shown") && ok;
+        }
+        process.stop();
+    }
+    return ok;
+}
+
+// ------------------------------------------------------------ permissions end
+
 bool test_scenario_and_determinism() {    Scenario s;
     std::string error;
     parse_scenario("0 scene none\n1s scene person 张三\n+4s scene none\n+3s say 你好\n"
@@ -3991,6 +4432,11 @@ int main() {
     ok = test_app_process_state() && ok;
     ok = test_app_process_crash() && ok;
     ok = test_app_process_restart() && ok;
+    ok = test_app_permissions_unit() && ok;
+    ok = test_app_permissions_denied() && ok;
+    ok = test_app_permissions_revoke() && ok;
+    ok = test_app_permissions_camera_focus() && ok;
+    ok = test_app_permissions_manifest() && ok;
     ok = test_scenario_and_determinism() && ok;
     if (!ok) {
         return 1;

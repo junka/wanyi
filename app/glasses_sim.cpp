@@ -47,6 +47,7 @@
 #include "person_detector.hpp"
 #include "plugin_loader.hpp"
 #include "sample_apps.hpp"
+#include "app_permissions.hpp"
 #include "app_process.hpp"
 #include "app_network.hpp"
 #include "location_replay.hpp"
@@ -1368,6 +1369,9 @@ int main(int argc, char** argv) {
                                " 个进程应用");
         for (std::string& program : found) program_paths.push_back(std::move(program));
     }
+    // The grant store for manifest-mode apps (docs/app-host.md §6.5): one JSON
+    // file under --state. Absent records mean nothing was approved yet.
+    const std::string grant_store_path = o.state_dir + "/app-grants.json";
     std::vector<std::unique_ptr<AppProcess>> process_apps;
     for (const std::string& program : program_paths) {
         AppProcess::Config app_config;
@@ -1376,11 +1380,44 @@ int main(int argc, char** argv) {
         app_config.executable = program;
         app_config.name = program.substr(program.find_last_of('/') + 1);
         app_config.log = log;
-        app_config.grant.camera = o.app_camera;
-        // The camera is the simulator's working resolution: the ring's slot
-        // size must match the frames SocNode writes into it.
-        app_config.grant.camera_w = static_cast<std::uint32_t>(sim->camera().width());
-        app_config.grant.camera_h = static_cast<std::uint32_t>(sim->camera().height());
+        app_config.grant_store_path = grant_store_path;
+        // A bundle's manifest sits next to the program. With one, the grant is
+        // manifest ∩ policy ∩ recorded consent -- no dev override, no record
+        // means no permissions (only the app card under the default policy).
+        // Without one this is a development program: a warning, and the CLI's
+        // --app-camera is the one switch it offers.
+        const std::string manifest_path =
+            program.substr(0, program.find_last_of('/')) + "/app.json";
+        const bool has_manifest = ::access(manifest_path.c_str(), R_OK) == 0;
+        if (has_manifest) {
+            std::string manifest_error;
+            if (!load_manifest(manifest_path, app_config.policy, app_config.manifest,
+                               manifest_error)) {
+                log(0, "应用宿主", program + "：" + manifest_error + "（不加载）");
+                continue;
+            }
+            if (app_config.manifest.name.empty()) app_config.manifest.name = app_config.name;
+            app_config.name = app_config.manifest.name;
+            app_config.use_manifest = true;
+            GrantRecord record;
+            std::string store_error;
+            GrantStore store(grant_store_path);
+            if (store.find(app_config.manifest, record, store_error)) {
+                app_config.has_record = true;
+                app_config.record = record;
+            } else if (!store_error.empty()) {
+                log(0, "应用宿主", "授权记录不可读：" + store_error);
+            }
+        } else {
+            log(0, "应用宿主",
+                program + "：没有 app.json，按开发模式启动（仅 app 图层" +
+                    std::string(o.app_camera ? "，相机已由 --app-camera 打开" : "") + "）");
+            app_config.grant.camera = o.app_camera;
+            // The camera is the simulator's working resolution: the ring's slot
+            // size must match the frames SocNode writes into it.
+            app_config.grant.camera_w = static_cast<std::uint32_t>(sim->camera().width());
+            app_config.grant.camera_h = static_cast<std::uint32_t>(sim->camera().height());
+        }
         auto process = std::make_unique<AppProcess>(std::move(app_config));
         sim->add_app(process.get());  // starts it; a failure is logged there
         // Say it is here, with the name it gave in `ready` (not the file name):

@@ -298,6 +298,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
             sim/glasses/app_api.hpp
             sim/glasses/app_ipc.hpp
             sim/glasses/app_client.hpp
+            sim/glasses/app_permissions.hpp
             sim/glasses/sensors.hpp
             sim/glasses/sim_types.hpp
             platform/glasses_ui/hud_ui.hpp
@@ -361,6 +362,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/actions.cpp
         sim/glasses/app_host.cpp
         sim/glasses/app_network.cpp
+        sim/glasses/app_permissions.cpp
         sim/glasses/app_process.cpp
         sim/glasses/archery_assets.cpp
         sim/glasses/archery_game.cpp

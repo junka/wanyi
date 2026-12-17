@@ -21,6 +21,8 @@
 #include "app_client.hpp"
 
 #include <cstdlib>
+#include <fcntl.h>
+#include <string>
 
 using namespace agent::glasses;
 
@@ -63,6 +65,7 @@ public:
             for (;;) {
             }
         }
+        if (probe_enabled()) probe(now, ctx);
         if (last_draw_ != 0 && now - last_draw_ < 500) return;
         last_draw_ = now;
         // Say whether the camera ring delivered, so the host's test can check
@@ -88,6 +91,47 @@ public:
     }
 
 private:
+    static bool probe_enabled() {
+        const char* p = std::getenv("WANYI_TEST_PROBE");
+        return p != nullptr && p[0] == '1';
+    }
+    // One line per draw, so the host's permission tests can read the app's
+    // view of its grants: what the host allowed, denied or revoked.
+    void probe(SimTime now, SocContext& ctx) {
+        if (last_probe_ != 0 && now - last_probe_ < 500) return;
+        last_probe_ = now;
+        const int fd4 = ::fcntl(4, F_GETFD);
+        const bool cam_granted = ctx.granted(capability::kCameraFrames);
+        const FramePtr frame = ctx.camera_frame();
+        const SensorReading* temp = ctx.sensor("soc_temperature");
+        const std::string sensor_status = call_status_name(ctx.last_status());
+        const SensorReading* other = ctx.sensor("temperature");
+        const std::string other_status = call_status_name(ctx.last_status());
+        const std::string words = ctx.utterance();
+        const std::string voice_status = call_status_name(ctx.last_status());
+        const bool phone = ctx.phone_connected();
+        const std::string link_status = call_status_name(ctx.last_status());
+        const std::uint32_t ask_id = ctx.ask("探测");
+        const std::string ask_status = call_status_name(ctx.last_status());
+        const bool paid = ctx.hand_off("pay", "probe");
+        const std::string pay_status = call_status_name(ctx.last_status());
+        const bool ordered = ctx.hand_off("order", "probe");
+        const std::string order_status = call_status_name(ctx.last_status());
+        ctx.clear_card(HudLayer::toast);
+        ctx.clear_card(HudLayer::alert);
+        std::string line = "探测 相机=" + std::string(cam_granted ? "1" : "0") +
+                           " 画面=" + (frame ? "有" : "无") +
+                           " fd4=" + (fd4 >= 0 ? "有" : "无") +
+                           " 温度=" + (temp ? "有" : "无") + "/" + sensor_status +
+                           " 温度外=" + (other ? "有" : "无") + "/" + other_status +
+                           " 语音=" + (words.empty() ? "无" : "有") + "/" + voice_status +
+                           " 链路=" + (phone ? "1" : "0") + "/" + link_status +
+                           " 问答=" + (ask_id != 0 ? "有" : "无") + "/" + ask_status +
+                           " 支付=" + (paid ? "1" : "0") + "/" + pay_status +
+                           " 订单=" + (ordered ? "1" : "0") + "/" + order_status;
+        ctx.log(line);
+    }
+    SimTime last_probe_ = 0;
     void draw(SocContext& ctx, const char* state) {
         using namespace ui;
         HudCard card;

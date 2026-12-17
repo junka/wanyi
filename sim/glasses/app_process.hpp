@@ -35,6 +35,7 @@
 
 #include "app_api.hpp"
 #include "app_ipc.hpp"
+#include "app_permissions.hpp"
 #include "devices.hpp"  // LogSink
 
 #include <cstdint>
@@ -45,8 +46,10 @@
 
 namespace agent::glasses {
 
-// What a child may do (the `grant` of docs/app-host.md §5.2). A capability the
-// app did not get answers `denied` -- explicitly, never as a silent fallback.
+// The development override of the effective grant (docs/app-host.md §6.5).
+// Production apps derive their grant from manifest ∩ policy ∩ GrantRecord; a
+// test or the CLI's `--app` without a manifest uses this directly. `ask` is off
+// by default: asking the agent can leave the device (phone/cloud).
 struct AppGrant {
     bool camera = false;
     std::uint32_t camera_w = 160;
@@ -55,9 +58,16 @@ struct AppGrant {
     std::uint32_t tick_hz = 60;
     SimTime keep_awake_max_ms = 60000;
     bool speak = false;
-    bool ask = true;
+    bool ask = false;
     bool handoff = false;
+    std::vector<std::string> handoff_kinds{"pay", "open_link", "order"};
     bool toast = false;
+    // The app card layer is the ordinary UI surface of a dev app; the voice
+    // and link-status capabilities are opt-in even in dev mode.
+    bool app_layer = true;
+    bool voice_hear = false;
+    bool link_status = false;
+    std::vector<std::string> sensors;
 };
 
 // Per-app limits the host enforces (docs/app-host.md §7).
@@ -83,6 +93,7 @@ public:
         std::function<void(const std::string&)> log;
         // Whether the app may see the camera right now (focus, §4.6).
         std::function<bool()> camera_granted;
+        std::function<bool()> foreground;
         std::function<void(SimTime)> keep_awake;
         std::function<std::string(bool claim)> utterance;
         std::function<bool()> phone_connected;
@@ -98,7 +109,18 @@ public:
     struct Config {
         std::string executable;  // the app program (an absolute path)
         std::string name;        // for logs before the app gives its own name
+        // Dev override used when `use_manifest` is false.
         AppGrant grant;
+        // Production mode (docs/app-host.md §6.5): the grant is derived from
+        // manifest ∩ policy ∩ record. `record` absent/mismatched grants nothing.
+        bool use_manifest = false;
+        AppManifest manifest;
+        Policy policy;
+        bool has_record = false;
+        GrantRecord record;
+        // When set, a runtime revocation is also written to this GrantStore
+        // (upsert of the record with the capability's decision set false).
+        std::string grant_store_path;
         AppLimits limits;
         LogSink log;
         // The child's environment, "KEY=VALUE" each. Empty by default: a
@@ -132,8 +154,21 @@ public:
     const std::string& last_error() const;
 
     // Feed the camera ring (called by SocNode per frame while the app is in
-    // front). A no-op when it is not running.
+    // front). A no-op when it is not running or the camera is not granted.
     void push_camera_frame(const Frame& frame);
+    // The camera capability is granted (manifest/policy/record, not focus).
+    bool camera_allowed() const;
+    // Focus was lost: stop exposing frames by zeroing the ring (docs §4.6).
+    void clear_camera_ring();
+    // True when the camera ring currently holds a published frame (tests can
+    // observe clear_camera_ring's effect without the child).
+    bool camera_ring_has_frame() const;
+
+    // Runtime revocation/restore (docs §6.5). The process is not killed; the
+    // next call is denied and the app gets an event:grant_changed.
+    bool revoke_capability(AppCapability cap, const std::string& detail = {});
+    bool restore_capability(AppCapability cap, const std::string& detail = {});
+    const Authorizer& authorizer() const;
 
     // --- SocApp ------------------------------------------------------------
     const char* name() const override;
@@ -151,7 +186,10 @@ private:
     void note_crash();
     std::unique_ptr<Impl> impl_;
     std::string name_;
-    AppGrant grant_;
+    AppGrant dev_grant_;
+    Authorizer authorizer_;
+    SimTime keep_awake_max_ms_ = 60000;
+    std::uint32_t tick_hz_ = 60;
     AppLimits limits_;
     LogSink log_;
     Host host_;

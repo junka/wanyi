@@ -206,6 +206,10 @@ AppProcess::Host SocNode::make_app_host_hooks() {
         if (log_) log_(now_, current_app_ != nullptr ? current_app_->name() : "SoC", text);
     };
     host.camera_granted = [this] { return host_->camera_granted(current_app_); };
+    host.foreground = [this] {
+        return current_app_ != nullptr && host_->foreground() == current_app_ &&
+               host_->callable(current_app_);
+    };
     host.keep_awake = [this](SimTime ms) { keep_awake(ms); };
     host.utterance = [this](bool claim) { return claim ? claim_utterance() : utterance(); };
     host.phone_connected = [this] { return phone_connected(); };
@@ -229,6 +233,12 @@ void SocNode::focus_app(SocApp* app) {
     // that gives up the front itself (release_focus) keeps its last card --
     // that is why this is here and not inside the host.
     host_->focus(app, now_);
+    // Focus loss also ends the camera: zero the ring of any process that is
+    // no longer in front, so a frozen app's mapping holds no live pixels
+    // (docs/app-host.md §4.6).
+    for (AppProcess* process : processes_) {
+        if (!host_->camera_granted(process)) process->clear_camera_ring();
+    }
     if (previous != nullptr && display_ != nullptr && host_->foreground() != previous) {
         display_->clear_card(HudLayer::app);
         shown_card_.clear();
@@ -318,7 +328,9 @@ void SocNode::on_frame(const FramePtr& frame) {
     // A process-mode app in front gets the frame over its ring; a frozen one
     // gets nothing (the host stops writing, docs/app-host.md §4.6).
     for (AppProcess* process : processes_) {
-        if (host_->camera_granted(process)) process->push_camera_frame(*frame);
+        if (host_->camera_granted(process) && process->camera_allowed()) {
+            process->push_camera_frame(*frame);
+        }
     }
 }
 
@@ -521,6 +533,9 @@ void SocNode::release_focus() {
     // so this is a no-op for it.
     if (current_app_ != nullptr && host_->foreground() == current_app_) {
         host_->focus(nullptr, now_);
+        for (AppProcess* process : processes_) {
+            if (!host_->camera_granted(process)) process->clear_camera_ring();
+        }
     }
 }
 

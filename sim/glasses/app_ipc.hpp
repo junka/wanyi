@@ -206,6 +206,13 @@ public:
     const std::uint8_t* read(std::size_t& size);
 
     void reset();
+    // Zeroes the whole mapping (header included): the reader then sees
+    // write_seq == 0 and gets nothing, and no old pixels remain in a shared
+    // mapping after focus loss or revocation (docs/app-host.md §4.6, §6.5).
+    void zero();
+    // The producer's publish counter (0 when nothing has been written since
+    // create/zero). Lets a host test observe that focus loss zeroed the ring.
+    std::uint64_t published_seq() const;
 
 private:
     void* base_ = nullptr;

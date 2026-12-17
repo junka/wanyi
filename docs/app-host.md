@@ -256,13 +256,20 @@ u32 length | u16 type | u16 flags | payload[length]
 握手：
 
 ```json
-// 宿主 → 应用（fd 3 上第一条）
-{"type":"hello","proto":1,"app":"archery","session":7,"grant":{"camera_fps":10,"camera_max_w":640,"tick_hz":60,"keep_awake_max_ms":60000,"layers":["app","toast"],"voice":true,"sensors":["soc_temperature"]}}
-// 应用 → 宿主
-{"type":"ready","proto":1,"name":"射箭","needs":["camera"]}
+// 宿主 → 应用（fd 3 上第一条）。顶层字段就是授权表（§6.5 派生）。
+{"proto":1,"app":"计数",
+ "camera":true,"camera_w":160,"camera_h":90,"camera_slots":2,
+ "tick_hz":60,"keep_awake_max_ms":60000,
+ "speak":false,"ask":false,"handoff":true,"kinds":["pay","open_link"],
+ "toast":true,"app_layer":true,"voice_hear":false,"link_status":true,
+ "sensors":["soc_temperature"],
+ "caps":["display.app","display.toast","camera.frames","link.status"]}
+// 应用 → 宿主（第一条；name 是应用自己的名字，wants 是启动声明，见下）
+{"proto":1,"name":"计数",
+ "wants":{"reasons":["touch"],"labels":[],"launch_words":["计数"]}}
 ```
 
-`grant` 是宿主的**裁决**，不是应用的请求。应用申请了而宿主没批的能力，之后调用一律返回 `denied`（**显式失败，不静默降级**——这与 `docs/architecture.md` 的取向一致）。
+`hello` 是宿主的**裁决**（manifest ∩ 策略 ∩ 用户授权，§6.5），不是应用的请求。应用没有拿到某一项时，调用该能力一律在回复里得到 `{"ok":false,"error":"denied","cap":"<能力名>"}`（**显式失败，不静默降级**），同步调用在 `SocContext::last_status()` 上也能读到 `denied`；应用也可以在本地先问 `SocContext::granted("camera.frames")`（初始值来自 `hello`，运行期撤销时宿主发 `event: grant_changed`）。触发兴趣 `wants` 由 `SocApp::describe()` 声明，不是用户权限。
 
 ### 5.3 相机帧：共享内存环
 
@@ -298,16 +305,17 @@ u32 length | u16 type | u16 flags | payload[length]
 | `head_input()` | 宿主订阅 IMU，按 tick 推送最近一次采样 | 无（只读） |
 | `ambient_light()` | 从最近相机帧算，随 tick 推送 | 需要 `camera` 授权且应用在前台，否则 0.5 |
 | `camera_frame()` | 只读共享内存槽（§5.3） | 需要 `camera` 授权且应用在前台；失焦时环被清零，返回空 |
-| `show(text)` | 转成 `Display::record` + toast 卡片 | 需要 `layers` 里的 `toast`；冻结期间丢弃 |
-| `speak(text)` | 交给 `ISpeaker`，计入功放功耗 | 需要 `speak` 权限（缺省关：TTS 会打断用户） |
-| `ask(text, escalation)` | 宿主转给 AgentCore；回复回来时投递 `on_reply` 事件 | 需要 `ask` 权限；`escalation` 是**建议**，宿主按用户策略定最终去向 |
+| `show(text)` | 转成 `Display::record` + toast 卡片 | `display.toast`；冻结期间丢弃 |
+| `speak(text)` | 交给 `ISpeaker`，计入功放功耗 | `audio.speak`（缺省关：TTS 会打断用户） |
+| `ask(text, escalation)` | 宿主转给 AgentCore；回复回来时投递 `on_reply` 事件 | `agent.ask`（缺省关）；`escalation` 是**建议**，宿主按用户策略定最终去向 |
 | `keep_awake(ms)` | 累加进本应用的清醒预算，**上限 `grant.keep_awake_max_ms`**，超出部分截断并记一条警告日志；**冻结期间不累计** | 预算 |
-| `claim_utterance()` | 宿主仲裁：同一句话只有一个应用拿到；前台应用优先（§8） | 焦点 |
-| `show_card(layer, card)` | 卡片序列化后写进出站环（§5.4），控制面只发槽号；**宿主合并重绘**（§7.2） | `layers` 白名单 |
-| `clear_card(layer)` | 同上 | 同上 |
-| `sensor(id)` | 按 `grant.sensors` 白名单查询 `SensorBus` | 白名单 |
-| `hand_off(kind, payload)` | 宿主代发到手机链路 | 需要 `handoff` 权限；`outward` 类动作仍按 `docs/agent-boundaries.md` 走确认 |
-| `log(text)` | 进系统日志，带应用 id 前缀，限速 | 限速 |
+| `utterance()` / `claim_utterance()` | 宿主仲裁：同一句话只有一个应用拿到；前台应用优先（§8） | `voice.hear` + 焦点 |
+| `phone_connected()` | 返回手机链路状态 | `link.status` |
+| `show_card(layer, card)` | 卡片序列化后写进出站环（§5.4）或二进制尾，**宿主合并重绘**（§7.2） | `display.app`（`app` 层）、`display.toast`（`toast` 层）、`clear_card` 同；`alert` 系统专用 |
+| `clear_card(layer)` | 同上 | 与 `show_card` 相同：只能清自己获批的图层；`clear_card(app)` 还需在前台 |
+| `sensor(id)` | 按 `grant.sensors` 白名单查询 `SensorBus` | `sensor.read` + `ids` 白名单 |
+| `hand_off(kind, payload)` | 宿主代发到手机链路 | `link.handoff` + `kinds` 白名单；`outward` 类动作仍按 `docs/agent-boundaries.md` 走确认 |
+| `log(text)` | 进系统日志，带应用 id 前缀，限速 | 隐式（限速） |
 
 **卡片的序列化**是这一节最重的一块，也是现有代码的缺口：`hud_json`（`platform/glasses_ui/hud_ui.cpp:113`）只序列化几何和文字，**不传 `Widget::pixels`**。隔离之后卡片必须真的跨边界，所以需要一个有界的卡片帧格式（第一步已经在用，`test_card_frame` 覆盖）：
 
@@ -333,6 +341,51 @@ CardFrame {                            // 小端，无填充
 实现：`platform/glasses_ui/card_frame.{hpp,cpp}`。各段都在记录之后，因为记录的（偏移，长度）要等整卡数完才知道。
 
 各段都有上限（沿用 `docs/ui-boundaries.md` 的纪律：单个 widget 的文字 `kWidgetTextCap`、点 `kWidgetPointsCap`、位图 `kWidgetImageCap`），并且**整张卡片另有上限**（暂定 1 MiB，因为一张卡可以有多个位图，逐 widget 的上限加不出总和上限）。超限时**卡片被拒绝**并在日志里写明（不是静默截断——一张画错的 UI 比不画更难查），这与 widget 内部"文字在 UTF-8 边界裁剪、点表溢出丢弃"的策略不同：widget 的裁剪是渲染细节，卡片超限是应用写错了协议。这一格式同时解决了 `docs/hud-ui.md` 里"核间的模板帧格式还没定"的另一半问题：将来 SoC→MCU 传的就是它的子集（模板编号 + 有界字段）。
+
+### 6.5 权限模型：manifest 声明、宿主策略收窄、用户授权落盘
+
+进程隔离的回答是"应用碰不到宿主的内存"；权限白名单的回答是"**碰得到的那几件事，也只有申请且获批的才能做**"。三者是三个独立的数据对象，宿主只信自己手里的那份：
+
+| 对象 | 谁写 | 内容 | 作用 |
+| --- | --- | --- | --- |
+| `AppManifest`（bundle 里的 `app.json`） | 应用作者 | `id`、`name`、`version`、`abi`、`signing_key`（摘要）、`permissions[]`（名字 + 参数 + 高风险项的理由） | **申请**。没有声明的能力永远不会进入下面的交集。触发兴趣不在这里，仍由 `SocApp::describe()` 在 `ready` 里声明 |
+| `Policy`（宿主的编译期常量表） | 第一方固件 | 每个能力的风险级、同意方式、参数上下限、缺省级别 | **收窄**。只能削，不能扩：manifest 要 640×360 相机，策略给的是 `min(要的, 策略上限)` |
+| `GrantRecord`（落盘 JSON） | 用户在配对手机上做出的决定 | `record_version`、`id`、`signing_key_hash`、`manifest_hash`、`policy_version`、每项授权的 `decision` | **同意**。安装/首次启动时问，之后复用；manifest 哈希或签名 key 变了这项授权作废（不是继承） |
+
+一次启动的授权 = `manifest.permissions ∩ policy(manifest) ∩ grant_record(id, key_hash, manifest_hash, policy_version)`。三项缺一就 `denied`；任何一项多出来也不会授予。`AppProcess` 拿到的 `AppGrant` 正是这个交集的投影（`hello` 的顶层字段），`serve()` 的每条调用都还要再问一次 `Authorizer::check(cap, detail)`——**唯一的强制点**。
+
+**封闭能力表**（`sim/glasses/app_permissions.hpp` 的 `AppCapability` 枚举；未知名字在安装时就是错误，不是忽略）：
+
+| 能力名 | 风险 | 同意 | 参数与上限 | 对应调用 |
+| --- | --- | --- | --- | --- |
+| `display.app` | 低 | 运行时首次使用 | 无 | `show_card(HudLayer::app, …)`、`clear_card(app)` |
+| `display.toast` | 低 | 运行时首次使用 | 无 | `show(text)`、`show_card/clear_card(toast)` |
+| `display.alert` | — | **系统专用**，永远不授予第三方 | 无 | `HudLayer::alert`；manifest 声明它直接安装失败 |
+| `audio.speak` | 中（打断用户） | 运行时首次使用 | 无 | `speak(text)` |
+| `voice.hear` | 高（麦克风） | 运行时首次使用 | 无 | `utterance()` / `claim_utterance()` |
+| `camera.frames` | 高 | 运行时首次使用 | `max_w ≤ 640`、`max_h ≤ 360`、`fps ≤ 30`、`slots ≤ 4` | `camera_frame()`、`ambient_light()` |
+| `agent.ask` | 中（走手机/云） | 安装时（配对手机） | 无 | `ask(text, …)` |
+| `sensor.read` | 低 | 安装时（列出传感器） | `ids[]` 白名单，只允许已挂载的 SoC 传感器；`"*"` 不认 | `sensor(id)` |
+| `link.status` | 低 | 安装时 | 无 | `phone_connected()` |
+| `link.handoff` | 高（外部动作） | 安装时（列出种类） | `kinds[]` ⊂ `{pay, open_link, order}` | `hand_off(kind, payload)` |
+
+`now()`、`head_input()`、`log()`、`keep_awake` 的预算、`release_focus` 是**隐式能力**（宿主管着预算，不需要申请）。`trigger` 的 `wants` 声明同理：它是应用想被什么事件叫醒，不是用户权限；调度器用 `wants()` 查缓存（§12.2）。
+
+**缺省与拒绝语义**
+
+- `ask` 的缺省是**关**（旧代码缺省 `true` 是错的）：问一次 agent 就可能出网、花钱。manifest 不申请就没有 `agent.ask`。
+- 未授权调用的回复统一是 `{"seq":N,"ok":false,"error":"denied","cap":"<能力名>"}`。`camera_frame()` / `ambient_light()` 是本地读（没有往返）：未授权时 `hello` 里 `camera=false`，**fd 4 根本不传给子进程**，客户端不映射环，返回 `nullptr` / 0.5；`granted("camera.frames")` 是 false。
+- 授权按**焦点**叠加（§4.6）：相机即使获批，失焦/冻结时宿主也停写并**清零环**（`SharedRing::reset_for_reuse()`），应用回来前读不到旧画面。
+- 每次拒绝记一条审计日志：`应用[id] <能力> 被拒绝（<细节>）`，限速后进系统日志。
+
+**生命周期**
+
+1. **安装/更新**：解析 `app.json`，逐项校验（未知能力、参数超上限、`display.alert`、高风险缺 `reason`、未知传感器 id、未知 handoff 种类 → 安装失败并保留旧版本）；签名验证仍按 §10 留给第 3 步，这里用 `signing_key` 摘要占位。
+2. **启动**：算交集；`hello` 发出；manifest 哈希/签名 key/策略版本变化的项**不会**继承旧决定（更新后新增权限要重新同意，删掉的权限自动消失）。
+3. **运行期撤销**：宿主 `Authorizer::revoke(cap)` 改本进程的授权并把 `GrantRecord` 落盘；下一次 `serve()` 起该能力即 `denied`，宿主同时发 `event: grant_changed`（应用可选读，`ctx.granted()` 更新），进程**不杀**。
+4. **持久化**：`GrantRecord` 由 `GrantStore` 读写单个 JSON 文件（`--state DIR/app-grants.json`；测试用临时目录）；记录以 `id + signing_key_hash` 为键，内容带 `manifest_hash`/`policy_version`，不匹配即丢弃（不复用旧授权）。
+
+**代码位置与测试**：`sim/glasses/app_permissions.{hpp,cpp}`（能力名解析、manifest 解析与校验、风险/同意/上限表、`Authorizer`、`GrantStore`）；`AppProcess` 持有 `Authorizer`（从 `Config.manifest` + `Config.policy` + `Config.grant_record` 或开发覆盖 `Config.grant` 派生）；端到端测试见 §13 的 `test_app_permissions_*`。
 
 ## 7. 配额与看门狗
 
@@ -399,7 +452,7 @@ launcher 静态链接、不依赖应用产物；应用只能在过滤器装好�
 
 ## 10. 安装与完整性
 
-- bundle 是一个目录/归档：`app.json`（id、名字、版本、`abi`、`needs`）+ `libapp.so` + 资源。
+- bundle 是一个目录/归档：`app.json`（id、名字、版本、`abi`、`signing_key`、`permissions`（§6.5））+ `libapp.so`（或进程程序）+ 资源。
 - 签名：Ed25519 签名由设备内置的根公钥链验证（应用商店或企业签名）。**现在仓库里没有签名机制**，`kGlassesAppAbi`（`include/glasses/plugin.hpp:41`）只做版本防误读，防不了恶意和降级。这一块要做，但可以晚于进程隔离落地。
 - 版本：`abi` 是**协议版本**（本文 §5 的 `proto`），不再是 C++ ABI 版本。协议只增不改；主版本不一致拒绝加载，并给出可读错误。
 - 回滚：保留上一版本目录，新版本首次启动失败则自动回退。
@@ -517,7 +570,12 @@ WANYI_APP_HOST_LOOP(MyApp);   // 读 fd 3，分发 on_trigger / on_tick / on_rep
 | `test_app_process_crash` | 已实现（第 2 步） | 回调死循环在 `callback_ms` 后被 `SIGKILL`、计为崩溃；进程在核里真的没了（pid 已回收，不只是标志位）；不记淘汰；**眼镜还在运行** |
 | `test_app_process_restart` | 已实现（第 2 步） | 崩溃后按退避重启（新的进程），再次被调用、再次崩溃：宿主一直重试而不是放弃 |
 | `test_app_host_card_ring` | 待后续 | 出站环：槽满返回 `busy` 而不阻塞；宿主持有的卡片不会被应用覆盖（`seq` 校验）；两条路径结果相同（现在卡片走二进制尾，语义已对，少的是零拷贝） |
-| `test_app_host_denied` | 待后续 | 未授权能力返回 `denied`（相机、图层、传感器），且**不静默降级**（`serve()` 已实现裁决与日志，缺独立的测试） |
+| `test_app_host_denied` | 已实现（§6.5） | 未授权能力返回 `denied`（相机、图层、传感器、`voice.hear`、`agent.ask` 缺省关），且**不静默降级**；审计日志有 `应用[id]` 前缀 |
+| `test_app_permissions_unit` | 已实现（§6.5） | manifest 校验（未知能力、`display.alert` 系统专用、高风险缺 reason、参数超策略、通配传感器、未知 handoff、重复）；哈希忽略顺序、内容变则变；`GrantRecord` 匹配条件（id/key/manifest 哈希/策略版本）与落盘读写、更新；`Authorizer` 交集、id/kind 白名单、几何截断、单条撤销/恢复 |
+| `test_app_permissions_denied` | 已实现（§6.5） | 跨进程端到端：未授权相机时 fd 4 **根本没传给子进程**；`sensor.read`/`voice.hear`/`link.status`/`agent.ask`（缺省关）/`link.handoff` 全部 `denied` 且有 `应用[计数]` 审计日志；同一调用在授权后走通（成对断言），白名单外传感器与 kind 仍 `denied` |
+| `test_app_permissions_camera_focus` | 已实现（§6.5） | 相机获批、前台有帧；失焦时宿主清零环（`published_seq` 归零），冻结进程手里没有活画面 |
+| `test_app_permissions_revoke` | 已实现（§6.5） | 运行期撤销：进程不被杀，下一次调用 `denied`，`ctx.granted()` 变 false（经 `event: grant_changed`），撤销相机清零环；恢复后同一调用成功 |
+| `test_app_permissions_manifest` | 已实现（§6.5） | manifest 模式端到端：开发覆盖 `Config.grant` 被忽略；无记录时零能力；有记录时只给 manifest ∩ 记录里的能力；应用卡片仍上屏 |
 | `test_app_host_hostile` | 待第 3 步 | 恶意应用尝试 `open` / `socket` / `ptrace`，被 seccomp 拒绝且宿主存活 |
 | `test_app_host_evict_not_crash` | 待后续 | 因内存淘汰不进崩溃退避计数；连续淘汰几次后应用仍能正常冷启动（进程外还没把淘汰接到真的"杀进程"） |
 
@@ -554,3 +612,4 @@ WANYI_APP_HOST_LOOP(MyApp);   // 读 fd 3，分发 on_trigger / on_tick / on_rep
 | 每个 `show_card` 立即重光栅化 | 宿主合并，面板节拍取最新 | 待后续（tick 节拍已由宿主管，重绘合并还没做，§7.2） |
 | `SocNode::keep_awake_until_`（`sim/glasses/soc_node.hpp`，全机共享一个清醒时间） | 托管应用一份自己的清醒时间（`AppEntry::awake_until`），只有在前台才算数；其余应用仍用全局那个 | 第 1 步 ✅ |
 | 应用能读到设备的任何东西 | seccomp + 专用 uid + Landlock | 第 3 步 |
+| 进程应用只有 `AppGrant` 开发开关，`ask` 缺省开、图层/传感器无白名单、相机 fd 4 无条件传、失焦不清环 | `sim/glasses/app_permissions.{hpp,cpp}`（manifest/policy/`GrantRecord`/`Authorizer`）+ `serve()` 单一强制点；fd 4 按授权传；失焦/撤销清零环；`denied` 显式回复与审计日志 | ✅ §6.5 |
