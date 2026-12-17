@@ -45,6 +45,48 @@ float bearing_to_x(float bearing_deg, float view_yaw_deg) {
     return kViewW / 2.0f + (rel / kFieldOfViewDeg) * kViewW;
 }
 
+// The zombie figure on screen. The baked sprite fills its canvas from the top
+// of the hair to the soles of the boots, so `h` below is the figure's real
+// height in card pixels (unlike the first sprite, whose figure sat in the
+// lower half of the canvas and was effectively half as tall as its box).
+//
+// Size follows real perspective: a 1.75 m figure at `distance_m` subtends
+// kZombieHeightM * focal / distance_m pixels (focal = half the view width for
+// the 90-degree FOV), clamped to a legible minimum and to a maximum that
+// keeps a close figure above the heading strip and HUD. Linear-in-distance
+// scaling made a figure at 18 m and one at 5 m look nearly the same; true
+// perspective makes the approach read (31 px at spawn, ~112 px at 5 m, 170 px
+// from 3.3 m in).
+//
+// The view has no vertical aim -- the crosshair is fixed at the centre -- so
+// the figure is placed with its chest (kAimFromFeet of the way up from the
+// feet) on the crosshair line at every distance. A shot then lands on the
+// torso rather than at the feet/legs, and a close figure stays fully above
+// the HUD strip.
+constexpr float kZombieHeightM = 1.75f;
+constexpr float kFocalPx =
+    static_cast<float>(kViewW) / 2.0f / std::tan(kFieldOfViewDeg * 0.5f * 3.14159265f / 180.0f);
+constexpr float kFigureMinPx = 28.0f;   // smallest legible figure (far away)
+constexpr float kFigureMaxPx = 170.0f;  // largest (arm's length; feet stay above the strip)
+constexpr float kAimFromFeet = 0.70f;   // chest height as a fraction of the figure
+struct FigureBox {
+    int h = 0;     // figure height (card pixels)
+    int w = 0;     // sprite width for that height
+    int cx = 0;    // horizontal centre on screen
+    int feet = 0;  // y of the soles
+};
+FigureBox figure_box(float x, float distance_m) {
+    const float d = std::max(0.5f, distance_m);
+    const float h =
+        std::clamp(kZombieHeightM * kFocalPx / d, kFigureMinPx, kFigureMaxPx);
+    FigureBox b;
+    b.h = static_cast<int>(h);
+    b.w = b.h * archery_assets::kSpriteW / archery_assets::kSpriteH;
+    b.cx = static_cast<int>(x);
+    b.feet = static_cast<int>(kViewH / 2.0f + kAimFromFeet * h);
+    return b;
+}
+
 // The camera picture as the card's backdrop, centre-cropped to the view's
 // aspect and dimmed a little so the overlays read on top of it.
 //
@@ -340,10 +382,10 @@ void ArcheryGame::draw(SocContext& ctx) {
     }
 
     // Targets, drawn from the baked sprite (archery_assets.hpp, produced by
-    // sim/tools/bake_sprite.cpp): a 3D model rendered offline at 8 yaw angles
-    // with an alpha plane. Closer = bigger and lower (they come toward you); the
-    // angle shown is the one facing the camera, so turning the head sees the
-    // figure turn. Two things make it sit in the scene rather than on top of
+    // sim/tools/bake_sprite.cpp): a stylized anime zombie model rendered
+    // offline at 12 yaw angles with an alpha plane. Closer = bigger and lower
+    // (they come toward you); the angle shown is the one facing the camera, so
+    // turning the head sees the figure turn. Two things make it sit in the scene rather than on top of
     // it: the sprite is tinted by the camera's ambient light, and a soft contact
     // shadow grounds it (an AR figure with no shadow floats).
     const float light = std::clamp(ctx.ambient_light(), 0.0f, 1.0f);
@@ -351,10 +393,8 @@ void ArcheryGame::draw(SocContext& ctx) {
         const float x = bearing_to_x(z.bearing_deg, view_yaw_);
         if (x < -60 || x > kViewW + 60) continue;  // off the view
         const float closeness = 1.0f - std::clamp(z.distance_m / kSpawnDistanceM, 0.0f, 1.0f);
-        const int h = static_cast<int>(40 + closeness * 210);  // figure height
-        const int w = h * archery_assets::kSpriteW / archery_assets::kSpriteH;
-        const int feet = static_cast<int>(kViewH * 0.42f + closeness * kViewH * 0.34f);
-        const int cx = static_cast<int>(x);
+        const FigureBox fig = figure_box(x, z.distance_m);
+        const int h = fig.h, w = fig.w, feet = fig.feet, cx = fig.cx;
         // The contact shadow: an ellipse on the ground under the feet, darker
         // and wider as the figure closes in.
         {
@@ -372,7 +412,7 @@ void ArcheryGame::draw(SocContext& ctx) {
             c.widgets.push_back(shadow);
         }
         // Which baked angle faces the camera: the zombie's bearing relative to
-        // the view, quantised to the 8 steps.
+        // the view, quantised to the baked steps.
         float rel = z.bearing_deg - view_yaw_;
         while (rel > 180.0f) rel -= 360.0f;
         while (rel < -180.0f) rel += 360.0f;
@@ -432,9 +472,9 @@ void ArcheryGame::draw(SocContext& ctx) {
     if (hit_bearing_ >= -180.0f && ctx.now() - hit_at_ < kEffectMs) {
         const float age = static_cast<float>(ctx.now() - hit_at_) / static_cast<float>(kEffectMs);
         const float x = bearing_to_x(hit_bearing_, view_yaw_);
-        const float closeness = 1.0f - std::clamp(hit_distance_ / kSpawnDistanceM, 0.0f, 1.0f);
-        const int cy = static_cast<int>(kViewH * 0.42f + closeness * kViewH * 0.34f)
-                       - static_cast<int>(24 + closeness * 190) / 2;
+        const FigureBox fig = figure_box(x, hit_distance_);
+        // The chest: where the crosshair and the arrow meet the figure.
+        const int cy = fig.feet - static_cast<int>(kAimFromFeet * fig.h);
         const int r = static_cast<int>(10 + age * 34);
         Widget burst;
         burst.type = WidgetType::ring;

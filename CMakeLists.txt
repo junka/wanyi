@@ -483,6 +483,7 @@ if(AGENT_BUILD_LINUX_DEMO)
     #   cmake --build build --target bake_archery_sprite
     #   ./build/bake_archery_sprite --out sim/glasses [--preview DIR]
     add_executable(bake_archery_sprite sim/tools/bake_sprite.cpp)
+    target_link_libraries(bake_archery_sprite PRIVATE Threads::Threads)
 
     if(TARGET agent_claude)
         target_link_libraries(wanyi_glasses_sim PRIVATE agent_claude)
