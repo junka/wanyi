@@ -124,6 +124,12 @@ public:
         mcu_->set_perception_observer(std::move(observer));
     }
     void add_app(SocApp* app) { soc_->add_app(app); }
+    // The app host (docs/app-host.md): who is in front, who is frozen, who is
+    // evicted. Only an app that declares wants_lifecycle() is hosted; the rest
+    // keep the old always-on behaviour.
+    AppHost& app_host() { return soc_->host(); }
+    void focus_app(SocApp* app) { soc_->focus_app(app); }
+    std::size_t relieve_memory(std::size_t need_bytes) { return soc_->relieve_memory(need_bytes); }
     bool start(std::string& error) { return soc_->start(error); }
 
     // Inputs (applied at the current virtual time).

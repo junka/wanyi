@@ -47,6 +47,7 @@
 #include "person_detector.hpp"
 #include "plugin_loader.hpp"
 #include "sample_apps.hpp"
+#include "app_process.hpp"
 #include "app_network.hpp"
 #include "location_replay.hpp"
 #include "navigation_replay.hpp"
@@ -154,10 +155,18 @@ struct Options {
     bool prefer_phone = true;
     std::uint32_t seed = 1;
     bool apps = true;
+    // Process-mode apps: the camera is the one grant the CLI can make a
+    // decision about without asking the app (--app-camera).
+    bool app_camera = false;
     // App plugins (.so) to load: a file (--plugin) or every .so in a directory
     // (--plugin-dir). Loaded after the built-in sample apps, before start().
     std::vector<std::string> plugins;
     std::string plugin_dir;
+    // Process-mode apps (docs/app-host.md §12.2): programs, not .so files. Each
+    // is fork/exec'd and reached only through the channel (--app FILE), or
+    // every executable in a directory (--app-dir DIR).
+    std::vector<std::string> app_programs;
+    std::string app_dir;
     // Whether the matching flag was given, so a session's manifest only fills
     // what the command line did not say.
     bool width_set = false, mcu_fps_set = false, soc_fps_set = false;
@@ -236,6 +245,9 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--no-apps") o.apps = false;
         else if (a == "--plugin" && v) o.plugins.emplace_back(argv[++i]);
         else if (a == "--plugin-dir" && v) o.plugin_dir = argv[++i];
+        else if (a == "--app" && v) o.app_programs.emplace_back(argv[++i]);
+        else if (a == "--app-dir" && v) o.app_dir = argv[++i];
+        else if (a == "--app-camera") o.app_camera = true;
         else return false;
     }
     if (o.open_browser && o.view_port < 0) o.view_port = 8090;
@@ -397,6 +409,31 @@ void remove_session_temp(const std::string& dir) {
     ::rmdir(dir.c_str());
 }
 
+// Every executable file in `dir`, sorted: the process-mode apps of an install
+// (docs/app-host.md §12.2). A directory of programs, not of .so files -- the
+// two loader paths are deliberately separate (--plugin vs --app-dir).
+std::vector<std::string> app_programs_in(const std::string& dir, std::string& error) {
+    std::vector<std::string> programs;
+    DIR* d = ::opendir(dir.c_str());
+    if (d == nullptr) {
+        error = "cannot open directory " + dir;
+        return programs;
+    }
+    while (dirent* e = ::readdir(d)) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        const std::string path = dir + "/" + name;
+        struct stat info {};
+        if (::stat(path.c_str(), &info) != 0) continue;
+        if (!S_ISREG(info.st_mode)) continue;
+        if (::access(path.c_str(), X_OK) != 0) continue;
+        programs.push_back(path);
+    }
+    ::closedir(d);
+    std::sort(programs.begin(), programs.end());
+    return programs;
+}
+
 std::string event_json(const char* type, SimTime t, const char* key, const std::string& value,
                        const char* key2 = nullptr, const std::string& value2 = {}) {
     std::string out = "{\"type\":\"";
@@ -436,7 +473,8 @@ int main(int argc, char** argv) {
                      " [--fast] [--speed N] [--until SEC] [--loop [N]] [--view [PORT]] [--open]"
                      " [--phone | --phone-service] [--no-phone-maps] [--port N] [--pair-code CODE] [--no-mdns] [--name NAME] [--state DIR]"
                      " [--cloud claude|openai] [--cloud-model M] [--cloud-url URL] [--cloud-max-tokens N]"
-                     " [--prefer phone|cloud] [--seed N] [--no-apps] [--plugin FILE.so] [--plugin-dir DIR]\n"
+                     " [--prefer phone|cloud] [--seed N] [--no-apps] [--plugin FILE.so] [--plugin-dir DIR]"
+                     " [--app FILE] [--app-dir DIR] [--app-camera]\n"
                      " [--window] [--font FILE]\n"
                      "The simulation's data (video, IMU, sensors, location, navigation, network,\n"
                      "notifications, scenario) comes from the session bundle; see docs/session-bundle.md.\n"
@@ -1313,6 +1351,43 @@ int main(int argc, char** argv) {
         const std::size_t n = load_plugins_dir(o.plugin_dir, *sim, plugins, plugin_error);
         log(0, "插件", "从 " + o.plugin_dir + " 载入 " + std::to_string(n) + " 个应用" +
                            (plugin_error.empty() ? "" : "（" + plugin_error + "）"));
+    }
+    // Process-mode apps: programs the host fork/execs and reaches only over the
+    // channel (docs/app-host.md §12.2). The same source also builds as a .so
+    // plugin; a program is the deployment model, a plugin the dev model.
+    //
+    // One AppProcess per round: a looped run rebuilds the simulator, and the
+    // app's child belongs to that simulator's lifetime (it is stopped when the
+    // round's vector goes, before the simulator does).
+    std::vector<std::string> program_paths = o.app_programs;
+    if (!o.app_dir.empty()) {
+        std::string scan_error;
+        std::vector<std::string> found = app_programs_in(o.app_dir, scan_error);
+        if (!scan_error.empty()) log(0, "应用宿主", scan_error);
+        log(0, "应用宿主", "从 " + o.app_dir + " 载入 " + std::to_string(found.size()) +
+                               " 个进程应用");
+        for (std::string& program : found) program_paths.push_back(std::move(program));
+    }
+    std::vector<std::unique_ptr<AppProcess>> process_apps;
+    for (const std::string& program : program_paths) {
+        AppProcess::Config app_config;
+        // An absolute path: the child's cwd is not promised, and it gets
+        // exactly the environment and the fds it was handed, nothing more.
+        app_config.executable = program;
+        app_config.name = program.substr(program.find_last_of('/') + 1);
+        app_config.log = log;
+        app_config.grant.camera = o.app_camera;
+        // The camera is the simulator's working resolution: the ring's slot
+        // size must match the frames SocNode writes into it.
+        app_config.grant.camera_w = static_cast<std::uint32_t>(sim->camera().width());
+        app_config.grant.camera_h = static_cast<std::uint32_t>(sim->camera().height());
+        auto process = std::make_unique<AppProcess>(std::move(app_config));
+        sim->add_app(process.get());  // starts it; a failure is logged there
+        // Say it is here, with the name it gave in `ready` (not the file name):
+        // a registered app that never comes forward is otherwise invisible.
+        log(sim->now(), "应用宿主",
+            std::string(process->name()) + (process->running() ? "：进程已就绪" : "：未能启动"));
+        process_apps.push_back(std::move(process));
     }
     if (!sim->start(error)) {
         std::cerr << error << '\n';

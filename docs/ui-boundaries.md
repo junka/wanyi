@@ -52,6 +52,7 @@ UI 的核心诉求是**画面要随内容和时间变化**：
 | `text` | `kWidgetTextCap`（512 字节） | `set_text()` 按 UTF-8 字符边界截断，绝不切半个字符；渲染器再按宽度裁剪加省略号 |
 | `points`（line / sparkline） | `kWidgetPointsCap`（256 个值） | `push_point()` 丢弃超出部分（折线变短，不失败） |
 | `pixels`（image） | `kWidgetImageCap`（65536 字节 RGB） | 超标的图不画（节点仍参与布局，不影响屏幕其余部分）；缓冲是**借用**的（生产方持有并保证存活），和实时通道的 `RealtimeMediaView` 同思路 |
+| `alpha`（image 的可选透明通道） | 与 `pixels` 同尺寸 `pw * ph` 字节（每像素 1 字节，0 = 全透明，255 = 不透明） | 缺失或尺寸不符时按**全不透明**处理（和没有这个字段时一样），越界不会被读 |
 
 注意容器本身仍是 `std::string` / `std::vector` / `shared_ptr`——**有界指的是容量上限，不是容器类型**。这是显示展开层的实现选择（选项 A，见 §5）：过边界的值固定容量，展开层允许有界分配。
 

@@ -43,6 +43,28 @@ public:
     // itself runs from on_tick, not from triggers.
     bool wants(const Trigger& t) const override { return t.reason == TriggerReason::wake_word; }
 
+    // Hosted by the app host: the game is the reference app for the process
+    // model (docs/app-host.md). It is frozen when the user looks at something
+    // else and comes back exactly as it was -- a half-finished run is the
+    // reason freezing exists at all.
+    bool wants_lifecycle() const override { return true; }
+    // The launcher asks this before the game is brought forward by voice: a
+    // frozen app is never asked anything else, so its launch words have to be
+    // a separate, side-effect-free question.
+    bool wants_utterance(const std::string& words) const override;
+    // A run's state is not worth a state file: after an eviction the next run
+    // is a new run (docs/app-host.md §4.7). The default already says that;
+    // stated here because it is a decision, not an omission.
+    bool on_suspend(SocStateWriter& out) override {
+        (void)out;
+        return false;
+    }
+    // Frozen and back: the run continues where it was. The host does not
+    // replay the clock (docs/app-host.md §4.7), so the elapsed time that
+    // passed while the game was frozen has to be re-anchored here -- see the
+    // definition for what that means for dt, the time limit and the card.
+    void on_resume(ResumeReason why, SocStateReader& in, SimTime away_ms) override;
+
     void on_trigger(const Trigger&, const SceneResult*, SocContext& ctx) override;
 
     // The game loop: advances zombies, aims and fires while the head is still,
@@ -52,8 +74,21 @@ public:
     bool active() const { return active_; }
     // How many times on_tick has run (a test hook: confirms the loop advances).
     std::uint64_t ticks() const { return ticks_; }
+    // When the current run began on the SoC's clock. A freeze pushes it
+    // forward by the time spent frozen (on_resume), so the time limit counts
+    // play time, not wall time -- a test checks exactly that.
+    SimTime started_at() const { return started_at_; }
+    // The largest step any on_tick has taken this run, in seconds. Normally
+    // ~16 ms (the host ticks at 60 Hz); the one way it gets large is a resume
+    // that failed to re-anchor (docs/app-host.md §4.7), which is what the
+    // freeze test checks.
+    float max_dt() const { return max_dt_; }
 
 private:
+    // The words that start a run ("开始射箭", "打僵尸", "僵尸"). Shared by the
+    // trigger path and the host's launcher (wants_utterance), so the two can
+    // never disagree about what launches the game.
+    static bool is_start_word(const std::string& said);
     void start(SocContext& ctx);
     void end(SocContext& ctx, const char* why);
     void spawn(SocContext& ctx);
@@ -62,10 +97,14 @@ private:
 
     bool active_ = false;
     std::uint64_t ticks_ = 0;  // on_tick calls (a test hook)
+    // Redraw on the next tick instead of waiting for the kDrawMs cadence: set
+    // by on_resume, when the host has just cleared the layer.
+    bool redraw_now_ = false;
     SimTime started_at_ = 0;
     SimTime next_spawn_ = 0;
     SimTime next_fire_ = 0;
     SimTime last_tick_ = 0;  // the previous on_tick, for the real elapsed time
+    float max_dt_ = 0;       // the largest step this run, for the freeze test
     SimTime last_draw_ = 0;  // the previous redraw, so the screen updates at a bounded rate
     int spawned_ = 0;        // how many have appeared, for the spawn pattern
     int score_ = 0;

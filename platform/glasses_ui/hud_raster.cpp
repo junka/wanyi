@@ -613,12 +613,21 @@ void StbRasterizer::render(const std::vector<Widget>& widgets, Framebuffer& fb, 
             case WidgetType::image: {
                 if (!w.pixels || w.pw <= 0 || w.ph <= 0) break;
                 const std::vector<std::uint8_t>& px = *w.pixels;
+                // The optional alpha plane (one byte per pixel, same size as
+                // the RGB buffer); absent means fully opaque. A transparent
+                // pixel writes nothing -- the emissive panel keeps its black
+                // there, so on the waveguide the world stays visible.
+                const std::vector<std::uint8_t>* a = w.alpha ? w.alpha.get() : nullptr;
+                if (a != nullptr && a->size() < static_cast<std::size_t>(w.pw) * w.ph) a = nullptr;
                 for (int yy = 0; yy < w.h; ++yy) {
                     const int sy = yy * w.ph / std::max<int>(1, w.h);
                     for (int xx = 0; xx < w.w; ++xx) {
                         const int sx = xx * w.pw / std::max<int>(1, w.w);
                         const std::size_t at = (static_cast<std::size_t>(sy) * w.pw + sx) * 3;
-                        if (at + 2 < px.size()) put(fb, x + xx, y + yy, Rgb{px[at], px[at + 1], px[at + 2]});
+                        if (at + 2 >= px.size()) continue;
+                        const int alpha = a != nullptr ? (*a)[static_cast<std::size_t>(sy) * w.pw + sx] : 255;
+                        if (alpha <= 0) continue;
+                        put(fb, x + xx, y + yy, Rgb{px[at], px[at + 1], px[at + 2]}, alpha);
                     }
                 }
                 break;

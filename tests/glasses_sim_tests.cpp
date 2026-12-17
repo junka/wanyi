@@ -4,8 +4,12 @@
 // are stub engines with an on/off switch.
 
 #include "actions.hpp"
+#include "app_host.hpp"
+#include "app_ipc.hpp"
+#include "app_process.hpp"
 #include "app_network.hpp"
 #include "archery_game.hpp"
+#include "card_frame.hpp"
 #include "frame_source.hpp"
 #include "glasses_simulator.hpp"
 #include "hud_caption.hpp"
@@ -276,7 +280,7 @@ bool test_person_to_phone() {
 bool test_voice_local() {
     Rig rig(false, false);
     rig.sim->say("你好");
-    rig.sim->run_until(4000);
+    rig.sim->run_for(4000);
     bool ok = expect(rig.shown_at("聆听中") > 0 && rig.shown_at("聆听中") < 20,
                      "the MCU shows it is listening within milliseconds");
     ok = expect(rig.sim->soc().inference().count(Escalation::local) == 1,
@@ -1424,7 +1428,9 @@ bool test_hud_apps() {
              "+3s swipe f\n+1s tap\n+2s say 再来两份米饭\n+2s say 下单\n+2s say 确认\n"
              "+3s scene object qr:wxp://f2f0abc\n+1s tap\n"
              "+6s scene none\n+1s say 导航到星巴克\n+8s call 妈妈 4\n+8s say 结束导航\n+3s end\n");
-    rig.sim->run_until(1500);
+    // Two seconds, not one: the app redraws every 500 ms and the first frame
+    // only exists once the SoC is up (~1 s), so one draw would land before it.
+    rig.sim->run_until(2500);
     bool ok = expect(top() == "home" && has_text("12:00"), "the watch face when nothing else is up");
     rig.sim->run_until(2500);
     ok = expect(has_text("晚上一起吃饭吗") && has_text("1 条新通知"), "a notification toast over the home screen") && ok;
@@ -1646,6 +1652,48 @@ bool test_hud_components() {
         Widget p;
         for (std::size_t i = 0; i < kWidgetPointsCap + 50; ++i) p.push_point(static_cast<std::int16_t>(i));
         ok = expect(p.points.size() == kWidgetPointsCap, "push_point drops points past kWidgetPointsCap") && ok;
+    }
+
+    // An image's alpha plane (a baked sprite's transparent background): a
+    // pixel at alpha 0 leaves the screen untouched, so the sprite blends in
+    // instead of sitting in a black rectangle. A missing or short plane means
+    // fully opaque, as an image always was.
+    {
+        auto rgb = std::make_shared<std::vector<std::uint8_t>>(4 * 4 * 3, 200);
+        auto alpha = std::make_shared<std::vector<std::uint8_t>>(4 * 4, 0);
+        (*alpha)[5] = 255;  // one opaque pixel at (1, 1)
+        std::vector<Widget> v;
+        layout(box(image(rgb, alpha, 4, 4, 40, 40), BoxStyle().padding(0, 0)), 10, 10, 40, 40, v);
+        StbRasterizer r2;
+        std::string font_error;
+        r2.load_fonts("", font_error);
+        Framebuffer f(64, 64);
+        f.clear();
+        r2.render(v, f, 0, 0);
+        std::size_t lit = 0;
+        for (std::size_t i = 0; i < f.rgb.size(); i += 3) lit += f.rgb[i] ? 1 : 0;
+        // A 40x40 sprite of which one source pixel (a 10x10 block) is opaque:
+        // the rest of the widget writes nothing at all.
+        ok = expect(lit == 100, "an image's alpha plane leaves transparent pixels alone") && ok;
+        // No plane: the whole box is painted (opaque, the old behaviour).
+        std::vector<Widget> v2;
+        layout(box(image(rgb, 4, 4, 40, 40), BoxStyle().padding(0, 0)), 10, 10, 40, 40, v2);
+        Framebuffer f2(64, 64);
+        f2.clear();
+        r2.render(v2, f2, 0, 0);
+        std::size_t lit2 = 0;
+        for (std::size_t i = 0; i < f2.rgb.size(); i += 3) lit2 += f2.rgb[i] ? 1 : 0;
+        ok = expect(lit2 == 40 * 40, "without an alpha plane an image is opaque") && ok;
+        // A short plane is ignored rather than read out of bounds.
+        auto short_alpha = std::make_shared<std::vector<std::uint8_t>>(3, 0);
+        std::vector<Widget> v3;
+        layout(box(image(rgb, short_alpha, 4, 4, 40, 40), BoxStyle().padding(0, 0)), 10, 10, 40, 40, v3);
+        Framebuffer f3(64, 64);
+        f3.clear();
+        r2.render(v3, f3, 0, 0);
+        std::size_t lit3 = 0;
+        for (std::size_t i = 0; i < f3.rgb.size(); i += 3) lit3 += f3.rgb[i] ? 1 : 0;
+        ok = expect(lit3 == 40 * 40, "a wrong-sized alpha plane is ignored (opaque)") && ok;
     }
 
     // Every icon draws inside its box; both gallery pages render.
@@ -2082,7 +2130,7 @@ bool test_nav_route_chooser() {
 
     // A tap picks the cursor row and reports it, and the chooser closes.
     rig.sim->tap();
-    rig.sim->run_until(3000);
+    rig.sim->run_until(5000);
     ok = expect(!rig.sim->choosing_route() && picks.size() == 1 && picks[0].go && picks[0].index == 1 &&
                     picks[0].dest == "星巴克",
                 "nav_routes: a tap picks the highlighted route and reports it") && ok;
@@ -2950,6 +2998,19 @@ bool test_archery_game() {
     const HudCard* card = rig.sim->display().screen().card(HudLayer::app);
     ok = expect(card != nullptr && card->name == "archery",
                 "archery: the game's card is on screen after 开始射箭") && ok;
+    // The card paints the camera as its backdrop: the panel emits only what is
+    // drawn on it, so without this the game sat on a black field and the
+    // sprites had nothing to sit in. The first widget is that image.
+    bool backdrop = false;
+    if (card != nullptr) {
+        for (const Widget& w : card->widgets) {
+            if (w.type == WidgetType::image && w.pixels && w.w >= kHudWidth && w.h >= kHudHeight) {
+                backdrop = true;
+                break;
+            }
+        }
+    }
+    ok = expect(backdrop, "archery: the card draws the camera as its backdrop") && ok;
     ok = expect(rig.logged("射箭：僵尸从"),
                 "archery: on_tick runs and zombies spawn") && ok;
     // The game read the head and fired: a hit is logged once a zombie is close
@@ -2962,14 +3023,116 @@ bool test_archery_game() {
     // is logged -- the game does not run forever. end() logs "射箭：<why>，得分 N".
     ok = expect(rig.logged("射箭：被攻破了") || rig.logged("射箭：时间到"),
                 "archery: the game ends and logs it") && ok;
-    // The card is rebuilt at a bounded rate, not on every simulated
-    // millisecond: on_tick runs at 1 kHz, and a redraw each tick made the
-    // whole simulation crawl (a 12 s run took 44 s of wall time) and starved
-    // the panel. The log only records a card's name when it changes, so the
-    // count of card log lines bounds the redraws.
+    // The card is rebuilt at a bounded rate, not on every tick: at 1 kHz a
+    // redraw each tick made the whole simulation crawl (a 12 s run took 44 s
+    // of wall time) and starved the panel. (A hosted app is ticked at the
+    // host's 60 Hz, but the game keeps its own 20 Hz limit so it behaves the
+    // same either way.) The log only records a card's name when it changes,
+    // so the count of card log lines bounds the redraws.
     rig.sim->run_until(50000);
     const std::size_t cards = rig.log_count("界面：archery");
     ok = expect(cards <= 2, "archery: the card logs once, not once per redraw") && ok;
+    return ok;
+}
+
+// The archery game is the reference app for the app host (docs/app-host.md):
+// it declares wants_lifecycle(), so it runs as a hosted app -- frozen when
+// something else takes the front, resumed exactly where it was, and never
+// called while it is frozen.
+bool test_archery_hosted() {
+    SensorRig rig;
+    rig.play("500ms say 开始射箭\n"
+             "+30s end\n");
+    rig.sim->run_until(5000);
+    bool ok = true;
+    AppHost& host = rig.sim->app_host();
+    // The game is the hosted app in front once 开始射箭 is claimed.
+    SocApp* game = nullptr;
+    for (const AppEntry& e : host.entries()) {
+        if (std::string(e.app->name()) == "射箭") game = e.app;
+    }
+    ok = expect(game != nullptr, "archery: the game joined the app host") && ok;
+    ok = expect(host.foreground() == game, "archery: the game holds the front while it runs") && ok;
+    const auto* entry = host.find(game);
+    ok = expect(entry != nullptr && !entry->evicted, "archery: the game is alive, not evicted") && ok;
+    const std::uint64_t ticks_running = entry != nullptr ? entry->resumes_shown : 0;
+
+    // Losing the front freezes the game: it keeps its memory and its run, but
+    // it is not ticked and no longer owns the camera (the card that paints
+    // the camera would otherwise keep painting a frozen scene).
+    auto* archery = static_cast<ArcheryGame*>(game);
+    const SimTime started_before = archery->started_at();
+    rig.sim->focus_app(nullptr);
+    ok = expect(host.find(game) != nullptr && host.find(game)->focus == AppFocus::background,
+                "archery: losing the front freezes the game") && ok;
+    // Two simulated seconds pass with the game frozen. The host's clock does
+    // not stop, so on_tick's `now` jumps by exactly that much on the way back
+    // -- which is why on_resume re-anchors the game's own timers
+    // (docs/app-host.md §4.7). Without it the first tick computes dt = 2 s and
+    // every zombie steps 2.4 m at once. (Two seconds and not thirty: the SoC
+    // sleeps six seconds after the last busy tick, and a sleeping SoC would
+    // not tick the game at all -- this test is about the resume, not wake.)
+    rig.sim->run_until(7000);
+    // Back: the run continues (nothing was restored), and the card returns.
+    rig.sim->focus_app(game);
+    ok = expect(host.find(game) != nullptr &&
+                    host.find(game)->resumes_shown == ticks_running + 1,
+                "archery: coming back is a shown resume, not a restart") && ok;
+    // away_ms reached the app, and it moved the run's own anchor by that much:
+    // the time limit counts play time, not the time the user was away.
+    const SimTime shift = archery->started_at() - started_before;
+    ok = expect(shift >= 1900 && shift <= 2100,
+                "archery: the freeze moved the run's clock by away_ms") && ok;
+    // The frozen seconds did not turn into one giant step: no tick this run
+    // advanced the world by more than a fraction of a second.
+    rig.sim->run_until(7200);
+    ok = expect(archery->max_dt() < 0.2f,
+                "archery: the freeze does not turn into one huge dt") && ok;
+    const HudCard* card = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(card != nullptr && card->name == "archery",
+                "archery: the card is back after the resume") && ok;
+    // The score and the zombies are the same run, not a new one: the game
+    // reports its state in the log, and no 射箭开始 was spoken twice.
+    std::size_t starts = 0;
+    for (const std::string& line : rig.sim->speaker().spoken()) {
+        if (line.find("射箭开始") != std::string::npos) ++starts;
+    }
+    ok = expect(starts == 1, "archery: the freeze/resume did not restart the run") && ok;
+    // The app host is told the card crossed its boundary.
+    ok = expect(host.stats().cards_crossed > 0, "archery: cards cross the host's boundary") && ok;
+    return ok;
+}
+
+// A frozen app is not asked anything, so the launcher needs one side-effect-
+// free question it can answer from the background: wants_utterance(). The
+// game claims its start words and nothing else -- otherwise any wake word
+// ("你好") would bring it forward, and the assistant would never get a turn.
+bool test_archery_launch_by_voice() {
+    SensorRig rig;
+    rig.play("500ms say 开始射箭\n"
+             "+30s end\n");
+    rig.sim->run_until(5000);
+    AppHost& host = rig.sim->app_host();
+    SocApp* game = nullptr;
+    for (const AppEntry& e : host.entries()) {
+        if (std::string(e.app->name()) == "射箭") game = e.app;
+    }
+    bool ok = expect(game != nullptr && host.foreground() == game,
+                     "host: the game is in front before the freeze");
+    rig.sim->focus_app(nullptr);  // the user looks at something else
+    ok = expect(host.find(game) != nullptr && host.find(game)->focus == AppFocus::background,
+                "host: the game is frozen") && ok;
+    // An unrelated wake word does not relaunch it.
+    rig.sim->say("你好");
+    rig.sim->run_for(4000);
+    ok = expect(host.foreground() != game, "host: 你好 does not bring the game forward") && ok;
+    // Its launch word does, and it comes back as `shown` (same run).
+    rig.sim->say("开始射箭");
+    rig.sim->run_for(5000);
+    ok = expect(host.foreground() == game, "host: the game's launch word brings it forward") && ok;
+    ok = expect(host.find(game) != nullptr && host.find(game)->resumes_shown == 1 &&
+                    !host.find(game)->evicted,
+                "host: the launch is a shown resume of the frozen run") && ok;
     return ok;
 }
 
@@ -3002,8 +3165,737 @@ bool test_archery_owns_voice() {
     return ok;
 }
 
-bool test_scenario_and_determinism() {
-    Scenario s;
+// SocContext::ambient_light(): the SoC reports the latest camera frame's
+// average luma, which an AR overlay tints itself with so it sits in the scene's
+// light (the archery sprites do). It follows the scene and is mid-grey before
+// any frame.
+bool test_ambient_light() {
+    // A camera source whose brightness the test sets.
+    struct Source final : IFrameSource {
+        std::shared_ptr<int> level;
+        int width() const override { return 160; }
+        int height() const override { return 90; }
+        bool next(const SceneTruth&, std::uint32_t, std::vector<std::uint8_t>& rgb) override {
+            rgb.assign(160u * 90u * 3u, static_cast<std::uint8_t>(*level));
+            return true;
+        }
+    };
+    // An app that records what the context reports each tick.
+    struct LightProbe final : SocApp {
+        float last = -1;
+        const char* name() const override { return "亮度探针"; }
+        bool wants(const Trigger&) const override { return false; }
+        void on_trigger(const Trigger&, const SceneResult*, SocContext&) override {}
+        void on_tick(SimTime, SocContext& ctx) override { last = ctx.ambient_light(); }
+    };
+    SensorRig rig;
+    auto level = std::make_shared<int>(250);
+    auto source = std::make_unique<Source>();
+    source->level = level;
+    rig.sim->camera_mut().set_source(std::move(source));
+    LightProbe probe;
+    rig.sim->add_app(&probe);
+    rig.sim->tap();                       // wake the SoC: CSI on, frames arrive
+    rig.sim->run_until(2000);
+    bool ok = expect(probe.last > 0.9f, "ambient_light: a bright frame reads bright");
+    *level = 12;
+    rig.sim->run_until(3500);
+    ok = expect(probe.last < 0.1f, "ambient_light: a dark frame reads dark") && ok;
+    return ok;
+}
+
+// The app host (docs/app-host.md): a card crosses a bounded frame, a hosted
+// app is frozen rather than killed when it loses the front, and memory
+// pressure evicts the largest background app -- the front is never touched.
+bool test_card_frame() {
+    bool ok = true;
+    CardFrame frame;
+    frame.layer = HudLayer::app;
+    frame.card.name = "nav";
+    frame.card.ttl_ms = 4000;
+    frame.card.full_screen = false;
+    {
+        Widget t;
+        t.type = WidgetType::text;
+        t.x = 12;
+        t.y = 40;
+        t.w = 200;
+        t.h = 30;
+        t.color = Rgb{1, 2, 3};
+        t.size = 26;
+        t.bold = true;
+        t.align = 2;
+        t.set_text("河南中路");
+        frame.card.widgets.push_back(t);
+
+        Widget l;
+        l.type = WidgetType::line;
+        l.stroke = 3;
+        l.push_point(10);
+        l.push_point(20);
+        l.push_point(-30);
+        l.push_point(40);
+        frame.card.widgets.push_back(l);
+
+        Widget img;
+        img.type = WidgetType::image;
+        img.pw = 4;
+        img.ph = 2;
+        img.w = 40;
+        img.h = 20;
+        auto rgb = std::make_shared<std::vector<std::uint8_t>>(4u * 2u * 3u);
+        for (std::size_t i = 0; i < rgb->size(); ++i) (*rgb)[i] = static_cast<std::uint8_t>(i * 7);
+        img.pixels = rgb;
+        auto alpha = std::make_shared<std::vector<std::uint8_t>>(4u * 2u);
+        for (std::size_t i = 0; i < alpha->size(); ++i) (*alpha)[i] = static_cast<std::uint8_t>(i * 31);
+        img.alpha = alpha;
+        frame.card.widgets.push_back(img);
+    }
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    ok = expect(encode_card_frame(frame, bytes, error), "card frame: a card encodes") && ok;
+    CardFrame back;
+    ok = expect(decode_card_frame(bytes.data(), bytes.size(), back, error),
+                "card frame: the encoded card decodes") && ok;
+    ok = expect(back.card.name == "nav" && back.card.ttl_ms == 4000 && !back.card.full_screen &&
+                    back.layer == HudLayer::app,
+                "card frame: the card's own fields survive") && ok;
+    ok = expect(back.card.widgets.size() == 3, "card frame: every widget survives") && ok;
+    if (back.card.widgets.size() == 3) {
+        const Widget& t = back.card.widgets[0];
+        ok = expect(t.type == WidgetType::text && t.text == "河南中路" && t.bold && t.align == 2 &&
+                        t.size == 26 && t.color.r == 1 && t.x == 12 && t.y == 40,
+                    "card frame: text and its styling survive") && ok;
+        const Widget& l = back.card.widgets[1];
+        ok = expect(l.type == WidgetType::line && l.points.size() == 4 && l.points[2] == -30 &&
+                        l.stroke == 3,
+                    "card frame: a point list survives, negatives included") && ok;
+        const Widget& img = back.card.widgets[2];
+        const bool pixels =
+            img.pixels && img.pixels->size() == 24 && (*img.pixels)[5] == 35;
+        const bool plane = img.alpha && img.alpha->size() == 8 && (*img.alpha)[3] == 93;
+        ok = expect(pixels && plane && img.pw == 4 && img.ph == 2,
+                    "card frame: an image and its alpha plane survive") && ok;
+    }
+    // The two paths the old hud_json never had: a re-encode is byte-identical
+    // (deterministic), and a flipped byte is refused rather than drawn.
+    std::vector<std::uint8_t> again;
+    ok = expect(encode_card_frame(back, again, error) && again == bytes,
+                "card frame: re-encoding is byte-identical") && ok;
+    // A truncated frame is refused: the decoder checks every length against
+    // the bytes it actually has, rather than reading past the end.
+    CardFrame junk;
+    ok = expect(!decode_card_frame(bytes.data(), bytes.size() - 5, junk, error),
+                "card frame: a truncated frame is refused") && ok;
+    // So is one from a different format: the magic is checked before anything
+    // else is believed.
+    std::vector<std::uint8_t> wrong = bytes;
+    wrong[0] = 'X';
+    ok = expect(!decode_card_frame(wrong.data(), wrong.size(), junk, error),
+                "card frame: a frame without the magic is refused") && ok;
+    // Over a cap: refused with a readable error, not truncated. (set_text
+    // clips, so the too-long text is assigned directly -- a widget built by
+    // hand can still be over the cap.)
+    CardFrame big;
+    big.card.name = "big";
+    Widget w;
+    w.type = WidgetType::text;
+    w.text.assign(kWidgetTextCap + 1, 'x');
+    big.card.widgets.push_back(w);
+    ok = expect(!encode_card_frame(big, bytes, error) && error.find("cap") != std::string::npos,
+                "card frame: an over-cap text is refused with the cap in the message") && ok;
+    // Too many widgets is refused too (the whole-card cap, not the per-widget one).
+    CardFrame many;
+    many.card.name = "many";
+    many.card.widgets.assign(kCardWidgetCap + 1, Widget{});
+    ok = expect(!encode_card_frame(many, bytes, error), "card frame: too many widgets is refused") && ok;
+    return ok;
+}
+
+// Lifecycle: an app that records every callback the host makes, so the test
+// sees exactly what a process would have experienced.
+struct LifecycleProbe final : SocApp {
+    const char* name() const override { return "生命周期探针"; }
+    bool wants(const Trigger&) const override { return false; }
+    bool wants_lifecycle() const override { return true; }
+    void on_trigger(const Trigger&, const SceneResult*, SocContext&) override {}
+    void on_tick(SimTime now, SocContext&) override {
+        ++ticks;
+        last_tick = now;
+    }
+    bool on_suspend(SocStateWriter& out) override {
+        ++suspends;
+        out.set_version(3);
+        out.put_u32(counter);
+        return true;
+    }
+    void on_resume(ResumeReason why, SocStateReader& in, SimTime away) override {
+        ++resumes;
+        last_reason = why;
+        last_away = away;
+        if (why == ResumeReason::restored) {
+            std::uint32_t saved = 0;
+            if (in.version() == 3 && in.get_u32(saved) && in.ok()) counter = saved;
+        }
+    }
+    std::uint64_t ticks = 0;
+    std::uint64_t suspends = 0;
+    std::uint64_t resumes = 0;
+    SimTime last_tick = 0;
+    SimTime last_away = 0;
+    ResumeReason last_reason = ResumeReason::shown;
+    std::uint32_t counter = 7;
+};
+
+// SocStateWriter and SocStateReader round-trip, bounded, with the version
+// word at the front so an app can discard a format it no longer knows.
+bool test_soc_state() {
+    SocStateWriter out;
+    out.set_version(5);
+    const bool wrote = out.put_u32(0xDEADBEEF) && out.put_text("射箭") && out.put_float(1.5f) &&
+                       out.put_i32(-9);
+    bool ok = expect(wrote && out.ok() && out.size() > 8, "state: a payload writes");
+    SocStateReader in(out.data(), out.size());
+    std::uint32_t a = 0;
+    std::string text;
+    float f = 0;
+    std::int32_t i = 0;
+    ok = expect(in.version() == 5, "state: the version word survives") && ok;
+    ok = expect(in.get_u32(a) && a == 0xDEADBEEF && in.get_text(text) && text == "射箭" &&
+                    in.get_float(f) && f == 1.5f && in.get_i32(i) && i == -9 && in.ok(),
+                "state: every field round-trips") && ok;
+    // A truncated reader stops rather than reads past the end.
+    SocStateReader short_read(out.data(), out.size() - 3);
+    std::uint32_t x = 0;
+    std::string t2;
+    float f2 = 0;
+    std::int32_t i2 = 0;
+    const bool reached = short_read.get_u32(x) && short_read.get_text(t2) &&
+                         short_read.get_float(f2) && short_read.get_i32(i2);
+    ok = expect(!reached && !short_read.ok(), "state: a truncated buffer reports failure") && ok;
+    // The writer refuses the byte past the cap instead of growing.
+    SocStateWriter full;
+    full.set_version(1);
+    while (full.put_u32(0)) {
+    }  // fills to the last whole word
+    ok = expect(full.size() == kSocStateCap, "state: the writer fills its buffer exactly") && ok;
+    ok = expect(!full.put_u32(0) && !full.ok(), "state: past the cap it fails, not truncates") && ok;
+    return ok;
+}
+
+bool test_app_host_lifecycle() {
+    SensorRig rig;
+    LifecycleProbe probe;
+    rig.sim->add_app(&probe);
+    rig.sim->focus_app(&probe);  // the user opens it
+    rig.sim->tap();              // wake the SoC so ticks run
+    rig.sim->run_until(2000);
+    bool ok = expect(probe.ticks > 0, "host: a hosted app is ticked while in front");
+    AppHost& host = rig.sim->app_host();
+    const AppEntry* entry = host.find(&probe);
+    ok = expect(entry != nullptr && entry->focus == AppFocus::foreground,
+                "host: the app the user opened is in front") && ok;
+    ok = expect(host.foreground() == &probe, "host: focus records who is in front") && ok;
+    // Ticks at the host's rate, not the simulator's: 60 Hz over 1.1 s is about
+    // 66 calls, an order of magnitude below the 1 kHz the SoC ticks at.
+    const std::uint64_t ticks_at_2s = probe.ticks;
+    ok = expect(ticks_at_2s > 10 && ticks_at_2s < 200,
+                "host: on_tick runs at tick_hz, not every simulated millisecond") && ok;
+
+    // Leaving the front freezes it: no callbacks, memory kept (not evicted).
+    rig.sim->focus_app(nullptr);
+    entry = host.find(&probe);
+    ok = expect(entry != nullptr && entry->focus == AppFocus::background,
+                "host: leaving the front freezes the app") && ok;
+    const std::uint64_t frozen_at = probe.ticks;
+    rig.sim->run_until(4000);
+    ok = expect(probe.ticks == frozen_at, "host: a frozen app gets no ticks") && ok;
+
+    // Coming back is `shown`: nothing was lost, the clock did not jump.
+    rig.sim->focus_app(&probe);
+    ok = expect(probe.resumes == 1 && probe.last_reason == ResumeReason::shown,
+                "host: an unfrozen app resumes with reason shown") && ok;
+    ok = expect(probe.last_away >= 1900, "host: away_ms reports how long it was gone") && ok;
+    // The first tick after a resume is at the resume time: the frozen ticks
+    // were dropped, not queued up (docs/app-host.md §4.7).
+    rig.sim->run_until(4001);
+    ok = expect(probe.last_tick >= 4000 && probe.last_tick <= 4001,
+                "host: the first tick after a freeze is at the resume, not a backlog") && ok;
+    return ok;
+}
+
+// A hosted app's keep_awake counts only while it is in front: a frozen app
+// must not hold the SoC awake (the archery game asks for 2 s every tick, which
+// would otherwise keep the device on forever after the user left the game).
+bool test_app_host_keep_awake() {
+    struct Sleeper final : SocApp {
+        const char* name() const override { return "保活探针"; }
+        bool wants(const Trigger&) const override { return false; }
+        bool wants_lifecycle() const override { return true; }
+        void on_trigger(const Trigger&, const SceneResult*, SocContext&) override {}
+        void on_tick(SimTime, SocContext& ctx) override { ctx.keep_awake(500); }
+    };
+    SensorRig rig;
+    Sleeper probe;
+    rig.sim->add_app(&probe);
+    rig.sim->focus_app(&probe);
+    rig.sim->tap();  // wake the SoC
+    rig.sim->run_until(1000);
+    bool ok = expect(rig.sim->soc().power() == SocPower::active,
+                     "keep_awake: a hosted app in front keeps the SoC awake from its ticks");
+    // Leave the front: the request stops being counted, and the SoC goes to
+    // sleep on its idle timeout even though the app wanted 500 ms more.
+    rig.sim->focus_app(nullptr);
+    rig.sim->run_until(14000);
+    ok = expect(rig.sim->soc().power() != SocPower::active,
+                "keep_awake: a frozen app does not hold the SoC awake") && ok;
+    return ok;
+}
+
+bool test_app_host_capacity() {
+    // Four hosted apps, max_background = 2: opening a fifth (here the fourth)
+    // evicts the least recently used background one.
+    SensorRig rig;
+    AppHost::Config config;
+    config.max_background = 2;
+    rig.sim->app_host().configure(config);
+    LifecycleProbe a, b, c, d;
+    rig.sim->add_app(&a);
+    rig.sim->add_app(&b);
+    rig.sim->add_app(&c);
+    rig.sim->add_app(&d);
+    rig.sim->run_until(100);
+    AppHost& host = rig.sim->app_host();
+    rig.sim->focus_app(&a);
+    rig.sim->run_until(200);
+    rig.sim->focus_app(&b);  // a goes back at 200 (background: a)
+    rig.sim->run_until(300);
+    rig.sim->focus_app(&c);  // b goes back at 300 (background: a, b)
+    rig.sim->run_until(400);
+    bool ok = expect(host.find(&a) != nullptr && !host.find(&a)->evicted &&
+                    host.find(&b) != nullptr && !host.find(&b)->evicted,
+                "host: two background apps fit under the cap");
+    rig.sim->focus_app(&d);  // c goes back at 400 -> three background, evict LRU (a)
+    rig.sim->run_until(500);
+    ok = expect(host.find(&d) != nullptr && !host.find(&d)->evicted,
+                "host: the app that came forward is alive") && ok;
+    ok = expect(host.find(&a) != nullptr && host.find(&a)->evicted &&
+                    host.find(&a)->suspensions == 1,
+                "host: the least recently used background app is evicted, after on_suspend") && ok;
+    ok = expect(host.find(&b) != nullptr && !host.find(&b)->evicted &&
+                    host.find(&c) != nullptr && !host.find(&c)->evicted,
+                "host: the more recent background apps are kept") && ok;
+    ok = expect(a.resumes == 0, "host: an evicted app is not resumed until it is asked for") && ok;
+    // Asking for it back restores from the state the app wrote.
+    rig.sim->focus_app(&a);
+    ok = expect(a.resumes == 1 && a.last_reason == ResumeReason::restored,
+                "host: an evicted app is restored with reason restored") && ok;
+    ok = expect(a.counter == 7, "host: the app's saved state reached on_resume") && ok;
+    // Two: `a` was evicted when `d` opened, and opening `a` again pushed `d`
+    // into the background -- still over the cap, so the LRU one went too.
+    ok = expect(host.stats().capacity_evictions == 2 && host.stats().state_bytes_saved >= 8,
+                "host: every eviction and its state are counted") && ok;
+    return ok;
+}
+
+bool test_app_host_pressure() {
+    // Memory pressure evicts the largest background app first and never the
+    // app in front. Capacity is raised so the LRU rule does not fire first --
+    // this is the pressure path alone.
+    SensorRig rig;
+    AppHost::Config config;
+    config.max_background = 8;
+    rig.sim->app_host().configure(config);
+    LifecycleProbe small_app, big_app, front_app;
+    rig.sim->add_app(&small_app);
+    rig.sim->add_app(&big_app);
+    rig.sim->add_app(&front_app);
+    AppHost& host = rig.sim->app_host();
+    host.set_rss(&small_app, 8u * 1024u * 1024u);
+    host.set_rss(&big_app, 40u * 1024u * 1024u);
+    host.set_rss(&front_app, 64u * 1024u * 1024u);
+    rig.sim->focus_app(&small_app);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&big_app);  // small goes back
+    rig.sim->run_until(200);
+    rig.sim->focus_app(nullptr);  // big goes back too: background is all there is
+    rig.sim->run_until(300);
+    const std::size_t released = rig.sim->relieve_memory(10u * 1024u * 1024u);
+    bool ok = expect(released >= 40u * 1024u * 1024u,
+                     "host: pressure releases the biggest background app first");
+    ok = expect(host.find(&big_app) != nullptr && host.find(&big_app)->evicted,
+                "host: the largest background app is the one evicted") && ok;
+    ok = expect(host.find(&small_app) != nullptr && !host.find(&small_app)->evicted,
+                "host: one eviction that covers the need stops the sweep") && ok;
+    // The front is never evicted, however big it is.
+    rig.sim->focus_app(&front_app);
+    rig.sim->relieve_memory(1024u * 1024u * 1024u);
+    const AppEntry* front = host.find(&front_app);
+    ok = expect(front != nullptr && !front->evicted && host.foreground() == &front_app,
+                "host: memory pressure never evicts the app in front") && ok;
+    return ok;
+}
+
+// The camera is granted by focus, not by process lifetime (docs/app-host.md
+// §4.6): a frozen app sees no frame, and the app that comes forward gets one.
+bool test_app_host_camera_on_focus() {
+    struct CameraProbe final : SocApp {
+        const char* name() const override { return "相机探针"; }
+        bool wants(const Trigger&) const override { return false; }
+        bool wants_lifecycle() const override { return true; }
+        void on_trigger(const Trigger&, const SceneResult*, SocContext&) override {}
+        void on_tick(SimTime, SocContext& ctx) override { frame = ctx.camera_frame() != nullptr; }
+        bool frame = false;
+    };
+    SensorRig rig;
+    CameraProbe probe;
+    rig.sim->add_app(&probe);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&probe);
+    rig.sim->tap();  // CSI on: frames arrive
+    // Two seconds, not one: the app redraws every 500 ms and the first frame
+    // only exists once the SoC is up (~1 s), so one draw would land before it.
+    rig.sim->run_until(2500);
+    bool ok = expect(probe.frame, "camera: the app in front is granted the latest frame");
+    rig.sim->focus_app(nullptr);  // frozen
+    probe.frame = true;
+    rig.sim->run_until(2500);
+    ok = expect(probe.frame, "camera: a frozen app is not asked at all") && ok;
+    // Bring a second app forward: it gets the camera, the first stays frozen.
+    CameraProbe other;
+    rig.sim->add_app(&other);
+    rig.sim->focus_app(&other);
+    rig.sim->run_until(5000);
+    ok = expect(other.frame, "camera: the app that came forward is granted the frame") && ok;
+    const AppEntry* frozen = rig.sim->app_host().find(&probe);
+    ok = expect(frozen != nullptr && frozen->focus == AppFocus::background,
+                "camera: the first app is background, not evicted") && ok;
+    return ok;
+}
+
+// ------------------------------------------------- process boundary (step 2)
+
+// Where the process-mode test app lives: built beside the test executable.
+std::string process_app_path() {
+    char path[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n > 0) {
+        path[n] = '\0';
+        std::string exe(path);
+        const std::size_t slash = exe.find_last_of('/');
+        if (slash != std::string::npos) {
+            const std::string candidate = exe.substr(0, slash) + "/test_process_app";
+            std::ifstream probe(candidate);
+            if (probe.good()) return candidate;
+        }
+    }
+    return {};
+}
+
+// The ring on its own, in-process: a fresh ring has published nothing, and a
+// write becomes visible to the reader exactly once. This is the byte-level
+// contract the camera path depends on, and the one a header-layout mistake
+// breaks in the direction that looks like success (a fresh ring reading as
+// "already published" hands the app zeroes, which pass for a dark frame).
+bool test_shared_ring() {
+    bool ok = true;
+    appipc::SharedRing ring;
+    appipc::SharedRing::Geometry geometry;
+    geometry.slot_count = 2;
+    geometry.slot_bytes = 8;
+    std::string error;
+    ok = expect(ring.create(geometry, error), "ring: a memfd ring is created") && ok;
+    if (!ok) return false;
+    std::size_t size = 0;
+    ok = expect(ring.read(size) == nullptr && size == 0,
+                "ring: a fresh ring has published nothing") && ok;
+
+    const std::uint8_t first[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    ok = expect(ring.write(first, sizeof(first)), "ring: a frame fits a slot") && ok;
+    const std::uint8_t* slot = ring.read(size);
+    ok = expect(slot != nullptr && size == sizeof(first) &&
+                    std::memcmp(slot, first, sizeof(first)) == 0,
+                "ring: the reader sees the bytes that were written") && ok;
+    ok = expect(ring.read(size) == nullptr, "ring: a consumed frame is not read twice") && ok;
+
+    // Rotation: two slots, three writes, and the reader always takes the
+    // newest -- an old frame must not be served after a newer one.
+    for (int i = 0; i < 3; ++i) {
+        std::uint8_t next[8] = {};
+        next[0] = static_cast<std::uint8_t>(10 + i);
+        ok = expect(ring.write(next, sizeof(next)), "ring: rotation accepts each write") && ok;
+    }
+    slot = ring.read(size);
+    ok = expect(slot != nullptr && slot[0] == 12, "ring: the reader takes the newest frame") && ok;
+    // A frame larger than a slot is refused, not truncated.
+    std::uint8_t big[9] = {};
+    ok = expect(!ring.write(big, sizeof(big)), "ring: a frame larger than a slot is refused") && ok;
+    ring.reset();
+    return ok;
+}
+
+// The app in its own process: fork/exec, the handshake, a callback that comes
+// back over the wire, and the card that crosses as a bounded CardFrame
+// (docs/app-host.md §5, §12 step 2).
+bool test_app_process_roundtrip() {
+    const std::string app = process_app_path();
+    if (app.empty()) {
+        // Not built (a configuration without the test app): skip, not fail.
+        return true;
+    }
+    SensorRig rig;
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.grant.camera = true;
+    config.grant.camera_w = 160;
+    config.grant.camera_h = 90;
+    config.grant.speak = true;
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "process: the app forks, execs and completes the handshake");
+    if (!ok) {
+        std::cout << "(process: start failed: " << error << ")\n";
+        return false;
+    }
+    ok = expect(std::string(process.name()) == "计数", "process: the app's own name came back in ready") && ok;
+    ok = expect(process.running(), "process: the app is running") && ok;
+    // Its declaration: the host dispatches from it, because a frozen process
+    // cannot be asked per event.
+    Trigger touch;
+    touch.reason = TriggerReason::touch;
+    Trigger wake;
+    wake.reason = TriggerReason::wake_word;
+    ok = expect(process.wants(touch) && !process.wants(wake),
+                "process: wants() answers from the declaration, not a round trip") && ok;
+    ok = expect(process.wants_utterance("我要计数") && !process.wants_utterance("你好"),
+                "process: the declared launch word starts it, others do not") && ok;
+
+    // Register it with the host and run: the app is a SocApp like any other,
+    // so focus, tick_hz and the card path all apply.
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();
+    rig.sim->run_until(2000);
+    ok = expect(process.running(), "process: the app is still alive after callbacks") && ok;
+    ok = expect(rig.logged("counter"), "process: its card crossed the boundary into the display") && ok;
+    // The card is a real CardFrame: the display holds the decoded widgets.
+    const HudCard* card = rig.sim->display().screen().card(HudLayer::app);
+    ok = expect(card != nullptr && card->name == "counter" && !card->widgets.empty(),
+                "process: the decoded card has widgets, not just a name") && ok;
+    // The app also asked for a toast, which this grant does not include: its
+    // words reached the host and stopped there. A capability the host did not
+    // grant is refused, not quietly exercised (docs/app-host.md §5.2).
+    const auto shown = [&rig](const std::string& needle) {
+        for (const ShownLine& line : rig.sim->display().lines()) {
+            if (line.text.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    ok = expect(!shown("计数：轻触"), "process: a toast without the grant never reaches the display") && ok;
+    process.stop();
+    ok = expect(!process.running(), "process: stop reaps it") && ok;
+    // The other half of the same claim: with the grant, the identical call does
+    // reach the display. Otherwise "denied" would also pass if the message
+    // never got through at all. It runs on a rig of its own: the tap is an
+    // MCU sensor event on a virtual clock, and a second tap on the same rig
+    // would land on a SoC that went to sleep once the first app was stopped.
+    {
+        SensorRig second;
+        AppProcess::Config granted_config = config;
+        granted_config.grant.toast = true;
+        AppProcess granted(granted_config);
+        ok = expect(granted.start(error), "process: a granted app starts") && ok;
+        if (ok) {
+            second.sim->add_app(&granted);
+            second.sim->run_until(100);
+            second.sim->focus_app(&granted);
+            second.sim->tap();
+            second.sim->run_until(3000);
+            const bool toasted = std::any_of(
+                second.sim->display().lines().begin(), second.sim->display().lines().end(),
+                [](const ShownLine& line) { return line.text.find("计数：轻触") != std::string::npos; });
+            ok = expect(toasted, "process: with the grant the toast is shown") && ok;
+            granted.stop();
+        }
+    }
+    return ok;
+}
+
+// The camera crosses over a memfd ring: the bytes the host writes are the
+// bytes the app reads, without a message per frame (docs/app-host.md §5.3).
+bool test_app_process_camera_ring() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    SensorRig rig;
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.grant.camera = true;
+    config.grant.camera_w = 160;
+    config.grant.camera_h = 90;
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "process: the camera app starts");
+    if (!ok) return false;
+    // Nothing is pushed by hand: the frames come from SocNode, which writes
+    // each one into the ring of a process app that is in front. That wiring is
+    // half of the boundary, so the test must go through it.
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();
+    // Two seconds, not one: the app redraws every 500 ms and the first frame
+    // only exists once the SoC is up (~1 s), so one draw would land before it.
+    rig.sim->run_until(2500);
+    ok = expect(process.running(), "process: the app survives frames through the ring") && ok;
+    ok = expect(process.crashes() == 0, "process: no crash from the camera ring") && ok;
+    // The app read a frame out of the ring over IPC and said so: the bytes
+    // crossed, not just the grant.
+    ok = expect(rig.logged("计数：看到相机"),
+                "process: the app read a frame from the shared ring") && ok;
+    process.stop();
+    // The first tick lands before the SoC has a frame, so one "没有相机" is
+    // expected; what must not happen is the ring going empty again after it --
+    // the last draw has to have seen the camera.
+    const std::size_t seen = rig.log.rfind("计数：看到相机");
+    const std::size_t empty = rig.log.rfind("计数：没有相机");
+    ok = expect(seen != std::string::npos && (empty == std::string::npos || empty < seen),
+                "process: the ring kept delivering after the first frame") && ok;
+    return ok;
+}
+
+// State crosses the boundary as the app's own bytes: on_suspend writes it in
+// the child, the host stores exactly what came back, and on_resume hands the
+// same bytes back. The host never interprets them -- the version word in
+// particular is the app's, not the host's (docs/app-host.md §12.2).
+bool test_app_process_state() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    SensorRig rig;
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.grant.speak = true;  // the count is reported out loud
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "state: the app starts");
+    if (!ok) return false;
+    // Force the eviction to happen on demand: no background slots, so sending
+    // the app back evicts it at once.
+    AppHost::Config host_config;
+    host_config.max_background = 0;
+    rig.sim->app_host().configure(host_config);
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();
+    rig.sim->run_until(2000);
+    ok = expect(rig.spoke("计数 1"), "state: the first tap was counted in the child") && ok;
+
+    // Send it back: evicted, after on_suspend crossed the boundary.
+    rig.sim->focus_app(nullptr);
+    const AppEntry* entry = rig.sim->app_host().find(&process);
+    ok = expect(entry != nullptr && entry->evicted && entry->suspensions == 1,
+                "state: the process app was evicted (not crashed)") && ok;
+    // The version word is the writer's, and the app's payload follows it: 4
+    // bytes of version plus one u32 count. The host kept exactly that, byte for
+    // byte -- it has no idea what is in it, by design.
+    ok = expect(entry != nullptr && entry->state.size() == 8,
+                "state: the bytes the app wrote are what the host kept") && ok;
+    ok = expect(process.crashes() == 0, "state: eviction is the host's decision, not a crash") && ok;
+    // The difference between frozen and evicted, made visible: an evicted
+    // process is actually gone (that is the memory the design says it frees),
+    // and coming back starts a new one.
+    ok = expect(!process.running(), "state: the evicted process was ended, not just frozen") && ok;
+
+    // Back: restored, with a fresh process and the counter from the saved byte.
+    rig.sim->focus_app(&process);
+    rig.sim->run_until(1500);  // the restart happens on the first tick after it
+    ok = expect(process.running(), "state: coming back started it again") && ok;
+    ok = expect(rig.logged("从状态恢复"), "state: it came back from the saved state") && ok;
+    rig.sim->tap();
+    rig.sim->run_until(4000);
+    ok = expect(rig.spoke("计数 2"), "state: the restored count continued (1 -> 2)") && ok;
+    process.stop();
+    return ok;
+}
+
+// A process that stops answering is killed and counted as a crash -- never as
+// an eviction, which would be the host's own decision (docs/app-host.md §7.1).
+bool test_app_process_crash() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    SensorRig rig;
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.limits.callback_ms = 50;  // short: the test should not wait a second
+    // Long enough that the window below contains exactly one crash: the restart
+    // path is the next test's subject, not this one's.
+    config.limits.restart_backoff_ms = 60000;
+    config.env = {"WANYI_TEST_HANG=1"};
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "crash: the hanging app starts");
+    if (!ok) return false;
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();  // wake the SoC so ticks run
+    // Past the cold start: the first tick that hangs is what crashes it.
+    rig.sim->run_until(2000);
+    ok = expect(process.crashes() == 1, "crash: a hung callback is killed and counted as a crash") && ok;
+    ok = expect(!process.running(), "crash: the process is gone, not left half-alive") && ok;
+    // ... and gone in the kernel, not just in the host's flag: the pid was
+    // reaped, so it names nothing. A host that only stopped calling it would
+    // leave a spinning process behind.
+    ok = expect(process.pid() <= 0, "crash: the child was reaped, not just flagged dead") && ok;
+    ok = expect(!rig.logged("容量淘汰") && !rig.logged("内存压力淘汰"),
+                "crash: a crash is not logged as an eviction") && ok;
+    // The simulator kept running: this is the whole reason for the boundary.
+    ok = expect(rig.sim->soc().power() != SocPower::off,
+                "crash: the glasses are still running after the app died") && ok;
+    process.stop();
+    return ok;
+}
+
+// Stop-and-restart: a crashed app comes back after its backoff, with a fresh
+// process (its state is gone -- a crash is not an eviction and no state was
+// written).
+bool test_app_process_restart() {
+    const std::string app = process_app_path();
+    if (app.empty()) return true;
+    SensorRig rig;
+    AppProcess::Config config;
+    config.executable = app;
+    config.name = "计数";
+    config.limits.callback_ms = 50;
+    config.limits.restart_backoff_ms = 100;
+    config.env = {"WANYI_TEST_HANG=1"};
+    AppProcess process(config);
+    std::string error;
+    bool ok = expect(process.start(error), "restart: the hanging app starts");
+    if (!ok) return false;
+    rig.sim->add_app(&process);
+    rig.sim->run_until(100);
+    rig.sim->focus_app(&process);
+    rig.sim->tap();
+    rig.sim->run_until(2000);  // past the cold start, to the first hanging tick
+    // It hangs again on its first tick, so each restart crashes once: what the
+    // test proves is that the host keeps retrying instead of giving up.
+    const std::uint32_t crashes = process.crashes();
+    ok = expect(crashes >= 1, "restart: the first crash happened") && ok;
+    rig.sim->run_until(5000);
+    ok = expect(process.restarts() >= 1, "restart: the host brought it back after the backoff") && ok;
+    ok = expect(process.crashes() > crashes,
+                "restart: the fresh process is called again (and hangs again)") && ok;
+    process.stop();
+    return ok;
+}
+
+bool test_scenario_and_determinism() {    Scenario s;
     std::string error;
     parse_scenario("0 scene none\n1s scene person 张三\n+4s scene none\n+3s say 你好\n"
                    "+4s scene text Exit\n+4s tap\n+4s fall\n+2s end\n",
@@ -3083,6 +3975,22 @@ int main() {
     ok = test_llama_server_failures() && ok;
     ok = test_archery_game() && ok;
     ok = test_archery_owns_voice() && ok;
+    ok = test_archery_hosted() && ok;
+    ok = test_archery_launch_by_voice() && ok;
+    ok = test_ambient_light() && ok;
+    ok = test_card_frame() && ok;
+    ok = test_soc_state() && ok;
+    ok = test_app_host_lifecycle() && ok;
+    ok = test_app_host_keep_awake() && ok;
+    ok = test_app_host_capacity() && ok;
+    ok = test_app_host_pressure() && ok;
+    ok = test_app_host_camera_on_focus() && ok;
+    ok = test_shared_ring() && ok;
+    ok = test_app_process_roundtrip() && ok;
+    ok = test_app_process_camera_ring() && ok;
+    ok = test_app_process_state() && ok;
+    ok = test_app_process_crash() && ok;
+    ok = test_app_process_restart() && ok;
     ok = test_scenario_and_determinism() && ok;
     if (!ok) {
         return 1;

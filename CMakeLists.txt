@@ -246,6 +246,7 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     # those against this one copy at load. The simulator links the same library.
     add_library(glasses_ui SHARED
         platform/glasses_ui/hud_ui.cpp
+        platform/glasses_ui/card_frame.cpp
         platform/glasses_ui/hud_layout.cpp
         platform/glasses_ui/hud_map.cpp
         platform/glasses_ui/hud_caption.cpp
@@ -295,9 +296,12 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
             include/agent/types.hpp
             include/agent/fixed_text.hpp
             sim/glasses/app_api.hpp
+            sim/glasses/app_ipc.hpp
+            sim/glasses/app_client.hpp
             sim/glasses/sensors.hpp
             sim/glasses/sim_types.hpp
             platform/glasses_ui/hud_ui.hpp
+            platform/glasses_ui/card_frame.hpp
             platform/glasses_ui/hud_layout.hpp
             platform/glasses_ui/hud_map.hpp
             platform/glasses_ui/hud_caption.hpp
@@ -355,7 +359,10 @@ endif()
 if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     add_library(glasses_sim
         sim/glasses/actions.cpp
+        sim/glasses/app_host.cpp
         sim/glasses/app_network.cpp
+        sim/glasses/app_process.cpp
+        sim/glasses/archery_assets.cpp
         sim/glasses/archery_game.cpp
         sim/glasses/camera.cpp
         sim/glasses/devices.cpp
@@ -389,6 +396,48 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses/video_encoder.cpp
         sim/glasses/vlm_prompts.cpp
     )
+    # The process boundary's halves (docs/app-host.md §5, §12 step 2):
+    #
+    #   glasses_app_ipc     the wire format and the channel/ring (app_ipc.*),
+    #                       shared by both ends. Small and vector<string>-free
+    #                       at the interface, so a plugin can link it.
+    #   glasses_app_client  the runtime inside an app's process
+    #                       (app_client.*). An app binary links this and the
+    #                       UI, NOT the simulator -- that is the point.
+    #   app_process.cpp     the host's half; it lives in glasses_sim because it
+    #                       serves the host's devices.
+    add_library(glasses_app_ipc STATIC
+        sim/glasses/app_ipc.cpp
+        # sim_types.cpp travels with the wire: the app's process names its
+        # labels and trigger reasons in the ready message, and it must be able
+        # to do that without linking the simulator.
+        sim/glasses/sim_types.cpp
+    )
+    target_link_libraries(glasses_app_ipc PUBLIC agent_json)
+    target_include_directories(glasses_app_ipc PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sim/glasses>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/glasses_ui>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/claude>
+        $<INSTALL_INTERFACE:include>)
+    target_compile_features(glasses_app_ipc PUBLIC cxx_std_17)
+
+    add_library(glasses_app_client STATIC sim/glasses/app_client.cpp)
+    target_link_libraries(glasses_app_client PUBLIC glasses_app_ipc glasses_ui)
+    target_include_directories(glasses_app_client PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sim/glasses>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/agent>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/link>
+        $<INSTALL_INTERFACE:include>)
+    target_compile_features(glasses_app_client PUBLIC cxx_std_17)
+    set_target_properties(glasses_app_ipc glasses_app_client PROPERTIES
+        POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        foreach(t glasses_app_ipc glasses_app_client)
+            target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
+        endforeach()
+    endif()
+    target_link_libraries(glasses_sim PUBLIC glasses_app_ipc)
     target_include_directories(glasses_sim PUBLIC sim/glasses)
     # The viewer's JPEG encoder is hot; keep it usable in Debug/ASan builds.
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -424,6 +473,15 @@ endif()
 if(AGENT_BUILD_LINUX_DEMO)
     add_executable(wanyi_glasses_sim app/glasses_sim.cpp)
     target_link_libraries(wanyi_glasses_sim PRIVATE glasses_sim)
+
+    # The archery game's sprite bake (sim/tools/bake_sprite.cpp): a stand-alone
+    # offline tool, not part of the simulator's build or its link. Run it by hand
+    # when the model or its texture changes, then commit the generated
+    # sim/glasses/archery_assets.{hpp,cpp}:
+    #   cmake --build build --target bake_archery_sprite
+    #   ./build/bake_archery_sprite --out sim/glasses [--preview DIR]
+    add_executable(bake_archery_sprite sim/tools/bake_sprite.cpp)
+
     if(TARGET agent_claude)
         target_link_libraries(wanyi_glasses_sim PRIVATE agent_claude)
         target_compile_definitions(wanyi_glasses_sim PRIVATE AGENT_HAVE_CURL=1)
@@ -466,8 +524,22 @@ if(AGENT_BUILD_TESTS)
         target_link_libraries(test_plugin PRIVATE glasses_ui)
         target_include_directories(test_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/sim/glasses ${CMAKE_SOURCE_DIR}/platform/glasses_ui ${CMAKE_SOURCE_DIR}/platform/link ${CMAKE_SOURCE_DIR}/include/agent)
         add_dependencies(glasses_sim_tests test_plugin)
+        # A process-mode app (tests/test_process_app.cpp): a program linked
+        # against the app side only -- the client runtime, the UI, and nothing
+        # of the simulator. If this link ever needed glasses_sim, the process
+        # boundary would be a fiction.
+        add_executable(test_process_app tests/test_process_app.cpp)
+        target_link_libraries(test_process_app PRIVATE glasses_app_client)
+        # Both binaries in one directory, so the test finds the app by the same
+        # known-path rule it uses for test_plugin.
+        set_target_properties(test_process_app PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+        add_dependencies(glasses_sim_tests test_process_app)
         set_property(TARGET glasses_sim_tests PROPERTY
             ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:glasses_ui>")
+        # The app binary's UI is the same shared library, found the same way.
+        set_property(TARGET test_process_app APPEND PROPERTY
+            BUILD_RPATH "$<TARGET_FILE_DIR:glasses_ui>")
     endif()
 
     if(APPLE OR UNIX)

@@ -16,6 +16,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [Platform porting guide](docs/porting.md)
 - [SoC (AI glasses) <-> phone link](docs/soc-link.md)
 - [AI glasses simulator (MCU + SoC, app API)](docs/glasses-sim.md)
+- [Third-party apps on the glasses: process isolation and the app host](docs/app-host.md)
 - [Core hardware BOM and part selection (AR1 Gen 1 + STM32N6)](docs/bom.md)
 - [MCU always-on perception: STM32N6 and TinyML choices](docs/mcu-perception.md)
 - [First-person (POV) test clips and evaluation](docs/pov-datasets.md)

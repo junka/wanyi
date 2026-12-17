@@ -51,7 +51,9 @@
 
 - **透过眼镜看到的画面**：相机视频上叠加眼镜显示区（右上方的绿色光波导区域）。MCU 和 SoC 发出的显示行几秒后淡出，聆听状态、SoC 清醒状态和手机连接以图标标出，扬声器播报显示为底部字幕。
 - **两个核各自收到的画面**：MCU 的 1 fps 64×48 灰度缩略图，SoC 清醒时的 5/10 fps 全帧；SoC 休眠时显示“CSI 关闭”。
-- **眼镜显示屏**：单色微显示屏上的最近几行，标注是 MCU 还是 SoC 写的。
+- **眼镜显示屏**：单色微显示屏上的最近几行，标注是 MCU 还是 SoC 写的。下面是**合成预览**：相机画面叠上显示屏的像素，按真实光学比例缩放——屏在光波导上张角 24°（横向）、相机横向 78°，所以屏占画面宽度的 24/78。合成用加色（`lighter`）而不是直接贴图：MicroLED 是自发光面板，黑色像素不发光，光波导在那些像素上是透明的，于是场景从黑的地方透出来（这正是 AR 的意思）。显示区域背后的场景先被压暗（调光镜片/光波导的衰减），再把面板的像素加在它上面；不压暗的话，一个把相机画面画进自己卡片的应用（视频透视，射箭游戏就是）会让同一幅景象叠两遍，那块区域亮成一块板子。这一块是给"AR 形象是否融进环境"用的：把一个准 3D 立绘（下面射箭游戏的僵尸）放上去，尺寸和光照对不上时一眼就能看出来。
+
+  注意合成预览只能说明"显示像素叠在相机画面上是什么样"，不代表真的几何对齐：立绘在屏上的位置是应用算的（按相对方位角），不是相机标定的结果。真机上要做世界锁定，还得有相机-显示标定和内参（`hud_caption.hpp` 的 `HudOptics` 是一个占位的假设值）。
 - **控制**：对眼镜说话、唤醒词、轻触、跌倒、标注画面。
 - **统计和日志**：MCU 推理与 CPU 占用、触发次数、SoC 清醒比例、各级回答次数、各电源轨能耗，以及按虚拟时间排序的日志。
 
@@ -253,10 +255,27 @@ agent.set_preprocessor([](const InferenceRequest& whole, link::PhoneTask& task, 
 **头部控制与应用循环**（为体感交互和小游戏加的，都向后兼容）：
 
 - `SocContext::head_input()` → `HeadInput{yaw_deg, pitch_deg, rate, still_ms}`：头部的朝向和稳定度，来自 MCU 的 IMU（yaw 是陀螺仪积分，向左转为正；`still_ms` 是头静止多久，`|gyro| < 0.25 rad/s` 算静止）。在 `on_tick` 里轮询它做头部控制——转动看四周、静止瞄准。没有 IMU 时全零。
-- `SocApp::on_tick(now, ctx)`：SoC 清醒时每个 tick 调用一次（默认空实现，老应用不受影响）。游戏、动画这类"随时间推进而非只随触发"的应用在这里跑循环；用 `ctx.keep_awake()` 保持清醒。
+- `SocContext::ambient_light()`：SoC 最新一帧相机的平均亮度（Rec. 601 加权，0..1；还没有帧时 0.5）。AR 叠加层用它把颜色对准环境光——调过亮度的立绘读起来像在场景里，不调就像贴上去的。射箭游戏的僵尸 sprite 按它调色（暗环境 0.55 倍、日光下 1.3 倍）。
+- `SocContext::camera_frame()`：SoC 相机最新一帧（`FramePtr`，借用；CSI 关闭或还没帧时为空）。**面板只发出画在它上面的东西**——它身后没有"外面的世界"，所以想做成透视效果的 AR 应用要自己把这一帧画到卡片背景上（视频透视）。射箭游戏就是这么做的：把相机画面按卡片的宽高比居中裁切、缩到 180×112（受 `kWidgetImageCap` 的 65536 字节预算限制）、压暗一点，再叠准星、立绘和 HUD。不画的话，卡片背景就是黑的，立绘站进了一片虚空。
+- `SocApp::on_tick(now, ctx)`：SoC 清醒时调用（默认空实现，老应用不受影响）。游戏、动画这类"随时间推进而非只随触发"的应用在这里跑循环；用 `ctx.keep_awake()` 保持清醒。**声明了 `wants_lifecycle()` 的应用由应用宿主按 `tick_hz`（60 Hz）调用**，其余仍走 SoC 的每毫秒节拍——见下面的"应用宿主"。
+- **应用宿主（`sim/glasses/app_host.{hpp,cpp}`）**：一个应用可以用 `SocApp::wants_lifecycle()` 声明自己遵循进程模型（`docs/app-host.md`）。宿主于是管它的前台/后台：失焦就"冻结"——不再收到 tick、不再拿到相机帧、`ambient_light()` 回到 0.5，但内存原样保留；回到前台用 `on_resume(ResumeReason::shown, …)` 通知它（`away_ms` 是离开多久）。注意 `on_tick` 的 `now` 是宿主的时钟，冻结期间它没有停——恢复后第一个 `now` 就比冻结前大了 `away_ms`。所以用 `now - last` 计时的应用要在 `on_resume` 里用 `away_ms` 重新锚定（射箭游戏就是：把开局时刻、下次生成、下次射击各往前推 `away_ms`，并把 `last_tick_` 清零，否则第一个 tick 的 `dt` 就是整个冻结时长，僵尸一步贴脸）。后台超过 `max_background`（缺省 2）时淘汰最久不用的那个，内存压力下淘汰 RSS 最大的那个，两条路都先调 `on_suspend(SocStateWriter&)` 让它写一份 ≤4 KiB 的状态，下次回来是冷启动语义（`ResumeReason::restored` + 状态）。前台永远不被淘汰。射箭游戏就是这样一个应用；它让 `on_suspend` 返回 `false`（一局状态不值得存），被淘汰后重开一局。没有声明 `wants_lifecycle()` 的应用完全不受影响——它们仍是一直在、每毫秒被调。
+- **卡片跨边界**：`show_card()` 现在真的把卡片编码成有界的 `CardFrame`（`platform/glasses_ui/card_frame.{hpp,cpp}`）再解码上屏，即使两者在同一个进程里。超限的卡片（文字/点/位图超过 widget 上限，或整卡超过 1 MiB）被**拒绝**并写日志，不会画出一张走样的界面。这是第一步的进程内模型：`docs/app-host.md` §12.1。
 - 语音命令的共享：`utterance()` 是窥探（不消费），`claim_utterance()`/`take_utterance()` 是认领（消费并标记，第一个认领的应用拿到，后面的拿到空）。多个应用听到同一条命令时（游戏用"开始射箭"启动、语音助手也听到），先认领的处理，其余的让开——游戏在 `SampleApps::create()` 里注册在语音助手之前，所以它能先认领自己的命令。
 - 游戏运行期间独占语音通道：射箭游戏在运行中认领**所有**说法，而不是只认领"结束"。放给语音助手会更糟——在既没有手机也没有网络的会话里（`archery` 就是），助手只能回答"这个问题需要手机或网络，眼镜现在都连不上"，这句话会盖在正在跑的游戏上。所以游戏运行中听到任何话都自己回一句（"正在射箭，转动头部瞄准，说'结束'退出"），退出后语音助手恢复。这是"谁在占屏谁答话"的一条通用规则：一个正在跑的应用应当接管语音，而不是让别人的无关回答覆盖它的界面。
 - 重绘要限速：`on_tick` 每毫秒调用一次，而重建一张卡片是一次整屏光栅化加面板差分。每个 tick 都重绘会把仿真拖慢（实测一次 12 秒的虚拟时间要 44 秒墙钟），面板也就跟不上头部。射箭游戏按 `kDrawMs = 50`（20 Hz）重绘，状态照旧每 tick 推进。
+
+**准 3D 立绘（离线烘焙的 sprite）**：射箭游戏的僵尸不是几个圆，而是一个小 3D 模型离线渲染出来的 8 个角度图，带透明通道（`sim/glasses/archery_assets.{hpp,cpp}`，由 `sim/tools/bake_sprite.cpp` 生成，不要手改）。管线是：
+
+```sh
+cmake --build build --target bake_archery_sprite      # 编译离线烘焙工具（不链进模拟器）
+./build/bake_archery_sprite --out sim/glasses --preview /tmp # --preview 另出一张全角度 PPM 拼图
+```
+
+模型是一串胶囊体（头、颈、胸、腰、肩、两段手臂、大小腿、脚），光线在胶囊体上求交（圆柱 + 两端球），法线是真的，所以明暗、遮挡和轮廓都是 3D 的；表面颜色用 3D value noise 按材质生成（病变的绿皮肤、带污渍的破衣服、深色裤子），不需要图片库。每个角度 2×2 超采样，alpha 由覆盖采样数得到，边缘平滑。整件事在渲染时只剩一次缩放的位图混合。
+
+为什么离线烘焙而不是实时画：MCU 上没有 GPU，实时 3D 是不现实的；而"预渲染多角度 + 按头部朝向选一张"在视觉上就是准 3D——真有体积和光照，只是角度量化到 8 档（45°）。`ui::image()` 的 alpha 通道让透明背景真的透明（`docs/ui-boundaries.md`），接触阴影是脚下一块椭圆，环境光用 `ambient_light()` 调色，背景用 `camera_frame()` 画相机画面——这四样加上上面的合成预览，就是让形象"融进环境"的全部手段。
+
+背景这一条很容易漏：面板是自发光器件，黑像素不发光，所以"透明背景的立绘 + 黑色底色"在面板上看起来只有立绘，没有场景——立绘浮在虚空里。把相机帧画成卡片背景之后，立绘才真正站在草地上。代价是这是**视频透视**：应用重画了一遍相机已经看到的东西。真机上如果光波导是透明的，同一幅景象会出现两次（透过镜片一次、画在屏上一次），所以视频透视的设备通常配调光镜片（把透过的世界压暗）。合成预览按这个模型画：显示区域先把背后的场景压暗，再把面板的像素加上去。
 
 两个上下文都能读传感器：`McuContext::sensor(id)` 读 MCU 上常开的传感器，`SocContext::sensor(id)` 读 SoC 清醒时读的那些（[sensors.md](sensors.md) 第 0 节）。不认识的返回 null。
 
@@ -299,7 +318,7 @@ sim.add_app(&app);
 
 ### 4b. 第三方应用插件（SDK）
 
-上面的应用是**编译进**模拟器/固件的。要让第三方独立开发应用，走**插件**：应用编译成一个 `.so`，宿主（模拟器，将来的固件应用宿主）`dlopen` 它、读描述符、注册它的 `SocApp`/`McuSkill`。
+上面的应用是**编译进**模拟器/固件的。要让第三方独立开发应用，走**插件**：应用编译成一个 `.so`，宿主（模拟器，将来的固件应用宿主）`dlopen` 它、读描述符、注册它的 `SocApp`/`McuSkill`。这是**开发模式**（同一进程里迭代最快）；第三方真实部署的进程隔离模型见 [app-host.md](app-host.md)，本文 4b 节末的"边界"说明了两者的区别。
 
 **SDK 的头文件表面是无依赖的**（`docs/ui-boundaries.md`）：应用 API（`app_api.hpp`）、UI 库（`platform/glasses_ui/`）、链路消息类型、核心的值类型（`agent/types.hpp`）都只用标准库和彼此，不拉进 `agent_core` 的实现。UI 库 `glasses_ui` 是共享库（`.so`），插件链接它，和模拟器加载同一份。
 
@@ -340,6 +359,10 @@ cmake --build build-hello
 # 跑：--plugin 加载一个 .so，--plugin-dir 加载一个目录下所有 .so
 ./build/wanyi_glasses_sim --session sim/sessions/hud_apps.tar \
     --plugin build-hello/libhello_app.so --view --open
+
+# 进程应用：--app 一个程序，--app-dir 一个目录下所有可执行文件（--app-camera 授相机）
+./build/wanyi_glasses_sim --session sim/sessions/hud_apps.tar \
+    --app ./build-core/test_process_app
 ```
 
 仓库内的例子默认走免安装路径（`-DWANYI_SDK_ROOT=<wanyi 构建目录>`，头文件取自源码树、
@@ -350,6 +373,35 @@ cmake --build build-hello
 加载器在 `sim/glasses/plugin_loader.{hpp,cpp}`：`load_plugin()` 加载单个 `.so`，`load_plugins_dir()` 加载目录下全部（按名排序，确定性）。回归测试在 `tests/glasses_sim_tests.cpp::test_plugin_loader`（插件是 `tests/test_plugin.cpp`，编成 `.so` 由测试 `dlopen`，验证整条链：SDK 头 → 插件 `.so` → 宿主加载 → 应用运行）。
 
 **边界**：插件模型目前只在模拟器上验证（开发 + 运行代理）。"跑到真眼镜上"= 用真 SoC 的工具链交叉编译同一份应用代码 + 固件侧的应用宿主做同样的 `dlopen` + 注册；仓库里还没有真眼镜的交叉编译目标（`docs/porting.md` §6）。
+
+**`.so` 只是开发模式，不是第三方部署模型**：`dlopen` 的插件和宿主同进程、同地址空间，应用能绕开 `SocContext` 直接读配对密钥、发网络包、拖死设备。第三方分发要走**应用宿主 + 进程隔离**：一个应用一个进程，`SocContext` 变成服务端 + IPC 客户端，宿主管配额、焦点和能力授权。完整设计（IPC 帧、共享内存相机帧、卡片序列化、seccomp/Landlock、签名、MCU 侧的声明式规则）见 [app-host.md](app-host.md)。
+
+**第一步已经落地**（`sim/glasses/app_host.*`、`platform/glasses_ui/card_frame.*`）：生命周期（前台/冻结/淘汰）、有界状态和卡片边界都是真的，只是两端还在一个进程里。插件只要声明 `wants_lifecycle()` 就能用上——测试里 `test_archery_hosted` 跑的就是射箭游戏作为托管应用的完整路径。
+
+**第二步也落地了：一个真的进程边界**（`sim/glasses/app_process.*`、`app_client.*`、`app_ipc.*`）。`AppProcess` 仍然是一个 `SocApp`，宿主对它的焦点/冻结/淘汰逻辑一行没变；但它现在是 `fork/exec` 出来的独立程序，中间只有 `socketpair`（fd 3，`SOCK_SEQPACKET`，消息帧 `u32 length | u16 type | u16 flags | payload`）和一条相机 `memfd` 环（fd 4）。应用侧只链接 `glasses_app_client`（运行时 + `glasses_ui`），不链接模拟器——这是边界真实的结构性证明。写一个进程应用就是：
+
+```cpp
+#include <glasses/app.hpp>
+#include "app_client.hpp"        // run_app_process()
+
+class MyApp final : public agent::glasses::SocApp {
+    const char* name() const override { return "我的应用"; }
+    // 进程模式：冻结时不能被问，所以启动时声明（SocApp::describe）
+    Interests describe() const override {
+        Interests out;
+        out.reasons = {TriggerReason::touch};
+        out.launch_words = {"我的应用"};
+        return out;
+    }
+    void on_tick(SimTime now, SocContext& ctx) override { /* ... */ }
+};
+
+int main() { MyApp app; return run_app_process(app); }
+```
+
+同一份 `SocApp` 源码既能编成 `.so` 插件也能编成进程应用，因为两边只看公开 API。宿主侧的执行：`AppProcess::start()` 握手（`hello` 带 `grant`、`ready` 带名字与声明），每个回调是一条 `call` 等一条 `reply`，应用自己的 `SocContext` 调用（`show`/`speak`/`ask`/`show_card`/…）在同一条通道上反向发 `call`，宿主的 `serve()` 用与进程内完全相同的设备方法回答。回调超 `callback_ms`（缺省 200 ms 墙钟）就 `SIGKILL` 并计为**崩溃**（不是淘汰：不调 `on_suspend`、不进 `AppHost` 的淘汰计数、按自己的退避重启）。身份来自内核：通道打开 `SO_PASSCRED`，每条消息带 `SCM_CREDENTIALS`，宿主核对 `ready` 的发送者 pid 就是自己 fork 的那个（`SO_PEERCRED` 在 socketpair 上只会报创建者，即宿主自己）。
+
+测试应用是 `tests/test_process_app.cpp`，覆盖在 `test_app_process_roundtrip` / `_camera_ring` / `_crash` / `_restart`：真的跨进程握手、相机字节过环、死循环被 `SIGKILL` 且**眼镜继续运行**、退避后重新拉起。
 
 ## 5. 场景脚本
 

@@ -1,6 +1,8 @@
 #include "soc_node.hpp"
 
 #include "actions.hpp"
+#include "app_process.hpp"
+#include "card_frame.hpp"
 #include "hud_map.hpp"
 #include "imu.hpp"
 #include "scene_taxonomy.hpp"
@@ -48,6 +50,12 @@ SocNode::SocNode(SocConfig config, ICamera& camera, IIpcLink& ipc, ISceneModel& 
       backends_(std::move(backends)),
       log_(std::move(log)) {
     output_ = std::make_unique<Output>(*this);
+    // The app host comes first: an app registered with add_app may declare
+    // wants_lifecycle() and then needs it for the rest of its life.
+    host_ = std::make_unique<AppHost>(
+        AppHost::Config{}, [this](SimTime t, const char* tag, const std::string& text) {
+            if (log_) log_(t, tag, text);
+        });
     tiered_ = std::make_unique<TieredInferenceEngine>(local_llm_, [this] { return now_; });
     tiered_->set_phone(backends_.phone, backends_.phone_up);
     tiered_->set_cloud(backends_.cloud, backends_.cloud_up);
@@ -160,9 +168,75 @@ void SocNode::radio_wake(SimTime busy_ms) {
 }
 
 void SocNode::add_app(SocApp* app) {
-    if (app != nullptr) {
-        apps_.push_back(app);
+    if (app == nullptr) return;
+    apps_.push_back(app);
+    // An app that understands the process model joins the host, cold: it gets
+    // no callbacks until something brings it to the front (a launch word or a
+    // trigger it wants). Everything else stays on the old always-on path, so
+    // nothing changes for compiled-in apps that never asked
+    // (docs/app-host.md §12).
+    if (app->wants_lifecycle()) {
+        host_->add(app, now_);
     }
+    if (auto* process = dynamic_cast<AppProcess*>(app)) {
+        // A process-mode app: start it now, and hand it the host's devices.
+        // A start that fails is logged and left to the host's retry path --
+        // the simulator itself keeps running, which is the point of a separate
+        // process (docs/app-host.md §13: a crashed app must not take the
+        // glasses with it).
+        processes_.push_back(process);
+        process->set_host(make_app_host_hooks());
+        std::string error;
+        // A test may have started it already (it needs the handshake's answer
+        // before it can register); starting twice would only be an error.
+        if (!process->running() && !process->start(error) && log_) {
+            log_(now_, "应用宿主", std::string(process->name()) + "：启动失败（" + error + "）");
+        }
+    }
+}
+
+AppProcess::Host SocNode::make_app_host_hooks() {
+    AppProcess::Host host;
+    // The hooks are the same SocContext calls the in-process path makes, so a
+    // process-mode app and an in-process app see one behaviour, not two.
+    host.show = [this](const std::string& text) { show(text); };
+    host.speak = [this](const std::string& text) { speak(text); };
+    host.ask = [this](const std::string& text, Escalation where) { return ask(text, where); };
+    host.log = [this](const std::string& text) {
+        if (log_) log_(now_, current_app_ != nullptr ? current_app_->name() : "SoC", text);
+    };
+    host.camera_granted = [this] { return host_->camera_granted(current_app_); };
+    host.keep_awake = [this](SimTime ms) { keep_awake(ms); };
+    host.utterance = [this](bool claim) { return claim ? claim_utterance() : utterance(); };
+    host.phone_connected = [this] { return phone_connected(); };
+    host.hand_off = [this](const std::string& kind, const std::string& payload) {
+        return hand_off(kind, payload);
+    };
+    host.show_card = [this](HudLayer layer, HudCard card) { show_card(layer, std::move(card)); };
+    host.clear_card = [this](HudLayer layer) { clear_card(layer); };
+    host.release_focus = [this] { release_focus(); };
+    host.sensor = [this](const std::string& id) { return sensor(id); };
+    host.now = [this] { return now_; };
+    host.head_input = [this] { return head_input(); };
+    return host;
+}
+
+void SocNode::focus_app(SocApp* app) {
+    SocApp* previous = host_->foreground();
+    if (previous == app) return;
+    // A background app does not own the app layer (docs/app-host.md §8): the
+    // card it left there goes when something else takes the front. An app
+    // that gives up the front itself (release_focus) keeps its last card --
+    // that is why this is here and not inside the host.
+    host_->focus(app, now_);
+    if (previous != nullptr && display_ != nullptr && host_->foreground() != previous) {
+        display_->clear_card(HudLayer::app);
+        shown_card_.clear();
+    }
+}
+
+std::size_t SocNode::relieve_memory(std::size_t need_bytes) {
+    return host_->relieve(need_bytes, now_);
 }
 
 bool SocNode::start(std::string& error) {
@@ -241,6 +315,11 @@ void SocNode::on_frame(const FramePtr& frame) {
         frames_.pop_front();
     }
     frames_.push_back(frame);
+    // A process-mode app in front gets the frame over its ring; a frozen one
+    // gets nothing (the host stops writing, docs/app-host.md §4.6).
+    for (AppProcess* process : processes_) {
+        if (host_->camera_granted(process)) process->push_camera_frame(*frame);
+    }
 }
 
 void SocNode::set_power(SocPower state) {
@@ -331,6 +410,14 @@ std::uint32_t SocNode::ask(const std::string& text, Escalation where) {
 }
 
 void SocNode::keep_awake(SimTime ms) {
+    // Counted per app when the caller is a hosted one: a frozen app must not
+    // hold the SoC awake (docs/app-host.md §15). Otherwise the old global
+    // deadline, which is what every compiled-in app still uses.
+    if (current_app_ != nullptr && host_->hosts(current_app_)) {
+        host_->keep_awake(current_app_, now_ + ms);
+        last_busy_ = now_;
+        return;
+    }
     if (now_ + ms > keep_awake_until_) {
         keep_awake_until_ = now_ + ms;
     }
@@ -352,6 +439,34 @@ std::string SocNode::claim_utterance() {
 
 bool SocNode::phone_connected() const { return backends_.phone_up && backends_.phone_up(); }
 
+// Average luma of the latest SoC frame (Rec. 601 weights), 0..1. Before any
+// frame arrives the scene's light is unknown, so it reports mid-grey: an
+// overlay renders naturally rather than blown out.
+float SocNode::ambient_light() const {
+    if (!host_->camera_granted(current_app_)) return 0.5f;
+    return ambient_light_of_last_frame();
+}
+
+float SocNode::ambient_light_of_last_frame() const {
+    if (!last_frame_ || last_frame_->rgb.empty()) return 0.5f;
+    const std::vector<std::uint8_t>& rgb = last_frame_->rgb;
+    // Every 17th pixel is enough for an average over a whole frame, and it
+    // keeps this out of the per-tick budget (apps poll it every tick).
+    const std::size_t stride = 3 * 17;
+    double sum = 0;
+    std::size_t n = 0;
+    for (std::size_t at = 0; at + 2 < rgb.size(); at += stride) {
+        sum += 0.299 * rgb[at] + 0.587 * rgb[at + 1] + 0.114 * rgb[at + 2];
+        ++n;
+    }
+    return n == 0 ? 0.5f : static_cast<float>(sum / (255.0 * static_cast<double>(n)));
+}
+
+FramePtr SocNode::camera_frame() const {
+    if (!host_->camera_granted(current_app_)) return nullptr;
+    return last_frame_;
+}
+
 bool SocNode::hand_off(const std::string& kind, const std::string& payload) {
     const bool sent = phone_connected() && backends_.mirror;
     if (sent) {
@@ -365,18 +480,48 @@ bool SocNode::hand_off(const std::string& kind, const std::string& payload) {
 
 void SocNode::show_card(HudLayer layer, HudCard card) {
     if (display_ == nullptr) return;
+    // Every card crosses the host's boundary, even in-process: a card that
+    // does not serialize is refused (and logged), not drawn. That keeps the
+    // in-process path honest -- the real host would only ever see the bytes.
+    CardFrame frame;
+    frame.layer = layer;
+    frame.card = std::move(card);
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    if (!encode_card_frame(frame, bytes, error)) {
+        host_->note_card_refused();
+        if (log_) log_(now_, "SoC", "界面被拒绝：" + error);
+        return;
+    }
+    CardFrame decoded;
+    if (!decode_card_frame(bytes.data(), bytes.size(), decoded, error)) {
+        host_->note_card_refused();
+        if (log_) log_(now_, "SoC", "界面被拒绝（解码）：" + error);
+        return;
+    }
+    host_->note_card();
     // Log the card when it changes, not on every redraw: an app with a loop
     // (the archery game) rebuilds its card ~20 times a second, and one log
     // line each turned the log into noise. A different name is a new screen.
-    if (log_ && card.name != shown_card_) {
-        shown_card_ = card.name;
-        log_(now_, "SoC", "界面：" + card.name);
+    if (log_ && decoded.card.name != shown_card_) {
+        shown_card_ = decoded.card.name;
+        log_(now_, "SoC", "界面：" + decoded.card.name);
     }
-    display_->set_card(now_, layer, std::move(card));
+    display_->set_card(now_, layer, std::move(decoded.card));
 }
 
 void SocNode::clear_card(HudLayer layer) {
     if (display_ != nullptr) display_->clear_card(layer);
+}
+
+void SocNode::release_focus() {
+    // Only the app in front can give up the front, and giving it up is not the
+    // same as being evicted: the entry goes back to the background (frozen,
+    // memory intact) and its card stays. An unhosted app has no front entry,
+    // so this is a no-op for it.
+    if (current_app_ != nullptr && host_->foreground() == current_app_) {
+        host_->focus(nullptr, now_);
+    }
 }
 
 std::string SocNode::lookup_app(const std::string& url) const {
@@ -436,11 +581,16 @@ void SocNode::deliver_reply(const AgentResponse& response) {
         app = it->second.app;
     }
     const Escalation tier = tiered_->tier_of(response.event_id);
+    // A reply for an app that has left the front is not delivered: in the
+    // process model the app was frozen or killed, and the host does not hold
+    // its unfinished requests (docs/app-host.md §14). The answer still shows
+    // as a caption, which is what the wearer needs anyway.
+    const bool went_away = app != nullptr && host_->hosts(app) && !host_->callable(app);
     SocApp* previous = current_app_;
     current_app_ = app;
     auto frames = event_frames_.find(response.event_id);
     pinned_frame_ = frames != event_frames_.end() ? frames->second.now : nullptr;
-    const bool handled = app != nullptr && app->on_reply(response, tier, *this);
+    const bool handled = app != nullptr && !went_away && app->on_reply(response, tier, *this);
     pinned_frame_ = nullptr;
     current_app_ = previous;
     if (!handled) {
@@ -469,6 +619,21 @@ void SocNode::dispatch(const Trigger& trigger, const SceneResult* scene) {
     for (SocApp* app : apps_) {
         if (!app->wants(trigger)) {
             continue;
+        }
+        if (host_->hosts(app)) {
+            // A hosted app is only dispatched while it is in front, and a
+            // frozen process is never called (docs/app-host.md §8). A voice
+            // trigger brings a background app forward only when it claims the
+            // words -- otherwise every app that wants wake words would be
+            // launched by "你好".
+            if (host_->foreground() != app) {
+                const bool launcher_wants = trigger.reason == TriggerReason::wake_word
+                                                ? app->wants_utterance(utterance_)
+                                                : true;
+                if (!launcher_wants) continue;
+                focus_app(app);
+            }
+            if (!host_->callable(app)) continue;
         }
         current_app_ = app;
         app->on_trigger(trigger, scene, *this);
@@ -584,8 +749,11 @@ void SocNode::run_scene() {
 }
 
 bool SocNode::busy() const {
+    // A hosted app's keep_awake lives in the host and counts only while it is
+    // in front; the global deadline is what compiled-in apps still use.
+    const SimTime held_awake = std::max(keep_awake_until_, host_->awake_until());
     return scene_job_.active || !triggers_.empty() || core_->state() != AgentState::idle ||
-           events_.size() > 0 || now_ < keep_awake_until_ || tiered_->local_busy();
+           events_.size() > 0 || now_ < held_awake || tiered_->local_busy();
 }
 
 void SocNode::tick(SimTime now) {
@@ -659,8 +827,19 @@ void SocNode::tick(SimTime now) {
     // Apps with a loop of their own (a game, an animation) advance here, every
     // tick while the SoC is awake. Default on_tick does nothing, so apps without
     // a loop are unaffected.
+    //
+    // A hosted app is asked at tick_hz, not at the simulator's 1 kHz: the host
+    // owns the cadence (docs/app-host.md §7.1), so an app cannot make the
+    // device busy by looping as fast as it is called. A frozen app is never
+    // asked -- its only wake-up is on_resume.
     for (SocApp* app : apps_) {
+        if (!host_->tick_due(app, now_)) continue;
+        // current_app_ is what makes the context's capability checks
+        // (camera_frame, ambient_light) answer for the app being called.
+        current_app_ = app;
         app->on_tick(now_, *this);
+        current_app_ = nullptr;
+        host_->note_tick(app, now_);
     }
     core_->tick(static_cast<std::uint32_t>(now_));
     if (busy()) {

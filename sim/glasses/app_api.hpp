@@ -25,9 +25,12 @@
 #include "sim_types.hpp"
 #include "workout_link.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <vector>
 
 namespace agent::glasses {
 
@@ -115,6 +118,137 @@ struct HeadInput {
     SimTime still_ms = 0;
 };
 
+// ---------------------------------------------------------------- lifecycle
+
+// The app host's bounded state for one app (docs/app-host.md §4.5).
+//
+// A fixed buffer the app writes its own structure into before the host ends
+// its process: 4 KiB, and the host refuses (returns false from on_suspend)
+// anything larger rather than growing the budget. Not a memory image -- the
+// layout is the app's, versioned, and the host never interprets it.
+constexpr std::size_t kSocStateCap = 4096;
+
+class SocStateWriter {
+public:
+    // put_* return false when the buffer is full; nothing is truncated
+    // silently (the app decides what to drop). put_text is length-prefixed.
+    bool put_u8(std::uint8_t v) { return put(&v, sizeof(v)); }
+    bool put_u16(std::uint16_t v) { return put(&v, sizeof(v)); }
+    bool put_u32(std::uint32_t v) { return put(&v, sizeof(v)); }
+    bool put_i32(std::int32_t v) { return put(&v, sizeof(v)); }
+    bool put_float(float v) { return put(&v, sizeof(v)); }
+    bool put_text(const std::string& text) {
+        if (text.size() > 0xFFFFu) return false;
+        const auto n = static_cast<std::uint16_t>(text.size());
+        return put_u16(n) && put(text.data(), text.size());
+    }
+    // The app's own format version, written at the start of the payload. A
+    // host that restores state whose version the app no longer knows must let
+    // the app discard it (SocStateReader::version()).
+    void set_version(std::uint32_t v) {
+        version_ = v;
+        if (size_ >= sizeof(v)) {
+            std::memcpy(buf_.data(), &v, sizeof(v));
+        }
+    }
+    std::uint32_t version() const { return version_; }
+    bool ok() const { return ok_; }
+    std::size_t size() const { return size_; }
+    const std::uint8_t* data() const { return buf_.data(); }
+
+private:
+    bool put(const void* data, std::size_t n) {
+        if (!ok_) return false;
+        if (size_ + n > buf_.size()) {
+            ok_ = false;
+            return false;
+        }
+        if (n > 0) std::memcpy(buf_.data() + size_, data, n);
+        size_ += n;
+        return true;
+    }
+
+    std::array<std::uint8_t, kSocStateCap> buf_{};
+    std::size_t size_ = 4;  // the version word is reserved, see set_version
+    std::uint32_t version_ = 0;
+    bool ok_ = true;
+
+    friend class SocStateReader;
+};
+
+class SocStateReader {
+public:
+    // Empty: no state was saved (the app returned false from on_suspend).
+    SocStateReader() = default;
+    SocStateReader(const std::uint8_t* data, std::size_t size) : data_(data), size_(size) {
+        if (size_ < 4) {
+            size_ = 0;
+            bad_ = true;
+            return;
+        }
+        std::memcpy(&version_, data_, sizeof(version_));
+        at_ = 4;
+    }
+    // get_* return false when the buffer ends early (a truncated or foreign
+    // state); check ok() once at the end rather than every read.
+    bool get_u8(std::uint8_t& v) { return get(&v, sizeof(v)); }
+    bool get_u16(std::uint16_t& v) { return get(&v, sizeof(v)); }
+    bool get_u32(std::uint32_t& v) { return get(&v, sizeof(v)); }
+    bool get_i32(std::int32_t& v) { return get(&v, sizeof(v)); }
+    bool get_float(float& v) { return get(&v, sizeof(v)); }
+    bool get_text(std::string& text) {
+        std::uint16_t n = 0;
+        if (!get_u16(n) || at_ + n > size_) {
+            bad_ = true;
+            return false;
+        }
+        text.assign(reinterpret_cast<const char*>(data_ + at_), n);
+        at_ += n;
+        return true;
+    }
+    std::uint32_t version() const { return version_; }
+    bool ok() const { return !bad_; }
+    bool empty() const { return size_ == 0; }
+    // The bytes as the host holds them, version word included. A process-mode
+    // host hands these back verbatim (app_process.cpp), so the app's own
+    // layout, not the host's, is what survives.
+    const std::uint8_t* data() const { return data_; }
+    std::size_t size() const { return size_; }
+
+private:
+    bool get(void* out, std::size_t n) {
+        if (bad_ || at_ + n > size_) {
+            bad_ = true;
+            return false;
+        }
+        std::memcpy(out, data_ + at_, n);
+        at_ += n;
+        return true;
+    }
+
+    const std::uint8_t* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t at_ = 0;
+    std::uint32_t version_ = 0;
+    bool bad_ = false;
+};
+
+// Why the user sees the app again (docs/app-host.md §4.5). The two cases are
+// not interchangeable: after an eviction the process is new and only what
+// on_suspend wrote survives; after a freeze the memory is intact and only the
+// host's grants were revoked.
+enum class ResumeReason : std::uint8_t {
+    shown,     // the process survived (was frozen): nothing was lost
+    restored,  // a fresh process after an eviction: `in` is the saved state
+};
+inline const char* resume_reason_name(ResumeReason why) noexcept {
+    switch (why) {
+        case ResumeReason::shown: return "shown";
+        case ResumeReason::restored: return "restored";
+    }
+    return "?";
+}
+
 // What a SoC app may do.
 class SocContext {
 public:
@@ -123,6 +257,17 @@ public:
     // The head's orientation and steadiness (HeadInput), from the MCU's IMU.
     // Zero when there is no IMU. Poll it from on_tick for head control.
     virtual HeadInput head_input() const { return {}; }
+    // The average brightness of what the SoC's camera sees right now, 0 (dark)
+    // .. 1 (bright), from the latest frame's luma. An AR overlay uses it to
+    // match the scene -- a sprite tinted to the ambient light reads as part of
+    // the world instead of pasted on it. 0.5 when there is no frame yet.
+    virtual float ambient_light() const { return 0.5f; }
+    // The latest frame the SoC's camera delivered (its CSI tap), or null before
+    // the first one / while the SoC's stream is off. Borrowed: hold it only
+    // while you use it. An AR app draws it behind its own content -- the screen
+    // image the simulator renders is what the panel emits, and a panel has no
+    // world behind it, so an app that wants a passthrough look paints one.
+    virtual FramePtr camera_frame() const { return nullptr; }
     // Display (sent to the MCU, which drives the panel) and speaker (TTS).
     virtual void show(const std::string& text) = 0;
     virtual void speak(const std::string& text) = 0;
@@ -171,6 +316,12 @@ public:
         (void)card;
     }
     virtual void clear_card(HudLayer layer) { (void)layer; }
+    // This app is done and gives up the front. Its last card stays on screen
+    // (a score or "done" screen is the app's last word), but it stops getting
+    // ticks and the camera, and the voice channel is free again
+    // (docs/app-host.md §8). A hosted app calls this when it finishes; an
+    // unhosted one has no front to give up and this does nothing.
+    virtual void release_focus() {}
     // Turn-by-turn guidance on the MCU: the SoC hands over the route once,
     // the MCU follows progress and updates the screen while the SoC sleeps.
     // The next ask() is about text at (x, y) in the current camera image
@@ -233,6 +384,54 @@ public:
     virtual ~SocApp() = default;
     virtual const char* name() const = 0;
     virtual bool wants(const Trigger& trigger) const = 0;
+    // Whether the app wants to be told about the app host's lifecycle at all
+    // (docs/app-host.md §4). Only a host that runs apps as separate processes
+    // (--app-dir, or the in-process shim) asks; a compiled-in app under the
+    // plain simulator keeps its old behaviour and is never frozen or evicted.
+    // A plugin declares it in its descriptor.
+    virtual bool wants_lifecycle() const { return false; }
+    // The words that launch this app from the background: the host's launcher
+    // asks a frozen app this before it is brought forward, because a frozen
+    // app is never asked anything else (docs/app-host.md §8). Only consulted
+    // for hosted apps; empty words / false means "voice cannot start me".
+    virtual bool wants_utterance(const std::string& words) const {
+        (void)words;
+        return false;
+    }
+    // The host is about to end this process: capacity (LRU) or memory
+    // pressure. Write what you need into `out`; return false for "nothing
+    // worth keeping" (the host just kills the process). Bounded: 4 KiB.
+    virtual bool on_suspend(SocStateWriter& out) {
+        (void)out;
+        return false;
+    }
+    // Back in front. `why` says whether in-memory state survived; away_ms is
+    // how long the user was gone. on_tick's clock is the host's clock and it
+    // did NOT stop while the app was frozen (docs/app-host.md §4.7): the next
+    // `now` is larger by about away_ms, so anything measured with
+    // `now - last` has to be re-anchored here. The host does not replay the
+    // ticks that were missed.
+    virtual void on_resume(ResumeReason why, SocStateReader& in, SimTime away_ms) {
+        (void)why;
+        (void)in;
+        (void)away_ms;
+    }
+    // What the app is interested in, as data (docs/app-host.md §12 step 2).
+    // A host that runs the app as a separate process cannot ask it "do you
+    // want this trigger?" per event -- the app may be frozen, and a round trip
+    // per app per event is not a design. So the app declares it once at
+    // startup and the host dispatches from the declaration.
+    //
+    // An in-process app need not override this: wants() answers directly, and
+    // the host only consults the declaration for a process-mode app. An app
+    // that runs both ways should override both, and describe() should agree
+    // with wants() -- a test checks exactly that for the reference app.
+    struct Interests {
+        std::vector<TriggerReason> reasons;  // empty: no trigger dispatches to it
+        std::vector<Label> labels;           // empty: any label of a wanted reason
+        std::vector<std::string> launch_words;  // substrings that start it by voice
+    };
+    virtual Interests describe() const { return {}; }
     // Run the medium vision model on a fresh frame before on_trigger.
     virtual bool needs_scene(const Trigger& trigger) const {
         return trigger.reason == TriggerReason::perception;

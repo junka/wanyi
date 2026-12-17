@@ -369,12 +369,20 @@ Node arrow(Turn turn, int size, Rgb color) {
 }
 
 Node image(std::shared_ptr<const std::vector<std::uint8_t>> rgb, int pw, int ph, int w, int h) {
+    return image(std::move(rgb), nullptr, pw, ph, w, h);
+}
+
+Node image(std::shared_ptr<const std::vector<std::uint8_t>> rgb,
+           std::shared_ptr<const std::vector<std::uint8_t>> alpha, int pw, int ph, int w, int h) {
     Widget i = base(WidgetType::image, 0, 0, w, h, palette::text);
     // Bounded (docs/ui-boundaries.md): the buffer is borrowed, and an image
     // larger than kWidgetImageCap bytes is not drawn (the node still lays out,
-    // so the rest of the screen is unaffected).
+    // so the rest of the screen is unaffected). The alpha plane, when given,
+    // must be pw * ph bytes; a wrong-sized one is dropped (the image draws
+    // opaque) rather than read out of bounds.
     if (rgb && static_cast<std::size_t>(pw) * ph * 3 <= kWidgetImageCap) {
         i.pixels = std::move(rgb);
+        if (alpha && alpha->size() == static_cast<std::size_t>(pw) * ph) i.alpha = std::move(alpha);
         i.pw = static_cast<std::int16_t>(pw);
         i.ph = static_cast<std::int16_t>(ph);
     }

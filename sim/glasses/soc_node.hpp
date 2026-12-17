@@ -12,6 +12,8 @@
 #include "agent/agent_core.hpp"
 #include "capabilities.hpp"
 #include "app_api.hpp"
+#include "app_host.hpp"
+#include "app_process.hpp"
 #include "app_network.hpp"
 #include "camera.hpp"
 #include "devices.hpp"
@@ -89,6 +91,25 @@ public:
     ~SocNode() override;
 
     void add_app(SocApp* app);
+    // The device hooks a process-mode app's SocContext is served from. Built
+    // once at add_app; the methods it calls are the same ones the in-process
+    // path calls, so the two cannot drift.
+    AppProcess::Host make_app_host_hooks();
+    // The app host (docs/app-host.md): if an app declares wants_lifecycle(),
+    // it is registered there and gets focus/freeze/evict semantics. Called
+    // from add_app; exposed for a caller that wants to override the policy
+    // before apps are added.
+    AppHost& host() { return *host_; }
+    const AppHost& host() const { return *host_; }
+    // Put an app in front (or null for the system UI). Only a hosted app can
+    // take focus; an unhosted one is always "in front" on the old path.
+    void focus_app(SocApp* app);
+    // Memory pressure: evict background apps (largest first) until
+    // need_bytes are free. Returns what was released. Never touches the app
+    // in front. In-process there is no real cgroup water mark to watch, so
+    // nothing calls this on its own yet: it is the hook a host with one would
+    // call (docs/app-host.md §4.4), and how a test forces the scenario.
+    std::size_t relieve_memory(std::size_t need_bytes);
     // The SoC's own sensors (sensors.hpp): read only while awake, as the
     // camera is. Apps read the latest reading through SocContext::sensor().
     SensorBus& sensors() { return sensors_; }
@@ -203,6 +224,18 @@ private:
     // The head's orientation and steadiness, from the MCU's IMU via a hook the
     // simulator wires (GlassesSimulator). Zero when there is no IMU or no hook.
     HeadInput head_input() const override { return head_input_ ? head_input_() : HeadInput{}; }
+    // The latest SoC frame's average luma, 0..1 (0.5 before any frame). An AR
+    // overlay tints itself with it so it sits in the scene's light.
+    float ambient_light() const override;
+    // The latest SoC frame (the CSI tap's newest picture); null before one
+    // arrives. An AR app draws it as its background instead of black.
+    // Granted by focus, not by process lifetime (docs/app-host.md §4.6): a
+    // frozen app sees no new frame, and nothing at all on the way back until a
+    // fresh one arrives.
+    FramePtr camera_frame() const override;
+    // The luma of last_frame_ regardless of who is in front (ambient_light()
+    // goes through it after the grant check).
+    float ambient_light_of_last_frame() const;
     void show(const std::string& text) override;
     void speak(const std::string& text) override;
     std::uint32_t ask(const std::string& text, Escalation where) override;
@@ -221,6 +254,10 @@ private:
     bool hand_off(const std::string& kind, const std::string& payload) override;
     void show_card(HudLayer layer, HudCard card) override;
     void clear_card(HudLayer layer) override;
+    // The app in front is done (SocContext::release_focus): it leaves the
+    // front, so it is not ticked and the camera is revoked. Its last card
+    // stays up.
+    void release_focus() override;
     std::string lookup_app(const std::string& url) const override;
     // The session's route to this destination, if a navigation replay has one
     // (only a route line and its steps; the MCU follows fixes from there).
@@ -258,6 +295,10 @@ private:
     SocBackends backends_;
     LogSink log_;
     std::vector<SocApp*> apps_;
+    // The subset of apps_ that runs in its own process (app_process.hpp). Kept
+    // apart because they also need the camera ring fed; everything else about
+    // them is the ordinary SocApp path.
+    std::vector<AppProcess*> processes_;
 
     SimTime now_ = 0;
     SocPower power_state_ = SocPower::off;
@@ -304,6 +345,7 @@ private:
     SensorBus sensors_;  // the SoC's sensor plug-ins, read while active
 
     std::unique_ptr<Output> output_;
+    std::unique_ptr<AppHost> host_;
     std::unique_ptr<TieredInferenceEngine> tiered_;
     linux_port::FixedEventQueue events_;
     linux_port::LinuxAgentStore store_;

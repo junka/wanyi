@@ -73,6 +73,10 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; pa
    the archery game -- can be played with the mouse. */
 #oledImg { width: 100%; aspect-ratio: 640 / 480; display: block; background: #000; border-radius: 10px;
   outline: 1px solid #262a33; image-rendering: pixelated; cursor: ew-resize; touch-action: none; }
+/* What the wearer sees: the camera with the display added over it at the
+   display's real angular size, through a tinted waveguide. */
+#compositeCanvas { width: 100%; display: block; background: #000; border-radius: 10px;
+  outline: 1px solid #262a33; margin-top: 8px; }
 .drv { margin-top: 6px; font-size: 12px; }
 .dcs { margin-top: 6px; font: 11px/1.45 ui-monospace, Menlo, monospace; color: #59606c; white-space: pre; overflow: hidden; }
 .oled { background: #000; border-radius: 8px; padding: 10px 12px; min-height: 120px;
@@ -263,6 +267,8 @@ canvas.plot { width: 100%; display: block; background: #0b0d11; border-radius: 6
         <div class="code" id="pairCode">––––––</div>
       </div>
       <img id="oledImg" alt="显示屏像素">
+      <div class="sub" style="margin-top:8px">合成预览 · 相机画面 + 显示屏（按 24° / 78° 视场缩放，黑像素在光波导上透明）</div>
+      <canvas id="compositeCanvas" width="640" height="360"></canvas>
       <div class="sub" id="hudLayers">640×480 MicroLED · 黑色像素不发光（在光波导上是透明的）· 在画面上按住左右拖动＝转头</div>
       <div class="grid2 drv" id="panelInfo"></div>
       <div class="dcs" id="dcsTrace"></div>
@@ -340,7 +346,7 @@ const mcuCtx = mcuCanvas.getContext('2d', { alpha: false });
 function feed(id, name, interval) {
   const img = $(id);
   const next = () => setTimeout(() => { img.src = '/frame/' + name + '.jpg?' + Date.now(); }, interval);
-  img.onload = next;
+  img.onload = () => { next(); if (id === 'camImg') drawComposite(); };
   img.onerror = () => setTimeout(next, 500);
   next();
 }
@@ -483,6 +489,7 @@ function startH264() {
                 frame.close();
                 videoFrames++;
                 deriveTaps(performance.now());
+                drawComposite();
               },
               error: e => {
                 console.warn('H.264 解码出错，改用 JPEG', e);
@@ -902,9 +909,66 @@ function loadOled() {
     oledBusy = false;
     setTimeout(loadOled, 16);   // one frame in flight; ~60 Hz ceiling
   };
-  img.onload = next;
+  img.onload = () => { next(); drawComposite(); };
   img.onerror = next;           // a missing frame (sim restarting) retries
   img.src = '/frame/oled.jpg?r=' + Date.now();
+}
+
+// The wearer's view: the camera with the display added over it. The optics are
+// not a picture-in-picture: the panel is emissive, its black pixels emit
+// nothing, and the waveguide is transparent there, so what the wearer sees is
+// the scene plus the display's light ('lighter', not a pasted rectangle). Two
+// details make the result read as AR:
+//  - size: the panel subtends 24 degrees across through the waveguide while
+//    the camera sees 78, so the display covers 24/78 of the frame's width. Put
+//    an AR figure in a room and its scale is what decides whether it sits in
+//    the room or floats on the picture.
+//  - brightness: a MicroLED panel is orders of magnitude brighter than a
+//    sunlit scene, which is why an overlay stays legible outdoors.
+//
+// An app may paint the camera into its own card (the archery game does: the
+// panel emits only what is drawn on it, so a game wants a scene behind its
+// sprites). That is video see-through, and on a *transparent* waveguide the
+// painted scene adds to the real one behind the glasses -- double imaging,
+// visible here as a brighter rectangle. The preview shows it on purpose: it is
+// the reason video-see-through hardware occludes the world instead of passing
+// it through. A text-only card leaves its background black, and there the
+// preview is plain optical see-through: only the glyphs glow.
+const kDispHfov = 24, kCamHfov = 78;
+function drawComposite() {
+  const c = $('compositeCanvas');
+  const cam = videoMode === 'h264' ? camCanvas : $('camImg');
+  const cw = cam.naturalWidth || cam.width, ch = cam.naturalHeight || cam.height;
+  if (!cw || !ch) return;
+  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+  const g = c.getContext('2d');
+  g.globalCompositeOperation = 'source-over';
+  g.filter = 'none';
+  g.drawImage(cam, 0, 0, cw, ch);
+  const oled = $('oledImg');
+  if (!oled.complete || !oled.naturalWidth) return;
+  const dw = cw * kDispHfov / kCamHfov;
+  const dh = dw * oled.naturalHeight / oled.naturalWidth;
+  // The waveguide sits centred: its optical axis is the camera's.
+  const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+  // The lens is tinted (these glasses are also sunglasses, and a tinted lens
+  // is what keeps a painted scene from double-imaging: the world behind the
+  // panel is attenuated before the panel's light is added on top). Without an
+  // attenuator, an app that paints the camera into its card -- video
+  // see-through -- would show the same scene twice, once through the lens and
+  // once on it.
+  g.fillStyle = 'rgba(0, 0, 0, .55)';
+  g.fillRect(dx, dy, dw, dh);
+  g.globalCompositeOperation = 'lighter';
+  g.filter = 'brightness(1.15)';
+  g.drawImage(oled, dx, dy, dw, dh);
+  g.filter = 'none';
+  g.globalCompositeOperation = 'source-over';
+  // A faint rectangle marks the display's footprint; without it a dark scene
+  // gives no hint of where the panel is.
+  g.strokeStyle = 'rgba(125, 255, 176, .18)';
+  g.lineWidth = Math.max(1, cw / 640);
+  g.strokeRect(dx, dy, dw, dh);
 }
 function panel(p, ui) {
   if (!p) return;

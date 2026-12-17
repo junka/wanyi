@@ -105,6 +105,13 @@ struct Widget {
     // the widget), like the realtime channel's RealtimeMediaView -- media bytes
     // are not copied into the widget.
     std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+    // Optional alpha plane for the same image: pw * ph bytes, 0 = transparent,
+    // 255 = opaque; null means fully opaque (as it always was). A baked 3D
+    // sprite blends into the screen with it instead of covering it like a
+    // rectangle -- and on the emissive waveguide a transparent pixel emits no
+    // light, so the world shows through (docs/glasses-sim.md, the archery
+    // game's sprite assets).
+    std::shared_ptr<const std::vector<std::uint8_t>> alpha;
     std::int16_t pw = 0, ph = 0;
     Anim anim = Anim::none;
 

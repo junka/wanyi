@@ -1,9 +1,11 @@
 #include "archery_game.hpp"
 
+#include "archery_assets.hpp"
 #include "hud_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace agent::glasses {
 namespace {
@@ -43,7 +45,89 @@ float bearing_to_x(float bearing_deg, float view_yaw_deg) {
     return kViewW / 2.0f + (rel / kFieldOfViewDeg) * kViewW;
 }
 
+// The camera picture as the card's backdrop, centre-cropped to the view's
+// aspect and dimmed a little so the overlays read on top of it.
+//
+// It is resampled to fit the bounded image budget (kWidgetImageCap = 65536
+// RGB bytes, docs/ui-boundaries.md): the whole card at full rate would be
+// 768000 bytes, ten times the cap, so the backdrop is box-filtered down to a
+// small image the panel upscales. A defocused scene is what a see-through
+// display shows anyway -- the eye reads the display's content, the world is
+// context -- so this costs nothing visually and keeps the widget within the
+// budget an MCU has to hold. 180 x 112 x 3 = 60480 bytes.
+bool draw_scene_backdrop(const Frame& frame, HudCard& card) {
+    constexpr int kW = 180, kH = 112;
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.rgb.size() < static_cast<std::size_t>(frame.width) * frame.height * 3) {
+        return false;
+    }
+    // Centre-crop to the view's aspect: the camera is 16:9, the card 8:5.
+    const float want = static_cast<float>(kViewW) / static_cast<float>(kViewH);
+    const float have = static_cast<float>(frame.width) / static_cast<float>(frame.height);
+    int crop_w = frame.width, crop_h = frame.height;
+    if (have > want) {
+        crop_w = static_cast<int>(static_cast<float>(frame.height) * want);
+    } else {
+        crop_h = static_cast<int>(static_cast<float>(frame.width) / want);
+    }
+    const int cx0 = (frame.width - crop_w) / 2, cy0 = (frame.height - crop_h) / 2;
+    auto rgb = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(kW) * kH * 3);
+    // The world is the backdrop, not the subject: dim it so the crosshair, the
+    // HUD and the sprites (all emissive on the panel) stay legible over it.
+    constexpr float kDim = 0.62f;
+    for (int y = 0; y < kH; ++y) {
+        const int sy = cy0 + y * crop_h / kH;
+        for (int x = 0; x < kW; ++x) {
+            const int sx = cx0 + x * crop_w / kW;
+            const std::size_t at = (static_cast<std::size_t>(sy) * frame.width + sx) * 3;
+            for (int k = 0; k < 3; ++k) {
+                (*rgb)[(static_cast<std::size_t>(y) * kW + x) * 3 + k] =
+                    static_cast<std::uint8_t>(frame.rgb[at + k] * kDim);
+            }
+        }
+    }
+    using namespace ui;
+    HudCard backdrop;
+    layout(box(image(rgb, kW, kH, kViewW, kViewH), BoxStyle().padding(0, 0)), 0, 0, kViewW, kViewH,
+           backdrop.widgets);
+    card.widgets.insert(card.widgets.end(), backdrop.widgets.begin(), backdrop.widgets.end());
+    return true;
+}
+
 }  // namespace
+
+bool ArcheryGame::wants_utterance(const std::string& words) const { return is_start_word(words); }
+
+void ArcheryGame::on_resume(ResumeReason why, SocStateReader& in, SimTime away_ms) {
+    (void)in;
+    // A frozen run continues: the world did not move while the game was away.
+    if (why == ResumeReason::restored) {
+        // No state worth keeping (on_suspend says so): a new run starts on the
+        // next launch word, not half-way through the old one.
+        active_ = false;
+        return;
+    }
+    // The host does not rewind or replay the clock (docs/app-host.md §4.7):
+    // on_tick's now kept running while the game did not, so everything that
+    // measures elapsed time has to be re-anchored here. Without this the first
+    // tick after a 30 s freeze computes dt = 30 s, and a zombie steps from
+    // across the field to your face in one frame. `away_ms` is the one piece
+    // of information the host does hand over, precisely for this.
+    if (away_ms > 0) {
+        started_at_ += away_ms;  // a freeze does not eat the run's time limit
+        next_spawn_ += away_ms;
+        next_fire_ += away_ms;
+    }
+    last_tick_ = 0;  // the next tick starts from the resume, not from the freeze
+    // The card has to be redrawn because the host cleared the layer on the
+    // way out.
+    redraw_now_ = true;
+}
+
+bool ArcheryGame::is_start_word(const std::string& said) {
+    return said.find("射箭") != std::string::npos || said.find("打僵尸") != std::string::npos ||
+           said.find("僵尸") != std::string::npos;
+}
 
 void ArcheryGame::on_trigger(const Trigger&, const SceneResult*, SocContext& ctx) {
     // Peek first: when the game is not running, only claim a command that
@@ -52,9 +136,7 @@ void ArcheryGame::on_trigger(const Trigger&, const SceneResult*, SocContext& ctx
     // assistant sees it claimed and stays out of the way.
     const std::string said = ctx.utterance();
     if (said.empty()) return;
-    const bool start_word = said.find("射箭") != std::string::npos ||
-                            said.find("打僵尸") != std::string::npos ||
-                            said.find("僵尸") != std::string::npos;
+    const bool start_word = is_start_word(said);
     const bool end_word = said.find("结束") != std::string::npos ||
                           said.find("停止") != std::string::npos ||
                           said.find("不玩") != std::string::npos;
@@ -83,7 +165,9 @@ void ArcheryGame::start(SocContext& ctx) {
     next_spawn_ = started_at_;
     next_fire_ = started_at_;
     last_tick_ = 0;   // the first on_tick measures from here
+    max_dt_ = 0;      // the freeze test looks at this run's steps
     last_draw_ = 0;   // and the first redraw happens at once
+    redraw_now_ = false;
     spawned_ = 0;
     shot_bearing_ = -1.0f;
     hit_bearing_ = -1.0f;
@@ -111,6 +195,10 @@ void ArcheryGame::end(SocContext& ctx, const char* why) {
         return c;
     }());
     ctx.speak(std::string(why) + "，得分 " + std::to_string(score_));
+    // The run is over: hand the screen and the voice channel back. The score
+    // card stays up (end() just drew it); the game stops being ticked, so a
+    // frozen run cannot keep itself awake or grab the camera after it ended.
+    ctx.release_focus();
 }
 
 void ArcheryGame::spawn(SocContext& ctx) {
@@ -170,6 +258,7 @@ void ArcheryGame::on_tick(SimTime now, SocContext& ctx) {
     // while awake, so a hardcoded step would run the game far too fast).
     const float dt = last_tick_ != 0 ? static_cast<float>(now - last_tick_) / 1000.0f : 0.0f;
     last_tick_ = now;
+    if (dt > max_dt_) max_dt_ = dt;
 
     // Time limit.
     if (now - started_at_ >= kTimeLimitMs) {
@@ -213,8 +302,11 @@ void ArcheryGame::on_tick(SimTime now, SocContext& ctx) {
     // Redraw at a bounded rate. The game state advances every tick, but a card
     // rebuild costs a full-screen raster and a panel diff, so at 1 kHz it would
     // starve the simulator: an app that redraws per tick runs the whole run in
-    // slow motion, and the panel never keeps up with the head.
-    if (now - last_draw_ >= kDrawMs) {
+    // slow motion, and the panel never keeps up with the head. (A hosted app is
+    // ticked at the host's rate, but the game keeps its own limit so it behaves
+    // the same either way.)
+    if (redraw_now_ || now - last_draw_ >= kDrawMs) {
+        redraw_now_ = false;
         last_draw_ = now;
         draw(ctx);
     }
@@ -226,8 +318,16 @@ void ArcheryGame::draw(SocContext& ctx) {
 
     HudCard c;
     c.name = "archery";
-    // The view: a dark field, the crosshair, enemies, and a HUD strip.
-    {
+    // The view: the camera's picture as the backdrop, the crosshair, enemies,
+    // and a HUD strip. The panel emits only what is drawn on it -- it has no
+    // world behind it -- so an AR app that wants the scene behind its content
+    // paints it (video see-through). Without this the game sat on a black
+    // field and the sprites had nothing to sit *in*.
+    bool drew_scene = false;
+    if (const FramePtr frame = ctx.camera_frame(); frame && !frame->rgb.empty()) {
+        drew_scene = draw_scene_backdrop(*frame, c);
+    }
+    if (!drew_scene) {
         Widget bg;
         bg.type = WidgetType::rect;
         bg.x = 0;
@@ -239,83 +339,75 @@ void ArcheryGame::draw(SocContext& ctx) {
         c.widgets.push_back(bg);
     }
 
-    // Enemies: a figure -- head, body, arms -- sized by how close it is and
-    // placed by its bearing relative to where the head points. A bare ring
-    // reads as a UI decoration; a head over a body reads as a creature.
+    // Targets, drawn from the baked sprite (archery_assets.hpp, produced by
+    // sim/tools/bake_sprite.cpp): a 3D model rendered offline at 8 yaw angles
+    // with an alpha plane. Closer = bigger and lower (they come toward you); the
+    // angle shown is the one facing the camera, so turning the head sees the
+    // figure turn. Two things make it sit in the scene rather than on top of
+    // it: the sprite is tinted by the camera's ambient light, and a soft contact
+    // shadow grounds it (an AR figure with no shadow floats).
+    const float light = std::clamp(ctx.ambient_light(), 0.0f, 1.0f);
     for (const Zombie& z : zombies_) {
         const float x = bearing_to_x(z.bearing_deg, view_yaw_);
-        if (x < -40 || x > kViewW + 40) continue;  // off the view
-        // Closer = bigger and lower (they come toward you). At spawn they are
-        // small figures near the horizon; at arm's length they fill the view.
+        if (x < -60 || x > kViewW + 60) continue;  // off the view
         const float closeness = 1.0f - std::clamp(z.distance_m / kSpawnDistanceM, 0.0f, 1.0f);
-        const int h = static_cast<int>(24 + closeness * 190);  // figure height
-        const int head_r = std::max(3, h / 6);
-        const int y = static_cast<int>(kViewH * 0.42f + closeness * kViewH * 0.34f);  // feet
-        const Rgb col = z.hp > 1 ? palette::warn : palette::bad;
+        const int h = static_cast<int>(40 + closeness * 210);  // figure height
+        const int w = h * archery_assets::kSpriteW / archery_assets::kSpriteH;
+        const int feet = static_cast<int>(kViewH * 0.42f + closeness * kViewH * 0.34f);
         const int cx = static_cast<int>(x);
-        const auto add = [&](WidgetType type, int wx, int wy, int ww, int wh, float stroke) {
-            Widget w;
-            w.type = type;
-            w.x = static_cast<std::int16_t>(wx);
-            w.y = static_cast<std::int16_t>(wy);
-            w.w = static_cast<std::int16_t>(ww);
-            w.h = static_cast<std::int16_t>(wh);
-            w.color = col;
-            w.stroke = stroke;
-            w.value = 100;
-            c.widgets.push_back(w);
-        };
-        const int body_w = std::max(6, h / 3);
-        const int body_h = std::max(8, h / 2);
-        const int head_cy = y - body_h - head_r - 2;  // a short neck
-        // Head: a disc with a ring around it, so it reads at any size.
-        add(WidgetType::circle, cx - head_r, head_cy - head_r, head_r * 2, head_r * 2, 1);
-        add(WidgetType::ring, cx - head_r, head_cy - head_r, head_r * 2, head_r * 2,
-            std::max<float>(1, head_r / 3.0f));
-        // Body.
-        add(WidgetType::rect, cx - body_w / 2, y - body_h, body_w, body_h, 1);
-        // Arms, angled out from the shoulders; shorter arms at a distance so a
-        // small figure stays legible rather than a blob.
-        const int arm = std::max(4, body_h / 2);
-        Widget arms;
-        arms.type = WidgetType::line;
-        arms.color = col;
-        arms.stroke = std::max<float>(1, h / 60.0f);
-        arms.push_point(static_cast<std::int16_t>(cx - body_w / 2));
-        arms.push_point(static_cast<std::int16_t>(y - body_h + 2));
-        arms.push_point(static_cast<std::int16_t>(cx - body_w / 2 - arm));
-        arms.push_point(static_cast<std::int16_t>(y - body_h + 2 - arm / 2));
-        arms.push_point(static_cast<std::int16_t>(cx + body_w / 2));
-        arms.push_point(static_cast<std::int16_t>(y - body_h + 2));
-        arms.push_point(static_cast<std::int16_t>(cx + body_w / 2 + arm));
-        arms.push_point(static_cast<std::int16_t>(y - body_h + 2 - arm / 2));
-        c.widgets.push_back(arms);
-        // Legs.
-        Widget legs;
-        legs.type = WidgetType::line;
-        legs.color = col;
-        legs.stroke = std::max<float>(1, h / 60.0f);
-        legs.push_point(static_cast<std::int16_t>(cx - body_w / 4));
-        legs.push_point(static_cast<std::int16_t>(y - body_h));
-        legs.push_point(static_cast<std::int16_t>(cx - body_w / 3));
-        legs.push_point(static_cast<std::int16_t>(y));
-        legs.push_point(static_cast<std::int16_t>(cx + body_w / 4));
-        legs.push_point(static_cast<std::int16_t>(y - body_h));
-        legs.push_point(static_cast<std::int16_t>(cx + body_w / 3));
-        legs.push_point(static_cast<std::int16_t>(y));
-        c.widgets.push_back(legs);
-        // Two eyes, only once the head is big enough to hold them.
-        if (head_r >= 6) {
-            const int er = std::max(1, head_r / 4);
-            const int ey = head_cy - head_r / 3;
-            add(WidgetType::circle, cx - head_r / 2 - er, ey - er, er * 2, er * 2, 1);
-            add(WidgetType::circle, cx + head_r / 2 - er, ey - er, er * 2, er * 2, 1);
+        // The contact shadow: an ellipse on the ground under the feet, darker
+        // and wider as the figure closes in.
+        {
+            const int sw = static_cast<int>(w * 0.85f), sh = std::max(4, h / 10);
+            Widget shadow;
+            shadow.type = WidgetType::circle;
+            shadow.x = static_cast<std::int16_t>(cx - sw / 2);
+            shadow.y = static_cast<std::int16_t>(feet - sh / 2);
+            shadow.w = static_cast<std::int16_t>(sw);
+            shadow.h = static_cast<std::int16_t>(sh);
+            const int dark = static_cast<int>(34 + 40 * closeness);
+            shadow.color = Rgb{static_cast<std::uint8_t>(std::min(255, dark)),
+                               static_cast<std::uint8_t>(std::min(255, dark)),
+                               static_cast<std::uint8_t>(std::min(255, dark))};
+            c.widgets.push_back(shadow);
         }
-        // A tougher one gets a thicker outline, so it can be told apart.
-        if (z.hp > 1) {
-            add(WidgetType::frame, cx - body_w / 2 - 3, head_cy - head_r - 3, body_w + 6,
-                y - (head_cy - head_r) + 3, std::max(2.0f, h / 40.0f));
+        // Which baked angle faces the camera: the zombie's bearing relative to
+        // the view, quantised to the 8 steps.
+        float rel = z.bearing_deg - view_yaw_;
+        while (rel > 180.0f) rel -= 360.0f;
+        while (rel < -180.0f) rel += 360.0f;
+        const int step = archery_assets::kAngles;
+        const int angle = static_cast<int>(std::lround(rel / (360.0f / step)));
+        // The sprite's pixels, tinted by the scene light (a dim room darkens
+        // the figure, bright sun lifts it) and, for a tougher one, warmed
+        // toward the warning colour so it can be told apart.
+        const std::uint8_t* src = archery_assets::rgb(angle);
+        const std::size_t n = static_cast<std::size_t>(archery_assets::kSpriteW) * archery_assets::kSpriteH;
+        auto rgb = std::make_shared<std::vector<std::uint8_t>>(n * 3);
+        const float tint = 0.55f + 0.75f * light;  // 0.55 in the dark, 1.3 in sun
+        const bool tough = z.hp > 1;
+        for (std::size_t i = 0; i < n; ++i) {
+            float r = static_cast<float>(src[i * 3]) * tint;
+            const float g = static_cast<float>(src[i * 3 + 1]) * tint;
+            float b = static_cast<float>(src[i * 3 + 2]) * tint;
+            if (tough) {
+                r = r * 1.25f + 40.0f;  // push toward amber
+                b *= 0.65f;
+            }
+            (*rgb)[i * 3] = static_cast<std::uint8_t>(std::min(255.0f, r));
+            (*rgb)[i * 3 + 1] = static_cast<std::uint8_t>(std::min(255.0f, g));
+            (*rgb)[i * 3 + 2] = static_cast<std::uint8_t>(std::min(255.0f, b));
         }
+        const std::uint8_t* asrc = archery_assets::alpha(angle);
+        auto alpha_plane = std::make_shared<std::vector<std::uint8_t>>(asrc, asrc + n);
+        HudCard sprite_card;
+        {
+            using namespace ui;
+            layout(box(image(rgb, alpha_plane, archery_assets::kSpriteW, archery_assets::kSpriteH, w, h),
+                       BoxStyle().padding(0, 0)),
+                   cx - w / 2, feet - h, w, h, sprite_card.widgets);
+        }
+        c.widgets.insert(c.widgets.end(), sprite_card.widgets.begin(), sprite_card.widgets.end());
     }
 
     // A shot: an arrow flying from the bottom of the view up to the aim point,

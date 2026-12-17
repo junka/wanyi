@@ -57,6 +57,11 @@ Node sparkline(const std::vector<int>& values, int w, int h, Rgb color);  // val
 Node divider(Rgb color, int thickness = 2);
 Node arrow(Turn turn, int size, Rgb color);
 Node image(std::shared_ptr<const std::vector<std::uint8_t>> rgb, int pw, int ph, int w, int h);
+// An image with a per-pixel alpha plane (pw * ph bytes) at the same size, so
+// it blends onto the screen instead of covering it: a baked sprite with a
+// transparent background. Both buffers are borrowed, as image()'s is.
+Node image(std::shared_ptr<const std::vector<std::uint8_t>> rgb,
+           std::shared_ptr<const std::vector<std::uint8_t>> alpha, int pw, int ph, int w, int h);
 
 // --- containers -------------------------------------------------------------
 Node row(std::vector<Node> children, int gap = 10, Align cross = Align::center);
