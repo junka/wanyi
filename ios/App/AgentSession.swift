@@ -421,6 +421,15 @@ extension AgentSession: AgentDelegate {
         MainActor.assumeIsolated {
             // Approval requests are shown by the approval card instead.
             if response.isApprovalRequest { return }
+            // A retry notice is a transient status line: the turn is still
+            // running, so the user message stays pending until the real reply.
+            if response.isRetryNotice {
+                let notice = ChatMessage(role: .system, text: response.text,
+                                         taskId: response.taskId, eventId: response.eventId)
+                append(notice)
+                onResponse?(notice)
+                return
+            }
             if let index = messages.lastIndex(where: { $0.eventId == response.eventId && $0.role == .user }) {
                 messages[index].pending = false
                 messages[index].taskId = response.taskId

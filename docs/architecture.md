@@ -8,6 +8,8 @@
 
 面向用户的 UI 可以始终保持一条连续对话流，不要求用户手动创建或切换会话。内部仍为每个独立目标维护 `TaskId`、任务摘要和任务记忆。路由器根据输入决定继续当前任务、创建新任务、恢复暂停任务或要求用户澄清。任务 ID 是运行时与诊断信息，不要求 UI 将其暴露为会话切换控件。
 
+用户不该感知“会话”本身：`AgentCore` 隐式地管理会话——在问路由器之前，自己判断一条消息是否已经是一段新会话（长时间沉默后自动 `new`），以及当前任务是否该先折叠历史（每 N 轮主动 `compact`，见 `SessionPolicy`）。跨任务的用户事实（`MemoryContext::user_facts`）把前后会话连成同一个人的连续助理，用户看到的是一个一直在跑的会话。**恢复（resume）** 某个暂停任务仍由路由器或事件提示（`TaskRouteHint::resume_task` + `requested_task_id`）决定，核心的间隔规则不覆盖显式提示。
+
 当前 Linux demo 使用显式命令 `/new` 和 `/resume` 验证任务生命周期；`StubTaskRouter` 不具备语义意图识别。自动语义路由属于生产 `ITaskRouter` 适配器的职责。
 
 ### 显式状态，不使用黑盒循环
@@ -37,7 +39,7 @@ src/agent_core.cpp                事件编排、状态迁移、上下文调度
 src/task_stack.cpp                活跃任务、暂停快照和恢复
 src/basic_rules.cpp               不依赖模型的传感器规则
 include/agent/types.hpp           事件、任务、记忆、请求/响应值类型
-include/agent/platform.hpp        核心依赖的接口契约
+include/agent/platform.hpp        核心依赖的接口契约（含 ISubAgentRunner / IRetryAdvisor / IMemoryCurator）
 include/agent/realtime.hpp        双向实时会话与多模态分片契约
 include/agent/realtime_bridge.hpp 实时 session 到任务/记忆域的应用层桥
 src/realtime_bridge.cpp           实时 turn 路由、记忆写入与工具回传
@@ -79,6 +81,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 | `waiting_tool` | 等待系统工具结果 | 模型发起的调用：结果作为工具步骤交回推理；规则发起的调用：结果即回复，结束本轮 |
 | `waiting_network` | 等待远端处理结果 | 结束本轮并写入任务记忆 |
 | `waiting_approval` | 工具调用等待人工确认（无后端在途） | 批准则执行工具；拒绝或超时则作为失败步骤交回模型 |
+| `waiting_sub_agent` | `delegate_agent` 委派的子 agent 正在运行（无父级后端在途） | 结果作为工具步骤交回推理；失败/超时按重试机制处理，用尽后作为失败步骤交回模型 |
 
 同步流转概览：
 
@@ -107,7 +110,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 
 ### 工具目录
 
-执行器通过 `ISystemToolExecutor::describe(ToolCatalog&)` 声明自己提供的工具（至多 `kToolCatalogCapacity = 9` 个），每个包含工具名、给模型看的说明、参数说明和 `user_only` 标志，思路同 xiaozhi-esp32 固件里的 `AddTool` / `AddUserOnlyTool`。这样模型看到的工具清单和设备实际能执行的清单出自同一处，不会各写一份后渐渐不一致。
+执行器通过 `ISystemToolExecutor::describe(ToolCatalog&)` 声明自己提供的工具（至多 `kToolCatalogCapacity = 12` 个），每个包含工具名、给模型看的说明、参数说明和 `user_only` 标志，思路同 xiaozhi-esp32 固件里的 `AddTool` / `AddUserOnlyTool`。这样模型看到的工具清单和设备实际能执行的清单出自同一处，不会各写一份后渐渐不一致。
 
 - 目录非空时，核心只接受目录中、且不是 `user_only` 的模型调用。模型编造的工具记为 `"unknown tool"`，仅用户可调的工具记为 `"tool not available to the model"`，都以失败步骤交回模型，执行器不会收到请求。这一检查在策略之前进行。
 - `user_only` 工具仍可由规则引擎调用（例如阈值告警 `sensor_alert`）。
@@ -124,6 +127,32 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - 模型调用本轮没有提供的工具记为 `"tool not offered this turn"`；目录里根本没有的工具仍记为 `"unknown tool"`。
 - 零依赖的 `KeywordToolSelector`（`include/agent/tool_selector.hpp`）按词重合度给工具打分：英文单词不分大小写，中文按单字。可以 `pin()` 固定必选的工具，例如 `remember_fact`；没有匹配时按目录顺序补满名额。这是一个词法基线，可以在同一接口后换成向量检索。
 - Claude 适配器默认仍声明固定的工具列表：每轮变化的工具列表会让提示缓存失效，工具很多时应使用 Claude 服务端的 tool search。`ClaudeConfig::per_request_tools = true` 时改为声明本轮选出的子集。
+
+### 多 agent 委派（`delegate_agent`）
+
+`AgentCore::set_delegation_tools(true)`（需在空闲时调用，且构造时注入了 `ISubAgentRunner`）向模型开放内置工具 `delegate_agent`：
+
+- 模型返回 `call_tool("delegate_agent", "<子任务>")` 时，核心不经过 `ISystemToolExecutor`，而是构造 `SubAgentRequest{parent_task_id, event_id, prompt, context}` 交给 `ISubAgentRunner::submit()`，进入 `waiting_sub_agent`。子 agent 异步运行，核心轮询 `poll()`；等待超时沿用 `AgentTimeouts::wait_timeout_ms`，超时会 `cancel()` 子 agent。
+- **有界交接**：`context` 只带父任务的标题、摘要和用户长期事实（`task: …` / `summary: …` / `user: …`），子 agent 看不到父任务的逐字对话或工具历史。子任务是模型给的 `ToolArgs`（非空；空则作为失败步骤 `"empty sub-task"`）。一次委派计为一个工具步骤（受 `max_tool_steps` 限制）。目录已满时 `model_tool_catalog()` 返回 `false`，不会悄悄漏掉它。
+- 子 agent 结果作为 `ToolStep` 交回模型；失败、超时或 `submit` 被拒会先走自动重试（见上一节），用尽后模型收到失败步骤（`"sub-agent failed"` / `"sub-agent timed out"` / `"sub-agent submission failed"`），可以换个办法或向用户说明。多个在途 turn 可以各自委派一个子 agent（每个 turn 槽一个）。
+- Linux 验证适配器提供确定性的 `StubSubAgentRunner`；生产端可把子任务交给同一状态机的独立实例、另一个模型或远端代理。工具名保留：启用时它会遮蔽执行器目录里的同名工具。
+
+### 跨会话用户记忆（`user_facts`）
+
+`MemoryContext` 增加 `user_facts`（及 `user_facts_truncated`），由 `ITaskMemory::recall_user_facts()` 在每轮装配上下文时填充：它跨任务、跨会话存在，与当前 `TaskId` 无关，是“用户是一个持续被服务的人”的载体。`AgentCore` 不暴露“会话列表”给用户；用户事实让新任务天然记得用户。存储层（Linux 与 SQLite）的实现：
+
+- **提升**：模型通过 `remember_fact` 写入的受保护事实同时调用 `promote_user_fact(task_id, match, at_ms)` 提升为长期用户事实（存储在容量内、按文本去重）。不是受保护事实的普通记录不会自动提升；是否允许模型写长期记忆仍由平台通过 `set_memory_tools` 决定。
+- **召回**：`recall_user_facts` 先返回合并后的用户画像（`user_profile`，由空闲整理写入），再返回尚未并入画像的已提升事实，每条渲染成 `"user: <事实>"` 加换行；超容量时置 `truncated`。失败会让本轮以 `"task memory recall failed"` 错误结束，不会静默丢事实。
+- **纠正与删除**：`invalidate_fact` 删除受保护事实时一并删除它对应的用户事实；`erase_task` 删除该任务提升的用户事实。SQLite v6 的 `user_facts` 表随任务外键级联；画像在 `user_profile` 单行表。
+- **注入模型**：推理适配器把 `user_facts` 渲染为单独一节（Claude/OpenAI 的 `About the user`，见 `platform/claude/claude_messages.cpp`），系统提示说明它与任务内的 `Protected facts`/`Recent turns` 的区别。链路层的 `write_memory`/`read_memory` 只在非空时输出 `user_facts`/`user_facts_truncated`，无用户记忆的帧与旧协议逐字节一致。
+
+### 空闲整理归档（`IMemoryCurator`）
+
+用户记忆会随使用积累零散、重复的事实，不适合每轮都整理。核心在**没有在途 turn 且安静了 `ConsolidationPolicy::idle_delay_ms`** 之后，自动发起一次整理（`start_consolidation()`，也允许手动调用），并用 `min_interval_ms` 限制两次整理的起始间隔：
+
+- 整理器（`IMemoryCurator`）收到 `MemoryConsolidationRequest{user_facts, target_bytes, wall_ms}`——当前召回的完整用户事实、软字节上限和平台墙钟——它异步返回 `MemoryConsolidationResult{user_facts, changed}`。`changed = true` 时核心调用 `replace_user_facts()` 写回合并后的画像，并折叠已被画像包含的已提升事实。
+- 整理期间 `TickResult` 为 `waiting`（或在完成的那个 tick 为 `progress`），有 turn 进来时立即让位（turn 优先；整理只在空闲时运行）。整理器超时沿用 `wait_timeout_ms` 并 `cancel()`；整理失败、结果为空或 `changed = false` 都不改变现有记忆。时钟用 `tick(now_ms)`，墙钟通过 `set_wall_clock_ms()` 提供（用于给画像打时间或让远端整理器做更聪明的合并）。
+- Linux 验证适配器提供确定性的 `StubMemoryCurator`（按整行截到 `target_bytes`）；生产端可以用模型做“合并重复、去掉过时偏好、压缩成一句话画像”的语义整理。
 
 ### 工具审批
 
@@ -143,9 +172,25 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - `idle`：当前没有可处理事件，或核心已回到空闲且没有新进展。
 - `progress`：本次调用推进了状态、提交了工作或发布了响应。
 - `waiting`：异步后端仍处于 `PollStatus::pending`，调用方之后应再次 tick。
-- `error`：本轮失败；核心会尝试发布错误响应并返回空闲，当前没有内建自动重试队列。
+- `error`：本轮在重试与优化器判断之后仍无法继续，已发布错误响应并返回空闲（见下面的自动重试）。
 
-后端 `poll()` 必须有界且非阻塞。五类异步后端（router、compressor、inference、network、tool）都有 `cancel(id)`：放弃请求时核心调用它，后端应释放资源并让之后的 `poll(id)` 返回 `failed`；默认实现为空操作。`AgentCore` 是单消费者状态机，不承诺可被多个线程并发调用。
+后端 `poll()` 必须有界且非阻塞。异步后端（router、compressor、inference、network、tool、sub-agent）都有 `cancel(id)`：放弃请求时核心调用它，后端应释放资源并让之后的 `poll(id)` 返回 `failed`；默认实现为空操作。`AgentCore` 是单消费者状态机，不承诺可被多个线程并发调用。
+
+### 自动重试与优化器（`IRetryAdvisor`）
+
+可重试的阶段（路由、压缩、推理、网络、规则/模型工具、子 agent）失败或超时后不再立刻结束本轮，而是走统一的 `handle_failure`：
+
+1. **提示用户**：每次安排重试前发布一条 `ResponseKind::retry_notice` 响应（`is_error = false`，文本为 `"retrying after error: <原因>"`），让 UI 显示“出了点问题，正在重试”。平台用 `isRetryNotice`（iOS）/ `is_retry_notice`（Android）区分它与普通回复。
+2. **有界自动重试**：`AgentLimits::max_retries` 是同一阶段在一个轮次内自动重试的上限（默认 `0` 关闭，保持旧行为）。每次重试按 `retry_backoff_ms * 2^(n-1)` 指数退避，上限 `retry_backoff_max_ms`；退避在 `tick(now_ms)` 的时钟上计时，无时钟的 `tick()` 在下一个 tick 立即重试。阶段成功后计数清零（`reset_retry_stage`），同一轮里后续阶段重新计数。
+3. **用尽后交给优化器**：自动重试耗尽时，若注入了 `IRetryAdvisor` 且本轮已获得的额外轮数小于 `max_advisor_rounds`（默认 `1`），核心调用 `advise(RetryContext{stage, error, attempts, max_auto_retries, extra_rounds_used}, guidance)`：
+   - 返回 `RetryAction::retry`：允许再跑一整轮自动重试（`extra_rounds_used` 加一，计数归零），`max_advisor_rounds` 封顶；
+   - 返回 `RetryAction::stop`：本轮结束并发布错误；`guidance` 非空时用它作为给用户的提示（替换原始错误文本），否则用原始错误。
+   没有 advisor 或轮数已满时直接停止。
+4. **规则引擎工具与子 agent 的失败**：模型发起的工具失败/超时仍会交给模型一个失败步骤（不直接结束本轮），但底层阶段本身（例如规则引擎的 `sensor_alert` 工具、`delegate_agent` 的子 agent）也享受自动重试与提示；重试用尽后，模型工具退回失败步骤交回模型，规则工具才以错误结束。
+5. **不可重试的失败**保持原样直接报错：内存写入、token 计数、非法预算、工具步数上限、被取消的轮次、澄清缺失等。
+6. **观测与状态**：每次重试记 `TraceKind::retry_scheduled`（`state` 指明阶段，`detail` 为错误），停止记 `TraceKind::retry_stopped`（`detail` 为最终提示）；`turn_attempts(slot)` 可读当前连续失败次数。`cancel_turn()` 在退避等待中同样生效并发布 `"turn cancelled"`。
+
+Linux 验证适配器里的 `StubSubAgentRunner` 等桩可用于演示端到端流程；生产端应提供带真实预算的 `IRetryAdvisor`（例如按错误类型决定是否延长、给出用户可执行的建议）。
 
 ### 并发模型：多轮在途
 
@@ -176,6 +221,9 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 | `tool_step` | 一次模型工具调用完成（`tool`、`failed`，失败时 `detail` 为原因） |
 | `approval_requested` / `approval_resolved` | 工具审批；`approved`，超时或取消时带 `outcome` 与 `detail`。审批不算后端等待 |
 | `turn_finished` / `turn_failed` | 发布回复（含澄清）或错误（`detail` 为错误文本） |
+| `retry_scheduled` | 某阶段失败后将按退避重试（`state` 指明阶段，`detail` 为错误） |
+| `retry_stopped` | 自动重试与优化器判断后停止（`detail` 为最终给用户的文本） |
+| `session_decision` | 隐式会话策略的决定（`detail` 为 `"new"` 或 `"compact"`） |
 
 事件带 `tick(now_ms)` 的时钟（`clock_valid`），平台据此计算每段耗时。Linux 的 `StreamTracer` 每个事件打印一行，demo 加 `--trace` 后输出到 stderr。
 
@@ -209,6 +257,8 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 | `protected_facts` | 独立于近期记忆的受保护事实，压缩请求必须保留 |
 | `archive` | 本轮显式检索到的归档命中，不在每轮自动装入上下文 |
 | `recent_truncated` | 记忆适配器因上下文容量限制截断近期记录时置位 |
+| `user_facts` | 跨任务/会话的用户事实（合并画像 + 已提升事实），见「跨会话用户记忆」 |
+| `user_facts_truncated` | 用户事实超出 `MemoryText` 容量时置位 |
 
 成功结束的文本事件会写入用户输入和 Agent 输出；Agent 输出继承本轮 retention policy，但不会被标为 protected fact。若任一必要写入失败，本轮按错误处理。接口当前没有成对写入事务，因此后端需使用幂等键（例如 task/event/role）防止重试产生重复数据。
 
@@ -269,8 +319,8 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - Linux router 不做语义意图分类；Linux inference、network 和 tool 都是确定性桩。`platform/claude/` 提供真实的 Claude Messages API 推理 adapter（libcurl，可选构建），用于主机平台端到端验证；路由、计数与压缩仍为桩。
 - Linux store 不落盘、不加密、不跨进程保留；archive 只做精确子串搜索。持久化由 `platform/sqlite/` 的 SQLite store 提供（见 [storage.md](storage.md)），尚无语义检索与跨任务检索。
 - Linux tokenizer 是字节近似；压缩器是抽取式截断，不是模型摘要。
-- 尚无全局长期用户记忆、RAG 文档索引、跨任务语义检索或自动 PII 识别；工具授权按设备各一张能力清单（见 agent-boundaries.md），尚无跨设备的统一授权。
-- 支持多个并行 turn（不同任务），但仍不支持多个独立 Agent 进程，也无持久化事件队列和自动重试机制。核心是多轮在途状态机，支持按等待计时的超时与显式取消，但没有自动重试；同一任务上的并发写入需应用层串行化（见第 3 节）。
+- 已有跨会话用户记忆（`ITaskMemory::recall_user_facts`/`replace_user_facts`/`promote_user_fact`）和空闲整理接口（`IMemoryCurator`），但语义整理器（真正用模型合并/摘要画像）和跨设备同步仍属适配器/后续工作；RAG 文档索引、跨任务语义检索、自动 PII 识别也尚未实现。工具授权按设备各一张能力清单（见 agent-boundaries.md），尚无跨设备的统一授权。
+- 支持多个并行 turn（不同任务）与 `delegate_agent` 子 agent 委派，但仍不支持多个独立 Agent 进程，也无持久化事件队列。核心已有有界的自动重试（`AgentLimits::max_retries` + 退避 + `IRetryAdvisor` 优化器）和隐式会话策略（`SessionPolicy`），生产端需要注入自己的 advisor/curator 实现；同一任务上的并发写入需应用层串行化（见第 3 节）。
 - 多模态实时 API 已定义固定容量 session/turn/packet/event 契约并有 Linux loopback 验证；媒体字节不内嵌于公共事件类型。`RealtimeAgentBridge` 已实现实时 turn 到任务路由/记忆/本地工具的回传，但仍是验证级实现，且没有生产 WebSocket/WebRTC adapter。
 
 新接入的生产功能应通过平台接口实现，或先评估后扩展核心值类型和接口；不要在 `agent_core` 中直接引入某个平台 SDK。

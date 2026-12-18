@@ -31,7 +31,8 @@ ctest --test-dir build -R apple_bridge --output-on-failure # iOS 桥接层（仅
 
 | 测试 | 覆盖内容 |
 | --- | --- |
-| `agent_core_tests` | 核心状态机、任务栈、记忆、工具循环 |
+| `agent_core_tests` | 核心状态机、任务栈、记忆、工具循环（Linux 确定性适配器端到端） |
+| `agent_core_unit_tests` | 核心单元测试：每个后端的失败注入、任务栈回滚、工具目录/审批/取消、自动重试与 `IRetryAdvisor`、`delegate_agent` 子 agent、跨会话用户事实、`SessionPolicy` 隐式会话、`IMemoryCurator` 空闲整理 |
 | `sqlite_store_tests` | SQLite 持久化（fork 持久性用例偶发失败，与改动无关，可用 `-E sqlite_store_tests` 排除后单独重跑确认） |
 | `claude_adapter_tests` | Claude 请求/响应映射、curl 引擎对本地 HTTP |
 | `openai_chat_tests` | OpenAI 兼容请求体、图片、工具步骤、响应解析、JSON 模式路由 |

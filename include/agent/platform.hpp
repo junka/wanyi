@@ -86,6 +86,36 @@ public:
     // Delete every memory and archive record of a task (data erasure).
     // Erasing a task with no records succeeds.
     virtual bool erase_task(TaskId task_id) noexcept = 0;
+
+    // Cross-session user memory: durable facts about the user recalled into
+    // every task (protected facts across tasks plus the consolidated profile
+    // written by replace_user_facts). Bounded; set truncated when more facts
+    // exist than fit. The default reports no user memory.
+    virtual bool recall_user_facts(MemoryText& user_facts, bool& truncated) noexcept {
+        (void)user_facts;
+        truncated = false;
+        return true;
+    }
+    // Persist the consolidated user profile produced by idle consolidation
+    // (IMemoryCurator). The default reports unsupported.
+    virtual bool replace_user_facts(const MemoryText& user_facts) noexcept {
+        (void)user_facts;
+        return false;
+    }
+    // Mark a protected fact as part of the long-term user profile: it is
+    // recalled through recall_user_facts into every task/session, not only
+    // its own. Used for `remember_fact` (a model-kept durable fact). The
+    // default reports unsupported.
+    virtual bool promote_user_fact(TaskId task_id,
+                                   const Text& match,
+                                   std::uint64_t at_ms) noexcept {
+        (void)task_id;
+        (void)match;
+        (void)at_ms;
+        return false;
+    }
+    // Distinct long-term facts available across sessions (for metrics/tests).
+    virtual std::size_t user_fact_count() noexcept { return 0; }
 };
 
 class ITokenCounter {
@@ -205,6 +235,60 @@ class IAgentOutput {
 public:
     virtual ~IAgentOutput() = default;
     virtual bool publish(const AgentResponse& response) noexcept = 0;
+};
+
+// --- Retry policy (automatic retry after a failed stage) -------------------
+
+enum class RetryAction : std::uint8_t {
+    // End the turn with an error response (advice message, if any, is shown).
+    stop,
+    // Grant one more round of automatic retries (bounded by AgentLimits).
+    retry,
+};
+
+// What failed, for IRetryAdvisor. stage/error are static/owned during the call.
+struct RetryContext {
+    std::uint32_t event_id = 0;
+    TaskId task_id = 0;
+    const char* stage = nullptr;
+    const char* error = nullptr;
+    // Consecutive failed attempts so far, including the one that just failed.
+    std::uint8_t attempts = 0;
+    std::uint8_t max_auto_retries = 0;
+    // Extra rounds already granted by the advisor this turn.
+    std::uint8_t extra_rounds_used = 0;
+};
+
+// Decides how to proceed once automatic retries are exhausted ("optimizer").
+// Synchronous and bounded; must not call back into AgentCore. `guidance`, when
+// left non-empty on stop, replaces the raw error text shown to the user.
+class IRetryAdvisor {
+public:
+    virtual ~IRetryAdvisor() = default;
+    virtual RetryAction advise(const RetryContext& context, Text& guidance) noexcept = 0;
+};
+
+// --- Multi-agent delegation -------------------------------------------------
+
+// Runs a bounded sub-task (delegate_agent built-in tool) asynchronously.
+// Several sub-agents may be in flight at once (one per turn slot).
+class ISubAgentRunner {
+public:
+    virtual ~ISubAgentRunner() = default;
+    virtual bool submit(const SubAgentRequest& request, RequestId& id) noexcept = 0;
+    // ready: result receives the sub-agent's bounded reply (Text capacity).
+    virtual PollStatus poll(RequestId id, Text& result) noexcept = 0;
+    virtual void cancel(RequestId id) noexcept { (void)id; }
+};
+
+// --- Idle-time user memory consolidation ------------------------------------
+
+class IMemoryCurator {
+public:
+    virtual ~IMemoryCurator() = default;
+    virtual bool submit(const MemoryConsolidationRequest& request, RequestId& id) noexcept = 0;
+    virtual PollStatus poll(RequestId id, MemoryConsolidationResult& result) noexcept = 0;
+    virtual void cancel(RequestId id) noexcept { (void)id; }
 };
 
 }  // namespace agent

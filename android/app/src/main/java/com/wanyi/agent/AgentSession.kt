@@ -407,9 +407,18 @@ class AgentSession(
     // --- AgentEngine.Listener: already on the main thread ---
 
     override fun onResponse(eventId: Int, taskId: Long, isError: Boolean,
-                            isApprovalRequest: Boolean, text: String) {
+                            isApprovalRequest: Boolean, text: String, isRetryNotice: Boolean) {
         // Approval requests are shown by the approval card instead.
         if (isApprovalRequest) return
+        // A retry notice is a transient status line: the turn is still running,
+        // so the user message stays pending until the real reply.
+        if (isRetryNotice) {
+            val notice = ChatMessage(role = ChatMessage.Role.SYSTEM, text = text,
+                taskId = taskId, eventId = eventId.toLong())
+            append(notice)
+            onResponse?.invoke(notice)
+            return
+        }
         _messages.update { list ->
             val index = list.indexOfLast { it.eventId == eventId.toLong() && it.role == ChatMessage.Role.USER }
             if (index >= 0) {

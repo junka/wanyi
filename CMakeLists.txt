@@ -510,6 +510,10 @@ if(AGENT_BUILD_TESTS)
     target_link_libraries(agent_core_tests PRIVATE agent_linux)
     add_test(NAME agent_core_tests COMMAND agent_core_tests)
 
+    add_executable(agent_core_unit_tests tests/agent_core_unit_tests.cpp)
+    target_link_libraries(agent_core_unit_tests PRIVATE agent_linux)
+    add_test(NAME agent_core_unit_tests COMMAND agent_core_unit_tests)
+
     add_executable(openai_chat_tests tests/openai_chat_tests.cpp)
     target_link_libraries(openai_chat_tests PRIVATE agent_llm)
     add_test(NAME openai_chat_tests COMMAND openai_chat_tests)

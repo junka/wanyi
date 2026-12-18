@@ -28,6 +28,9 @@
 | `INetworkClient` | 可选 | 云端 Agent/服务请求；必须有超时、断网和取消/过期策略 |
 | `ISystemToolExecutor` | 可选 | OS 能力封装；必须做权限校验、参数校验和最小权限控制 |
 | `IRealtimeSession` | 实时多模态场景需要 | 长连接双向控制和媒体事件；媒体队列有界，时间戳/序号、消费确认和打断语义明确 |
+| `ISubAgentRunner` | 可选 | `delegate_agent` 工具的子 agent 运行器（每个在途 turn 至多一个异步子任务）；可交给独立 AgentCore 实例、另一个模型或远端代理 |
+| `IRetryAdvisor` | 可选 | 自动重试用尽后的“优化器”：同步、有界地决定停止（可给出给用户看的建议文本）还是再给一轮有界重试 |
+| `IMemoryCurator` | 可选 | 空闲时整理跨会话用户事实（`recall_user_facts` → 合并 → `replace_user_facts`）的异步整理器；需要平台提供墙钟（`set_wall_clock_ms`） |
 
 所有接口继承虚析构并使用 `noexcept`。对 submit/poll 异步接口：`submit()` 必须复制入参并快速返回 request ID；`poll()` 不阻塞，结果要写入调用者提供的固定容量对象。request ID 应能识别陈旧结果，失败不得返回部分伪造成功数据。
 
@@ -42,7 +45,7 @@
 Linux 是行为和算法验证基线。当前仓库只带有内存型验证 adapter。生产替换建议按独立 adapter 实现：
 
 - `IEventQueue`：服务内部有界队列，并设置清晰的拒绝、背压或优先级丢弃规则。
-- `ITaskSnapshotStore` / `ITaskMemory`：SQLite 或其他事务数据库；保护快照状态转换和记忆提交一致性，做好加密、迁移和删除。
+- `ITaskSnapshotStore` / `ITaskMemory`：SQLite 或其他事务数据库；保护快照状态转换和记忆提交一致性，做好加密、迁移和删除。若要跨会话用户记忆，实现 `recall_user_facts`/`replace_user_facts`/`promote_user_fact`（默认实现返回空/false，不影响只做任务记忆的端）。
 - `ITaskRouter`：模型或分类器判断任务延续/切换；输入包括活跃任务和有限暂停任务目录，歧义应返回 `clarify`。
 - `ITokenCounter`：按实际模型模板、系统提示和工具 schema 计数。
 - `IContextCompressor`：生成结构化短期摘要，并原样保留受保护事实字段；摘要写入前核验容量。

@@ -353,6 +353,41 @@ bool test_crash_durability() {
     return ok;
 }
 
+bool test_multiple_active_tasks_persist() {
+    TempDb db;
+    SqliteAgentStore store;
+    bool ok = expect(store.open(db.path()), "store opens");
+    TaskStack stack(store);
+    const TaskId live[] = {1, 2};
+    for (TaskId id = 1; id <= 3; ++id) {
+        TaskRouteDecision d;
+        d.action = TaskRouteAction::resume_task;
+        d.task_id = id;
+        AgentEvent event;
+        event.id = id;
+        event.timestamp_ms = id * 1000U;
+        event.text.assign("go");
+        if (id == 1) {
+            ok = expect(store.save(task(1, TaskStatus::suspended, 100)), "task 1 seeded") && ok;
+        } else if (id == 2) {
+            ok = expect(store.save(task(2, TaskStatus::suspended, 200)), "task 2 seeded") && ok;
+        } else {
+            ok = expect(store.save(task(3, TaskStatus::suspended, 300)), "task 3 seeded") && ok;
+        }
+        TaskId bound = 0;
+        ok = expect(stack.apply_route(d, event, live, 2, bound) && bound == id,
+                    "task resumed") && ok;
+    }
+    ok = expect(stack.is_active(1) && stack.is_active(2) && stack.is_active(3),
+                "three live turns keep three active tasks in the store") && ok;
+    TaskSnapshot stored;
+    ok = expect(store.load(1, stored) && stored.status == TaskStatus::active &&
+                    store.load(2, stored) && stored.status == TaskStatus::active &&
+                    store.load(3, stored) && stored.status == TaskStatus::active,
+                "each active snapshot is readable after the schema v5 upgrade") && ok;
+    return ok;
+}
+
 bool test_file_hygiene_and_schema() {
     TempDb db;
     bool ok = true;
@@ -464,7 +499,10 @@ bool test_upgrade_from_v1() {
              ok;
     }
     Inspect inspect(db.path());
-    ok = expect(inspect.integer("PRAGMA user_version") == 4, "schema is now v4") && ok;
+    ok = expect(inspect.integer("PRAGMA user_version") == 6, "schema is now v6") && ok;
+    ok = expect(inspect.integer("SELECT COUNT(*) FROM user_facts") == 0 &&
+                    inspect.integer("SELECT COUNT(*) FROM user_profile") == 0,
+                "the upgrade adds empty cross-session user memory tables") && ok;
     ok = expect(inspect.integer("SELECT COUNT(*) FROM compactions") == 0,
                 "the upgrade adds an empty compaction log") && ok;
     ok = expect(inspect.integer("SELECT COUNT(*) FROM memory WHERE invalidated_at_ms IS NOT NULL") ==
@@ -719,6 +757,66 @@ bool test_compaction_log_and_history() {
     return ok;
 }
 
+bool test_user_facts() {
+    TempDb db;
+    SqliteAgentStore store;
+    bool ok = expect(store.open(db.path()), "store opens") &&
+              expect(store.save(task(1, TaskStatus::active, 1)) &&
+                         store.save(task(2, TaskStatus::suspended, 1)),
+                     "two tasks saved");
+    Text tea;
+    tea.assign("likes green tea");
+    Text door;
+    door.assign("door code 4711");
+    ok = expect(store.remember(1, entry(MemoryRole::fact, "likes green tea", true, true, 1)) &&
+                    store.remember(1, entry(MemoryRole::fact, "door code 4711", true, true, 2)),
+                "facts remembered") && ok;
+    ok = expect(store.promote_user_fact(1, tea, 100) &&
+                    store.promote_user_fact(1, tea, 101) &&
+                    store.promote_user_fact(1, door, 102) &&
+                    store.user_fact_count() == 2,
+                "promoted facts are deduplicated by text") && ok;
+
+    // A second task sees the promoted user facts, but not task 1's own recall.
+    MemoryText facts;
+    bool truncated = true;
+    ok = expect(store.recall_user_facts(facts, truncated) && !truncated &&
+                    std::string(facts.c_str()).find("user: likes green tea") !=
+                        std::string::npos &&
+                    std::string(facts.c_str()).find("user: door code 4711") !=
+                        std::string::npos,
+                "recall_user_facts returns promoted facts across tasks") && ok;
+
+    // Restart keeps them.
+    store.close();
+    ok = expect(store.open(db.path()), "reopens") && ok;
+    facts = MemoryText{};
+    ok = expect(store.recall_user_facts(facts, truncated) &&
+                    std::string(facts.c_str()).find("likes green tea") != std::string::npos,
+                "user facts survive a restart") && ok;
+
+    // Consolidation replaces the profile and folds contained facts.
+    MemoryText profile;
+    profile.assign("user: likes green tea and jasmine\nuser: lives in Berlin\n");
+    ok = expect(store.replace_user_facts(profile) &&
+                    store.recall_user_facts(facts, truncated) &&
+                    std::string(facts.c_str()).find("likes green tea and jasmine") !=
+                        std::string::npos &&
+                    std::string(facts.c_str()).find("door code 4711") != std::string::npos,
+                "the profile comes first and keeps un-folded facts") && ok;
+    ok = expect(store.user_fact_count() == 1, "a fact contained in the profile is folded away") && ok;
+
+    // Invalidation removes the promoted copy.
+    ok = expect(store.invalidate_fact(1, door, 200) == FactInvalidation::invalidated &&
+                    store.user_fact_count() == 0 &&
+                    store.recall_user_facts(facts, truncated) &&
+                    std::string(facts.c_str()).find("door code 4711") == std::string::npos,
+                "invalidating a fact drops its cross-session copy") && ok;
+
+    ok = expect(store.erase_task(1), "erase task") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_parity_with_memory_store();
     ok = test_restart_through_core() && ok;
@@ -726,6 +824,7 @@ int main() {
     ok = test_quotas() && ok;
     ok = test_chinese_search() && ok;
     ok = test_crash_durability() && ok;
+    ok = test_multiple_active_tasks_persist() && ok;
     ok = test_file_hygiene_and_schema() && ok;
     ok = test_write_latency() && ok;
     ok = test_upgrade_from_v1() && ok;
@@ -733,6 +832,7 @@ int main() {
     ok = test_fact_role() && ok;
     ok = test_invalidate_fact() && ok;
     ok = test_compaction_log_and_history() && ok;
+    ok = test_user_facts() && ok;
     if (!ok) {
         return 1;
     }

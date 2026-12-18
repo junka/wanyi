@@ -55,7 +55,7 @@ InferenceRequest                                             PhoneContextEngine�
 - **声明**：手机在眼镜的工具清单后面加上 `phone_sensors`（参数：`place | motion | altitude | time | coords | all`）。如果清单已满就不加，这时只有预取的数据。
 - **执行**：模型调用它时，由手机就地执行，结果作为一步追加，然后再问一次模型。眼镜看不到这一步。
 - **眼镜的工具不受影响**：调用眼镜工具的决定照常交回眼镜。
-- **手机自己的对话**：手机 App 本身的工具目录也加了 `phone_sensors` 和 `phone_maps`（7 个设备工具加 2 个记忆工具，用满 9 个槽位）。
+- **手机自己的对话**：手机 App 本身的工具目录也加了 `phone_sensors` 和 `phone_maps`（7 个设备工具加 2 个记忆工具，再加可选的 `delegate_agent` 内置工具也放得下；目录容量为 12）。
 
 ### 2.4 隐私
 

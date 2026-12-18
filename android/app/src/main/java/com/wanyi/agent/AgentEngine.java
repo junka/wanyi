@@ -40,7 +40,8 @@ public final class AgentEngine implements AutoCloseable {
     /** What the native side reports; implemented by the app's session state. */
     public interface Listener {
         /** @param text the reply; isApprovalRequest marks the pause for a tool. */
-        void onResponse(int eventId, long taskId, boolean isError, boolean isApprovalRequest, String text);
+        void onResponse(int eventId, long taskId, boolean isError, boolean isApprovalRequest, String text,
+                        boolean isRetryNotice);
 
         void onState(int state);
 
@@ -117,10 +118,11 @@ public final class AgentEngine implements AutoCloseable {
 
         @Override
         public void onResponse(int eventId, long taskId, boolean isError,
-                               boolean isApprovalRequest, String text) {
+                               boolean isApprovalRequest, String text, boolean isRetryNotice) {
             Listener target = target();
             if (target == null) return;
-            post(() -> target.onResponse(eventId, taskId, isError, isApprovalRequest, text));
+            post(() -> target.onResponse(eventId, taskId, isError, isApprovalRequest, text,
+                isRetryNotice));
         }
 
         @Override

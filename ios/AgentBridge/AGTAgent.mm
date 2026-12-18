@@ -150,6 +150,7 @@ static std::uint64_t AGTWallClockMs() {
         _taskId = response.task_id;
         _isError = response.is_error;
         _isApprovalRequest = response.kind == agent::ResponseKind::approval_request;
+        _isRetryNotice = response.kind == agent::ResponseKind::retry_notice;
         _text = AGTString(response.text.c_str());
     }
     return self;
@@ -553,6 +554,7 @@ AGTAgentState MapState(AgentState state) {
         case AgentState::waiting_network: return AGTAgentStateNetwork;
         case AgentState::waiting_tool: return AGTAgentStateRunningTool;
         case AgentState::waiting_approval: return AGTAgentStateAwaitingApproval;
+        case AgentState::waiting_sub_agent: return AGTAgentStateRunningTool;
     }
     return AGTAgentStateIdle;
 }

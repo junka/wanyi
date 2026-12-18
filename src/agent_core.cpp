@@ -52,6 +52,27 @@ constexpr const char* kFactUnsupported = "fact invalidation unsupported";
 constexpr const char* kToolDeniedByUser = "tool denied by user";
 constexpr const char* kApprovalTimedOut = "tool approval timed out";
 constexpr const char* kApprovalPublishFailed = "approval request could not be published";
+constexpr const char* kSubAgentUnavailable = "sub-agent unavailable";
+constexpr const char* kSubAgentSubmitFailed = "sub-agent submission failed";
+constexpr const char* kSubAgentFailed = "sub-agent failed";
+constexpr const char* kSubAgentTimedOut = "sub-agent timed out";
+constexpr const char* kSubAgentEmpty = "empty sub-task";
+constexpr const char* kRetryNoticeText = "retrying after error";
+
+const char* stage_name(AgentState stage) noexcept {
+    switch (stage) {
+        case AgentState::waiting_task_route: return "route";
+        case AgentState::waiting_compression: return "compression";
+        case AgentState::waiting_inference: return "inference";
+        case AgentState::waiting_network: return "network";
+        case AgentState::waiting_tool: return "tool";
+        case AgentState::waiting_sub_agent: return "sub_agent";
+        case AgentState::waiting_approval:
+        case AgentState::idle:
+            break;
+    }
+    return "unknown";
+}
 
 std::uint32_t percent_of(std::uint32_t value, std::uint8_t percent) noexcept {
     return static_cast<std::uint32_t>(
@@ -105,6 +126,7 @@ const char* to_string(AgentState state) noexcept {
         case AgentState::waiting_network: return "network";
         case AgentState::waiting_tool: return "tool";
         case AgentState::waiting_approval: return "approval";
+        case AgentState::waiting_sub_agent: return "sub_agent";
     }
     return "unknown";
 }
@@ -119,6 +141,9 @@ const char* to_string(TraceKind kind) noexcept {
         case TraceKind::approval_resolved: return "approval_resolved";
         case TraceKind::turn_finished: return "turn_finished";
         case TraceKind::turn_failed: return "turn_failed";
+        case TraceKind::retry_scheduled: return "retry_scheduled";
+        case TraceKind::retry_stopped: return "retry_stopped";
+        case TraceKind::session_decision: return "session_decision";
     }
     return "unknown";
 }
@@ -148,7 +173,12 @@ AgentCore::AgentCore(IEventQueue& events,
                      ContextBudget context_budget,
                      AgentTimeouts timeouts,
                      AgentLimits limits,
-                     IToolPolicy* tool_policy) noexcept
+                     IToolPolicy* tool_policy,
+                     ISubAgentRunner* sub_agents,
+                     IRetryAdvisor* retry_advisor,
+                     IMemoryCurator* memory_curator,
+                     ConsolidationPolicy consolidation,
+                     SessionPolicy session_policy) noexcept
     : events_(events),
       task_router_(task_router),
       memory_(memory),
@@ -163,7 +193,12 @@ AgentCore::AgentCore(IEventQueue& events,
       context_budget_(context_budget),
       timeouts_(timeouts),
       limits_(limits),
-      tool_policy_(tool_policy) {
+      tool_policy_(tool_policy),
+      sub_agents_(sub_agents),
+      retry_advisor_(retry_advisor),
+      memory_curator_(memory_curator),
+      consolidation_(consolidation),
+      session_policy_(session_policy) {
     if (limits_.max_tool_steps > kToolStepCapacity) {
         limits_.max_tool_steps = static_cast<std::uint8_t>(kToolStepCapacity);
     }
@@ -245,13 +280,56 @@ const ToolRequest* AgentCore::pending_approval() const noexcept {
 
 TickResult AgentCore::tick() noexcept {
     clock_valid_ = false;
-    return advance_all();
+    const bool consolidation_progress = poll_consolidation();
+    const TickResult turns = advance_all();
+    if (turns == TickResult::idle && consolidation_progress) {
+        return TickResult::progress;
+    }
+    return turns;
 }
 
 TickResult AgentCore::tick(std::uint32_t now_ms) noexcept {
     now_ms_ = now_ms;
     clock_valid_ = true;
-    return advance_all();
+    // Idle-time user memory consolidation runs beside the turn loop.
+    const bool consolidation_progress = poll_consolidation();
+    const TickResult turns = advance_all();
+    if (turns == TickResult::idle && consolidation_progress) {
+        return TickResult::progress;
+    }
+    return turns;
+}
+
+bool AgentCore::poll_consolidation() noexcept {
+    if (!consolidation_active_) {
+        return false;
+    }
+    if (memory_curator_ == nullptr) {
+        consolidation_active_ = false;
+        return false;
+    }
+    MemoryConsolidationResult result;
+    const PollStatus status = memory_curator_->poll(consolidation_id_, result);
+    if (status == PollStatus::pending) {
+        if (!clock_valid_) {
+            return false;
+        }
+        if (!consolidation_wait_valid_) {
+            consolidation_wait_valid_ = true;
+            consolidation_wait_started_ms_ = now_ms_;
+            return false;
+        }
+        if (timeouts_.wait_timeout_ms != 0 &&
+            now_ms_ - consolidation_wait_started_ms_ >= timeouts_.wait_timeout_ms) {
+            memory_curator_->cancel(consolidation_id_);
+            consolidation_active_ = false;
+            consolidation_wait_valid_ = false;
+        }
+        return false;
+    }
+    consolidation_active_ = false;
+    consolidation_wait_valid_ = false;
+    return status == PollStatus::ready && finish_consolidation(result);
 }
 
 TickResult AgentCore::advance_all() noexcept {
@@ -296,12 +374,40 @@ TickResult AgentCore::advance_all() noexcept {
     }
 
     if (any_error) {
+        idle_since_valid_ = false;
         return TickResult::error;
     }
     if (progressed) {
+        // Any activity resets the idle clock: consolidation only measures
+        // quiet time after the last work, never stale idle time from before.
+        idle_since_valid_ = false;
         return TickResult::progress;
     }
-    return any_waiting ? TickResult::waiting : TickResult::idle;
+    if (any_waiting || consolidation_active_) {
+        idle_since_valid_ = false;
+        return TickResult::waiting;
+    }
+    // Idle: arm the idle clock and start a consolidation once it has been
+    // quiet long enough (and the interval since the previous run allows).
+    if (clock_valid_) {
+        if (!idle_since_valid_) {
+            idle_since_ms_ = now_ms_;
+            idle_since_valid_ = true;
+        }
+        if (consolidation_.idle_delay_ms != 0 && memory_curator_ != nullptr &&
+            !consolidation_active_ && turn_count_ == 0 &&
+            now_ms_ - idle_since_ms_ >= consolidation_.idle_delay_ms &&
+            (!consolidation_last_valid_ ||
+             now_ms_ - consolidation_last_start_ms_ >= consolidation_.min_interval_ms)) {
+            if (start_consolidation()) {
+                idle_since_valid_ = false;
+                return TickResult::progress;
+            }
+        }
+    } else {
+        idle_since_valid_ = false;
+    }
+    return TickResult::idle;
 }
 
 bool AgentCore::cancel_turn() noexcept {
@@ -330,6 +436,8 @@ TickResult AgentCore::enter_wait(std::size_t index, AgentState state) noexcept {
     turn.state = state;
     turn.wait_started_ms = now_ms_;
     turn.wait_started_valid = clock_valid_;
+    turn.retry_waiting = false;
+    turn.retry_wait_valid = false;
     if (state != AgentState::waiting_approval) {
         trace(index, TraceKind::wait_started);
     }
@@ -346,6 +454,8 @@ RequestId AgentCore::current_request_id(const Turn& turn) const noexcept {
         case AgentState::waiting_network:
         case AgentState::waiting_tool:
             return turn.request_id;
+        case AgentState::waiting_sub_agent:
+            return turn.sub_agent_id;
         case AgentState::waiting_approval:
         case AgentState::idle:
             break;
@@ -395,8 +505,130 @@ TickResult AgentCore::on_pending(std::size_t index, const char* timeout_message)
         return TickResult::waiting;
     }
     trace(index, TraceKind::wait_ended, TraceOutcome::timed_out);
+    const AgentState stage = turn.state;
     cancel_backend(turn);
-    return fail(index, timeout_message);
+    return handle_failure(index, timeout_message, true, stage);
+}
+
+void AgentCore::reset_retry_stage(Turn& turn) noexcept {
+    turn.attempts = 0;
+    turn.exhausted = false;
+    turn.retry_waiting = false;
+    turn.retry_wait_valid = false;
+    turn.retry_start_ms = 0;
+    turn.retry_delay_ms = 0;
+}
+
+void AgentCore::notify_retry(AgentResponse& notice, const char* message) noexcept {
+    if (!notice.text.assign(kRetryNoticeText) || !notice.text.append(": ") ||
+        !notice.text.append(message)) {
+        notice.text.assign(kRetryNoticeText);
+    }
+    output_.publish(notice);
+}
+
+TickResult AgentCore::schedule_retry(std::size_t index, const char* message,
+                                     AgentState resume_state) noexcept {
+    Turn& turn = turns_[index];
+    turn.state = resume_state;
+    trace(index, TraceKind::retry_scheduled, TraceOutcome::failed, message);
+    // Tell the user an error happened and the agent is retrying it.
+    AgentResponse notice;
+    notice.event_id = turn.event.id;
+    notice.task_id = turn.task_id;
+    notice.kind = ResponseKind::retry_notice;
+    notify_retry(notice, message);
+    turn.failed_stage = resume_state;
+    if (limits_.retry_backoff_ms != 0) {
+        std::uint64_t delay = limits_.retry_backoff_ms;
+        for (std::uint8_t i = 1; i < turn.attempts && i < 31; ++i) {
+            delay *= 2;
+        }
+        if (limits_.retry_backoff_max_ms != 0 && delay > limits_.retry_backoff_max_ms) {
+            delay = limits_.retry_backoff_max_ms;
+        }
+        turn.retry_delay_ms = static_cast<std::uint32_t>(delay);
+        turn.retry_start_ms = now_ms_;
+        turn.retry_wait_valid = clock_valid_;
+        turn.retry_waiting = true;
+        return TickResult::progress;
+    }
+    turn.retry_waiting = false;
+    return resume_after_retry(index, resume_state);
+}
+
+TickResult AgentCore::handle_failure(std::size_t index, const char* message, bool retryable,
+                                     AgentState resume_state, bool tool_step) noexcept {
+    Turn& turn = turns_[index];
+    const auto stop = [&](const char* text) {
+        reset_retry_stage(turn);
+        if (tool_step) {
+            Text failed;
+            failed.assign(text != nullptr ? text : message);
+            return on_tool_result(index, PollStatus::failed, failed);
+        }
+        return fail(index, text != nullptr ? text : message);
+    };
+    if (!retryable || limits_.max_retries == 0) {
+        return stop(nullptr);
+    }
+    if (turn.attempts < 255) {
+        ++turn.attempts;
+    }
+    if (turn.attempts <= limits_.max_retries) {
+        return schedule_retry(index, message, resume_state);
+    }
+    // The automatic retry budget is exhausted: let the advisor decide.
+    if (!turn.exhausted) {
+        turn.exhausted = true;
+        const char* guidance_text = nullptr;
+        if (retry_advisor_ != nullptr && turn.extra_rounds < limits_.max_advisor_rounds) {
+            RetryContext context;
+            context.event_id = turn.event.id;
+            context.task_id = turn.task_id;
+            context.stage = stage_name(resume_state);
+            context.error = message;
+            context.attempts = turn.attempts;
+            context.max_auto_retries = limits_.max_retries;
+            context.extra_rounds_used = turn.extra_rounds;
+            Text guidance;
+            const RetryAction action = retry_advisor_->advise(context, guidance);
+            if (action == RetryAction::retry) {
+                ++turn.extra_rounds;
+                turn.attempts = 0;
+                turn.exhausted = false;
+                return schedule_retry(index, message, resume_state);
+            }
+            if (!guidance.empty()) {
+                guidance_text = guidance.c_str();
+            }
+        }
+        trace(index, TraceKind::retry_stopped, TraceOutcome::failed,
+              guidance_text != nullptr ? guidance_text : message);
+        return stop(guidance_text);
+    }
+    return stop(nullptr);
+}
+
+TickResult AgentCore::resume_after_retry(std::size_t index, AgentState stage) noexcept {
+    switch (stage) {
+        case AgentState::waiting_task_route:
+            return begin_route(index);
+        case AgentState::waiting_compression:
+            return begin_compression(index);
+        case AgentState::waiting_inference:
+            return submit_inference(index);
+        case AgentState::waiting_network:
+            return submit_remote(index);
+        case AgentState::waiting_tool:
+            return submit_tool(index);
+        case AgentState::waiting_sub_agent:
+            return submit_sub_agent(index);
+        case AgentState::waiting_approval:
+        case AgentState::idle:
+            break;
+    }
+    return fail(index, "cannot resume failed stage");
 }
 
 void AgentCore::cancel_backend(Turn& turn) noexcept {
@@ -424,6 +656,11 @@ void AgentCore::cancel_backend(Turn& turn) noexcept {
                 tools_->cancel(turn.request_id);
             }
             break;
+        case AgentState::waiting_sub_agent:
+            if (sub_agents_ != nullptr) {
+                sub_agents_->cancel(turn.sub_agent_id);
+            }
+            break;
         case AgentState::waiting_approval:
         case AgentState::idle:
             break;
@@ -432,6 +669,23 @@ void AgentCore::cancel_backend(Turn& turn) noexcept {
 
 TickResult AgentCore::step_turn(std::size_t index) noexcept {
     Turn& turn = turns_[index];
+    if (turn.retry_waiting && turn.state != AgentState::idle) {
+        bool ready = false;
+        if (!clock_valid_) {
+            ready = true;  // clockless tick(): retry on the next tick
+        } else if (!turn.retry_wait_valid) {
+            turn.retry_wait_valid = true;
+            turn.retry_start_ms = now_ms_;
+        } else {
+            ready = now_ms_ - turn.retry_start_ms >= turn.retry_delay_ms;
+        }
+        if (!ready) {
+            return TickResult::waiting;
+        }
+        turn.retry_waiting = false;
+        turn.retry_wait_valid = false;
+        return resume_after_retry(index, turn.failed_stage);
+    }
     switch (turn.state) {
         case AgentState::waiting_task_route: {
             TaskRouteDecision decision;
@@ -442,7 +696,8 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             trace(index, TraceKind::wait_ended,
                   status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
             if (status == PollStatus::failed) {
-                return fail(index, kTaskRouteFailed);
+                return handle_failure(index, kTaskRouteFailed, true,
+                                      AgentState::waiting_task_route);
             }
             turn.state = AgentState::idle;
             return apply_task_route(index, decision);
@@ -457,7 +712,8 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             trace(index, TraceKind::wait_ended,
                   status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
             if (status == PollStatus::failed) {
-                return fail(index, kCompressionFailed);
+                return handle_failure(index, kCompressionFailed, true,
+                                      AgentState::waiting_compression);
             }
 
             MemoryContext compressed = turn.memory;
@@ -472,12 +728,14 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             const std::uint32_t target =
                 percent_of(context_budget_.max_tokens, context_budget_.target_percent);
             if (tokens > target) {
-                return fail(index, kCompressionTargetMissed);
+                return handle_failure(index, kCompressionTargetMissed, true,
+                                      AgentState::waiting_compression);
             }
             if (!memory_.apply_compression(turn.task_id, compressed.recent) ||
                 !tasks_.update_summary(turn.task_id, compressed.summary)) {
                 return fail(index, kMemoryWriteFailed);
             }
+            reset_retry_stage(turn);
             turn.memory = compressed;
             turn.state = AgentState::idle;
             return submit_inference(index);
@@ -492,8 +750,10 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             trace(index, TraceKind::wait_ended,
                   status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
             if (status == PollStatus::failed) {
-                return fail(index, kInferenceFailed);
+                return handle_failure(index, kInferenceFailed, true,
+                                      AgentState::waiting_inference);
             }
+            reset_retry_stage(turn);
             turn.state = AgentState::idle;
             turn.tool_from_model = true;
             return dispatch(index, decision);
@@ -518,8 +778,10 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             trace(index, TraceKind::wait_ended,
                   status == PollStatus::ready ? TraceOutcome::ready : TraceOutcome::failed);
             if (status == PollStatus::failed) {
-                return fail(index, kNetworkFailed);
+                return handle_failure(index, kNetworkFailed, true,
+                                      AgentState::waiting_network);
             }
+            reset_retry_stage(turn);
             turn.state = AgentState::idle;
             return finish(index, response, false);
         }
@@ -550,6 +812,33 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             return on_tool_result(index, status, result);
         }
 
+        case AgentState::waiting_sub_agent: {
+            Text result;
+            PollStatus status = sub_agents_->poll(turn.sub_agent_id, result);
+            const char* failure = nullptr;
+            if (status == PollStatus::pending) {
+                if (!wait_expired(turn, timeouts_.wait_timeout_ms)) {
+                    return TickResult::waiting;
+                }
+                trace(index, TraceKind::wait_ended, TraceOutcome::timed_out);
+                sub_agents_->cancel(turn.sub_agent_id);
+                status = PollStatus::failed;
+                failure = kSubAgentTimedOut;
+            } else {
+                trace(index, TraceKind::wait_ended,
+                      status == PollStatus::ready ? TraceOutcome::ready
+                                                  : TraceOutcome::failed);
+                if (status == PollStatus::failed) {
+                    failure = kSubAgentFailed;
+                }
+            }
+            if (failure == nullptr) {
+                reset_retry_stage(turn);
+                return on_tool_result(index, PollStatus::ready, result);
+            }
+            return handle_failure(index, failure, true, AgentState::waiting_sub_agent, true);
+        }
+
         case AgentState::idle:
         default:
             return TickResult::idle;
@@ -560,9 +849,14 @@ TickResult AgentCore::on_tool_result(std::size_t index, PollStatus status,
                                      const Text& result) noexcept {
     Turn& turn = turns_[index];
     turn.state = AgentState::idle;
+    if (status == PollStatus::ready) {
+        reset_retry_stage(turn);
+    }
     if (!turn.tool_from_model) {
-        return status == PollStatus::ready ? finish(index, result, false)
-                                           : fail(index, kToolFailed);
+        if (status != PollStatus::ready) {
+            return handle_failure(index, kToolFailed, true, AgentState::waiting_tool);
+        }
+        return finish(index, result, false);
     }
     ToolStep& step = turn.steps.items[turn.steps.count];
     step.failed = status != PollStatus::ready;
@@ -605,12 +899,30 @@ TickResult AgentCore::start_next_event() noexcept {
 
 TickResult AgentCore::begin_route(std::size_t index) noexcept {
     Turn& turn = turns_[index];
+    // Implicit session management: a long silence ends the active session
+    // automatically; the user perceives one continuous conversation because
+    // durable user facts still carry across.
+    if (session_policy_.new_session_gap_ms != 0 &&
+        turn.event.task_route_hint == TaskRouteHint::automatic &&
+        turn.event.requested_task_id == 0 && tasks_.has_active_task()) {
+        const TaskSnapshot& active = tasks_.active_task();
+        if (turn.event.timestamp_ms > active.updated_at_ms &&
+            turn.event.timestamp_ms - active.updated_at_ms >=
+                session_policy_.new_session_gap_ms) {
+            trace(index, TraceKind::session_decision, TraceOutcome::none, "new");
+            TaskRouteDecision decision;
+            decision.action = TaskRouteAction::new_task;
+            decision.new_task_title.assign_prefix(turn.event.text.c_str(),
+                                                  turn.event.text.size());
+            return apply_task_route(index, decision);
+        }
+    }
     TaskRouteRequest request;
     if (!tasks_.build_route_request(turn.event, request)) {
         return fail(index, kTaskSnapshotFailed);
     }
     if (!task_router_.submit(request, turn.route_id)) {
-        return fail(index, kTaskRouteFailed);
+        return handle_failure(index, kTaskRouteFailed, true, AgentState::waiting_task_route);
     }
     return enter_wait(index, AgentState::waiting_task_route);
 }
@@ -622,6 +934,7 @@ TickResult AgentCore::apply_task_route(std::size_t index,
         if (decision.clarification.empty()) {
             return fail(index, "task router omitted clarification prompt");
         }
+        reset_retry_stage(turn);
         AgentResponse response;
         response.event_id = turn.event.id;
         response.task_id = turn.task_id;
@@ -639,9 +952,20 @@ TickResult AgentCore::apply_task_route(std::size_t index,
     const std::size_t live_count = collect_live_tasks(live, kMaxConcurrentTurns);
     TaskId bound = 0;
     if (!tasks_.apply_route(decision, turn.event, live, live_count, bound)) {
-        return fail(index, kTaskSnapshotFailed);
+        return handle_failure(index, kTaskSnapshotFailed, true, AgentState::waiting_task_route);
     }
+    reset_retry_stage(turn);
     turn.task_id = bound;
+    if (session_policy_.compact_after_turns != 0 && compressor_ != nullptr &&
+        (decision.action == TaskRouteAction::continue_active ||
+         decision.action == TaskRouteAction::new_task)) {
+        TaskSnapshot bound_task;
+        if (tasks_.load(bound, bound_task) && bound_task.turn_count > 0 &&
+            bound_task.turn_count % session_policy_.compact_after_turns == 0) {
+            turn.force_compact = true;
+            trace(index, TraceKind::session_decision, TraceOutcome::none, "compact");
+        }
+    }
     turn.search_archive = decision.search_archive || turn.event.search_archive;
     turn.archive_query = decision.archive_query.empty()
                              ? turn.event.archive_query
@@ -663,6 +987,12 @@ TickResult AgentCore::prepare_task_context(std::size_t index) noexcept {
         return fail(index, kMemoryUnavailable);
     }
     turn.memory.summary = task.summary;
+    // Cross-session user memory: durable facts about the user, independent of
+    // this task. A store that does not support it reports empty.
+    if (!memory_.recall_user_facts(turn.memory.user_facts,
+                                   turn.memory.user_facts_truncated)) {
+        return fail(index, kMemoryUnavailable);
+    }
 
     if (turn.search_archive) {
         ArchiveResults results;
@@ -691,6 +1021,10 @@ TickResult AgentCore::prepare_task_context(std::size_t index) noexcept {
     if (tokens >= trigger) {
         return begin_compression(index);
     }
+    if (turn.force_compact) {
+        turn.force_compact = false;
+        return begin_compression(index);
+    }
     return submit_inference(index);
 }
 
@@ -700,7 +1034,7 @@ TickResult AgentCore::begin_compression(std::size_t index) noexcept {
         return fail(index, kCompressionUnavailable);
     }
     if (!memory_.archive_before_compression(turn.task_id)) {
-        return fail(index, kArchiveFailed);
+        return handle_failure(index, kArchiveFailed, true, AgentState::waiting_compression);
     }
     // Re-read the task so a concurrent turn on the same task sees the latest
     // summary rather than a stale snapshot.
@@ -712,7 +1046,8 @@ TickResult AgentCore::begin_compression(std::size_t index) noexcept {
     turn.compression_request.target_tokens =
         percent_of(context_budget_.max_tokens, context_budget_.target_percent);
     if (!compressor_->submit(turn.compression_request, turn.compression_id)) {
-        return fail(index, kCompressionSubmitFailed);
+        return handle_failure(index, kCompressionSubmitFailed, true,
+                              AgentState::waiting_compression);
     }
     return enter_wait(index, AgentState::waiting_compression);
 }
@@ -734,7 +1069,8 @@ TickResult AgentCore::submit_inference(std::size_t index) noexcept {
     }
     turn.inference_request.tools = turn.offered;
     if (!inference_->submit(turn.inference_request, turn.request_id)) {
-        return fail(index, kInferenceSubmitFailed);
+        return handle_failure(index, kInferenceSubmitFailed, true,
+                              AgentState::waiting_inference);
     }
     return enter_wait(index, AgentState::waiting_inference);
 }
@@ -747,21 +1083,15 @@ TickResult AgentCore::dispatch(std::size_t index, const AgentDecision& decision)
     }
 
     if (decision.kind == DecisionKind::delegate_remote) {
-        if (network_ == nullptr) {
-            return fail(index, kNetworkUnavailable);
-        }
-        turn.remote_request.task_id = turn.task_id;
-        turn.remote_request.event = turn.event;
-        turn.remote_request.memory = turn.memory;
-        turn.remote_request.steps = turn.steps;
-        if (!network_->submit(turn.remote_request, turn.request_id)) {
-            return fail(index, kNetworkSubmitFailed);
-        }
-        return enter_wait(index, AgentState::waiting_network);
+        return submit_remote(index);
     }
 
     if (decision.kind == DecisionKind::call_tool) {
-        if (tools_ == nullptr) {
+        // Built-in tools (memory tools, delegate_agent) run inside the core
+        // and never reach the executor, so they work even without one.
+        const bool builtin =
+            turn.tool_from_model && is_builtin_tool(decision.tool_name);
+        if (tools_ == nullptr && !builtin) {
             return fail(index, kToolUnavailable);
         }
         if (turn.tool_from_model) {
@@ -780,7 +1110,6 @@ TickResult AgentCore::dispatch(std::size_t index, const AgentDecision& decision)
         if (turn.tool_from_model) {
             // Built-ins always come through offered; executor tools are
             // checked only when the executor declares a catalog.
-            const bool builtin = is_memory_tool(turn.pending_tool.name);
             if (!builtin && !ensure_tool_catalog()) {
                 return fail(index, kToolCatalogFailed);
             }
@@ -879,6 +1208,132 @@ bool AgentCore::set_memory_tools(bool enabled) noexcept {
     return true;
 }
 
+bool AgentCore::set_delegation_tools(bool enabled) noexcept {
+    if (turn_count_ != 0) {
+        return false;
+    }
+    if (enabled && sub_agents_ == nullptr) {
+        return false;
+    }
+    delegation_tools_ = enabled;
+    return true;
+}
+
+bool AgentCore::is_builtin_tool(const ToolName& name) const noexcept {
+    return is_memory_tool(name) ||
+           (delegation_tools_ && name.equals(kDelegateAgentTool));
+}
+
+TickResult AgentCore::submit_remote(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
+    if (network_ == nullptr) {
+        return fail(index, kNetworkUnavailable);
+    }
+    turn.remote_request.task_id = turn.task_id;
+    turn.remote_request.event = turn.event;
+    turn.remote_request.memory = turn.memory;
+    turn.remote_request.steps = turn.steps;
+    if (!network_->submit(turn.remote_request, turn.request_id)) {
+        return handle_failure(index, kNetworkSubmitFailed, true, AgentState::waiting_network);
+    }
+    return enter_wait(index, AgentState::waiting_network);
+}
+
+TickResult AgentCore::submit_sub_agent(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
+    if (sub_agents_ == nullptr || turn.sub_agent_request.prompt.empty()) {
+        Text result;
+        result.assign(kSubAgentUnavailable);
+        return on_tool_result(index, PollStatus::failed, result);
+    }
+    if (!sub_agents_->submit(turn.sub_agent_request, turn.sub_agent_id)) {
+        return handle_failure(index, kSubAgentSubmitFailed, true,
+                              AgentState::waiting_sub_agent, true);
+    }
+    return enter_wait(index, AgentState::waiting_sub_agent);
+}
+
+TickResult AgentCore::run_delegate_tool(std::size_t index) noexcept {
+    Turn& turn = turns_[index];
+    if (turn.pending_tool.args.empty()) {
+        Text result;
+        result.assign(kSubAgentEmpty);
+        return on_tool_result(index, PollStatus::failed, result);
+    }
+    turn.sub_agent_request = SubAgentRequest{};
+    turn.sub_agent_request.parent_task_id = turn.task_id;
+    turn.sub_agent_request.event_id = turn.event.id;
+    if (!turn.sub_agent_request.prompt.assign(turn.pending_tool.args.c_str(),
+                                              turn.pending_tool.args.size())) {
+        Text result;
+        result.assign(kSubAgentEmpty);
+        return on_tool_result(index, PollStatus::failed, result);
+    }
+    // Bounded handoff: parent task title/summary plus durable user facts;
+    // the sub-agent gets no access to the parent transcript.
+    TaskSnapshot task;
+    if (tasks_.load(turn.task_id, task)) {
+        if (!task.title.empty()) {
+            if (!turn.sub_agent_request.context.append("task: ") ||
+                !turn.sub_agent_request.context.append(task.title.c_str(),
+                                                       task.title.size()) ||
+                !turn.sub_agent_request.context.append("\n")) {
+                turn.sub_agent_request.context.clear();
+            }
+        }
+        if (!task.summary.empty()) {
+            if (!turn.sub_agent_request.context.append("summary: ") ||
+                !turn.sub_agent_request.context.append(task.summary.c_str(),
+                                                       task.summary.size()) ||
+                !turn.sub_agent_request.context.append("\n")) {
+                // Title + part of the summary is still a useful handoff.
+            }
+        }
+    }
+    if (!turn.memory.user_facts.empty()) {
+        if (!turn.sub_agent_request.context.append("user: ") ||
+            !turn.sub_agent_request.context.append(turn.memory.user_facts.c_str(),
+                                                   turn.memory.user_facts.size())) {
+            // User facts are best-effort in the bounded handoff.
+        }
+    }
+    turn.attempts = 0;
+    turn.exhausted = false;
+    return submit_sub_agent(index);
+}
+
+bool AgentCore::finish_consolidation(const MemoryConsolidationResult& result) noexcept {
+    if (!result.changed) {
+        return false;
+    }
+    return memory_.replace_user_facts(result.user_facts);
+}
+
+bool AgentCore::start_consolidation() noexcept {
+    if (memory_curator_ == nullptr || consolidation_active_ || turn_count_ != 0) {
+        return false;
+    }
+    MemoryText facts;
+    bool truncated = false;
+    if (!memory_.recall_user_facts(facts, truncated) || facts.empty()) {
+        return false;
+    }
+    MemoryConsolidationRequest request;
+    request.user_facts = facts;
+    request.target_bytes = consolidation_.target_bytes;
+    request.wall_ms = wall_ms_;
+    RequestId id = 0;
+    if (!memory_curator_->submit(request, id)) {
+        return false;
+    }
+    consolidation_id_ = id;
+    consolidation_active_ = true;
+    consolidation_wait_valid_ = false;
+    consolidation_last_valid_ = clock_valid_;
+    consolidation_last_start_ms_ = now_ms_;
+    return true;
+}
+
 bool AgentCore::model_tool_catalog(ToolCatalog& catalog) noexcept {
     catalog = ToolCatalog{};
     if (tools_ != nullptr && !ensure_tool_catalog()) {
@@ -919,6 +1374,26 @@ bool AgentCore::model_tool_catalog(ToolCatalog& catalog) noexcept {
             slot->description.assign(builtin.description);
             slot->arg_hint.assign(builtin.arg_hint);
         }
+    }
+    if (delegation_tools_) {
+        ToolDescriptor* slot = nullptr;
+        for (std::size_t i = 0; i < result.count; ++i) {
+            if (result.items[i].name.equals(kDelegateAgentTool)) {
+                slot = &result.items[i];
+            }
+        }
+        if (slot == nullptr) {
+            if (result.count == result.items.size()) {
+                return false;
+            }
+            slot = &result.items[result.count++];
+        }
+        *slot = ToolDescriptor{};
+        slot->name.assign(kDelegateAgentTool);
+        slot->description.assign(
+            "Delegate a self-contained sub-task to a specialist agent and return "
+            "its result.");
+        slot->arg_hint.assign("The sub-task, as one short self-contained instruction.");
     }
     catalog = result;
     return true;
@@ -970,6 +1445,12 @@ TickResult AgentCore::run_memory_tool(std::size_t index) noexcept {
         entry.protected_fact = true;
         entry.text.assign(turn.pending_tool.args.c_str(), turn.pending_tool.args.size());
         if (memory_.remember(turn.task_id, entry)) {
+            // A model-kept fact is a durable user fact: promote it so it is
+            // recalled across tasks and sessions (best effort; a store without
+            // cross-session memory keeps it task-local).
+            Text match;
+            match.assign(entry.text.c_str(), entry.text.size());
+            memory_.promote_user_fact(turn.task_id, match, turn.event.timestamp_ms);
             status = PollStatus::ready;
             result.assign(kFactRemembered);
         } else {
@@ -984,8 +1465,12 @@ TickResult AgentCore::submit_tool(std::size_t index) noexcept {
     if (turn.tool_from_model && is_memory_tool(turn.pending_tool.name)) {
         return run_memory_tool(index);
     }
+    if (turn.tool_from_model && delegation_tools_ &&
+        turn.pending_tool.name.equals(kDelegateAgentTool)) {
+        return run_delegate_tool(index);
+    }
     if (!tools_->submit(turn.pending_tool, turn.request_id)) {
-        return fail(index, kToolSubmitFailed);
+        return handle_failure(index, kToolSubmitFailed, true, AgentState::waiting_tool);
     }
     return enter_wait(index, AgentState::waiting_tool);
 }

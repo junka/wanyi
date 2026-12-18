@@ -118,6 +118,8 @@ cmake --build build-ubsan -j
 ctest --test-dir build-ubsan --output-on-failure
 ```
 
+`tests/agent_core_unit_tests.cpp` 用可配置的故障注入假后端逐分支验证核心契约（23+14 组：原有失败路径/任务栈/工具/审批/取消/目录，以及自动重试与优化器、`delegate_agent` 子 agent、跨会话用户事实、隐式会话策略 `SessionPolicy`、空闲整理 `IMemoryCurator`）；`tests/core_tests.cpp` 用 Linux 确定性适配器做端到端行为回归。
+
 测试使用确定性 stub，可复现地验证核心编排，但不能证明真实模型输出质量、网络重试行为、磁盘掉电一致性或多线程安全。新增持久化 adapter 时应另加故障注入、重启恢复和容量耗尽测试；新增并发队列时应加线程/ISR 场景测试。
 
 ## 5. 目录与代码导航
@@ -155,7 +157,7 @@ ctest --test-dir build-ubsan --output-on-failure
 10. 下行音频事件标记 `requires_ack` 时，先 `poll()` 拿到元数据，再 `borrow_media()` 复制到有界播放队列，最后 `acknowledge()`；不能在播放队列满时提前归还窗口。借用视图只在事件被确认前有效。
 11. 打断（`interrupt`/`abort_media_frame`）丢弃已入队音频时必须标记后续音频 `payload.discontinuity`，不得静默续接。
 
-`cancel(id)` 必须幂等、忽略未知 id，取消后该 id 的 `poll()` 返回 `failed` 且不再占用资源；无法回收工作的后端可保留默认空实现，但必须自行限制被放弃请求的资源占用时间。接口不提供事务、并行 turn 或自动重试。平台如需要这些能力，应在 adapter/应用层补齐，或以兼容方式扩展接口并更新测试。
+`cancel(id)` 必须幂等、忽略未知 id，取消后该 id 的 `poll()` 返回 `failed` 且不再占用资源；无法回收工作的后端可保留默认空实现，但必须自行限制被放弃请求的资源占用时间。接口不提供事务或并行 turn；自动重试由核心统一处理（`AgentLimits::max_retries` + 退避 + 可选的 `IRetryAdvisor`，见 [architecture.md](architecture.md)「自动重试与优化器」），adapter 只需让 `poll()` 如实返回 `failed`，不要自己静默重试后仍报同一个 request id。可选扩展接口 `ISubAgentRunner`、`IRetryAdvisor`、`IMemoryCurator` 都有默认空实现/可传 `nullptr`，不影响现有 adapter。
 
 实时多模态 API 和首版 wire protocol 见 [realtime-api.md](realtime-api.md)。当前 loopback 只验证 API 语义，不连接真实模型服务。
 

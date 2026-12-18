@@ -227,6 +227,15 @@ bool LinuxAgentStore::erase(TaskId id) noexcept {
 }
 
 bool LinuxAgentStore::erase_task(TaskId task_id) noexcept {
+    {
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < user_fact_size_; ++i) {
+            if (user_facts_[i].task_id != task_id) {
+                user_facts_[kept++] = user_facts_[i];
+            }
+        }
+        user_fact_size_ = kept;
+    }
     if (TaskData* task = find_task(task_id)) {
         const TaskSnapshot snapshot = task->snapshot;
         *task = TaskData{};
@@ -245,6 +254,91 @@ bool LinuxAgentStore::erase_task(TaskId task_id) noexcept {
     archive_size_ = kept;
     return true;
 }
+
+bool LinuxAgentStore::recall_user_facts(MemoryText& user_facts, bool& truncated) noexcept {
+    truncated = false;
+    MemoryText out;
+    // The consolidated profile (written by idle consolidation) comes first,
+    // then promoted task facts (each once), rendered as "user: <fact>" lines.
+    if (!user_profile_.empty()) {
+        if (!out.append(user_profile_.c_str(), user_profile_.size())) {
+            truncated = true;
+        }
+    }
+    for (std::size_t i = 0; i < user_fact_size_; ++i) {
+        const Text& text = user_facts_[i].text;
+        bool duplicate = false;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (user_facts_[j].text.equals(text.c_str())) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        MemoryText line;
+        if (!line.append("user: ") || !line.append(text.c_str(), text.size()) ||
+            !line.append("\n")) {
+            truncated = true;
+            break;
+        }
+        if (!out.append(line.c_str(), line.size())) {
+            truncated = true;
+            break;
+        }
+    }
+    user_facts = out;
+    return true;
+}
+
+bool LinuxAgentStore::replace_user_facts(const MemoryText& user_facts) noexcept {
+    if (user_facts.size() > user_profile_.capacity()) {
+        return false;
+    }
+    user_profile_ = user_facts;
+    // Promoted facts already folded into the profile are folded away; keep
+    // only ones the profile does not mention.
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < user_fact_size_; ++i) {
+        const Text& text = user_facts_[i].text;
+        if (!user_facts.contains(text.c_str(), text.size())) {
+            user_facts_[kept++] = user_facts_[i];
+        }
+    }
+    user_fact_size_ = kept;
+    return true;
+}
+
+bool LinuxAgentStore::promote_user_fact(TaskId task_id,
+                                        const Text& match,
+                                        std::uint64_t at_ms) noexcept {
+    (void)at_ms;
+    TaskData* task = find_task(task_id);
+    if (task == nullptr || match.empty()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < task->protected_size; ++i) {
+        if (task->protected_entries[i].text.equals(match.c_str())) {
+            const Text& text = task->protected_entries[i].text;
+            for (std::size_t j = 0; j < user_fact_size_; ++j) {
+                if (user_facts_[j].text.equals(text.c_str())) {
+                    return true;
+                }
+            }
+            if (user_fact_size_ == user_facts_.size()) {
+                return false;
+            }
+            user_facts_[user_fact_size_].task_id = task_id;
+            user_facts_[user_fact_size_].text = text;
+            ++user_fact_size_;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t LinuxAgentStore::user_fact_count() noexcept { return user_fact_size_; }
 
 FactInvalidation LinuxAgentStore::invalidate_fact(TaskId task_id,
                                                  const Text& match,
@@ -278,6 +372,16 @@ FactInvalidation LinuxAgentStore::invalidate_fact(TaskId task_id,
         task->protected_entries[i - 1] = task->protected_entries[i];
     }
     task->protected_entries[--task->protected_size] = MemoryEntry{};
+    // An invalidated fact also leaves the cross-session user profile.
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < user_fact_size_; ++i) {
+        const bool same_task = user_facts_[i].task_id == task_id;
+        if (same_task && user_facts_[i].text.equals(fact.text.c_str())) {
+            continue;
+        }
+        user_facts_[kept++] = user_facts_[i];
+    }
+    user_fact_size_ = kept;
     // The archive keeps the record as history, stamped with when it lapsed.
     for (std::size_t i = 0; i < archive_size_; ++i) {
         ArchiveHit& hit = archive_[i].hit;
@@ -495,7 +599,8 @@ bool ApproxTokenCounter::count(const TaskSnapshot& task,
                                std::uint32_t& tokens) noexcept {
     const std::size_t bytes = task.title.size() + event.text.size() +
                               memory.summary.size() + memory.recent.size() +
-                              memory.protected_facts.size() + memory.archive.size();
+                              memory.protected_facts.size() + memory.archive.size() +
+                              memory.user_facts.size();
     tokens = static_cast<std::uint32_t>((bytes + 3U) / 4U);
     return true;
 }
@@ -746,6 +851,97 @@ void LoopbackNetworkClient::cancel(RequestId id) noexcept { release_slot(pending
 
 void DemoToolExecutor::cancel(RequestId id) noexcept { release_slot(pending_, id); }
 
+bool StubSubAgentRunner::submit(const SubAgentRequest& request, RequestId& id) noexcept {
+    const RequestId candidate = next_id(next_id_);
+    Pending* slot = take_slot(pending_, candidate, true);
+    if (slot == nullptr) {
+        return false;
+    }
+    next_id_ = candidate;
+    id = candidate;
+    slot->request = request;
+    last_request_ = request;
+    return true;
+}
+
+PollStatus StubSubAgentRunner::poll(RequestId id, Text& result) noexcept {
+    Pending* slot = take_slot(pending_, id, false);
+    if (slot == nullptr) {
+        return PollStatus::failed;
+    }
+    if (slot->polls_remaining > 0) {
+        --slot->polls_remaining;
+        return PollStatus::pending;
+    }
+    result.clear();
+    if (!result.append("sub-agent: ") ||
+        !result.append(slot->request.prompt.c_str(), slot->request.prompt.size())) {
+        slot->active = false;
+        return PollStatus::failed;
+    }
+    slot->active = false;
+    return PollStatus::ready;
+}
+
+void StubSubAgentRunner::cancel(RequestId id) noexcept { release_slot(pending_, id); }
+
+bool StubMemoryCurator::submit(const MemoryConsolidationRequest& request,
+                               RequestId& id) noexcept {
+    const RequestId candidate = next_id(next_id_);
+    Pending* slot = take_slot(pending_, candidate, true);
+    if (slot == nullptr) {
+        return false;
+    }
+    next_id_ = candidate;
+    id = candidate;
+    slot->request = request;
+    return true;
+}
+
+PollStatus StubMemoryCurator::poll(RequestId id,
+                                   MemoryConsolidationResult& result) noexcept {
+    Pending* slot = take_slot(pending_, id, false);
+    if (slot == nullptr) {
+        return PollStatus::failed;
+    }
+    if (slot->polls_remaining > 0) {
+        --slot->polls_remaining;
+        return PollStatus::pending;
+    }
+    result = MemoryConsolidationResult{};
+    const MemoryText& input = slot->request.user_facts;
+    const std::size_t budget =
+        slot->request.target_bytes == 0
+            ? result.user_facts.capacity()
+            : (slot->request.target_bytes < result.user_facts.capacity()
+                   ? slot->request.target_bytes
+                   : result.user_facts.capacity());
+    // Keep whole lines up to the budget.
+    std::size_t cut = 0;
+    while (cut < input.size()) {
+        std::size_t line_end = cut;
+        while (line_end < input.size() && input.data()[line_end] != '\n') {
+            ++line_end;
+        }
+        if (line_end < input.size()) {
+            ++line_end;
+        }
+        if (line_end > budget) {
+            break;
+        }
+        cut = line_end;
+    }
+    result.user_facts.assign(input.c_str(), cut);
+    result.changed = !result.user_facts.equals(input.c_str()) && !result.user_facts.empty();
+    if (result.user_facts.empty() && !input.empty()) {
+        result.changed = false;  // nothing fits: report no change rather than wipe
+    }
+    slot->active = false;
+    return PollStatus::ready;
+}
+
+void StubMemoryCurator::cancel(RequestId id) noexcept { release_slot(pending_, id); }
+
 void StreamTracer::on_trace(const TraceEvent& event) noexcept {
     stream_ << "trace " << to_string(event.kind) << " event=" << event.event_id
             << " task=" << event.task_id;
@@ -775,6 +971,7 @@ void StreamTracer::on_trace(const TraceEvent& event) noexcept {
 
 bool StreamOutput::publish(const AgentResponse& response) noexcept {
     const char* label = response.kind == ResponseKind::approval_request ? "approval"
+                        : response.kind == ResponseKind::retry_notice    ? "retry"
                         : response.is_error                              ? "error"
                                                                          : "agent";
     stream_ << label << "[task:" << response.task_id

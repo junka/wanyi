@@ -14,8 +14,9 @@ constexpr const char* kAgentSystemPrompt =
     "answer in one or two short plain-text sentences (at most about 50 Chinese "
     "characters or 150 English characters), with no Markdown. Reply in the "
     "user's language. Facts listed under 'Protected facts' and 'Recent turns' "
-    "come from earlier in this task; use them to answer. When the user asks "
-    "for something one of the tools does, call that tool instead of replying.";
+    "come from earlier in this task; 'About the user' holds durable facts "
+    "recalled across tasks; use them to answer. When the user asks for "
+    "something one of the tools does, call that tool instead of replying.";
 
 constexpr const char* kEllipsis = "\xE2\x80\xA6";  // U+2026, 3 bytes
 
@@ -68,6 +69,8 @@ std::string build_user_content(const InferenceRequest& request) {
                    memory.summary.size());
     append_section(content, "Protected facts", memory.protected_facts.c_str(),
                    memory.protected_facts.size());
+    append_section(content, "About the user", memory.user_facts.c_str(),
+                   memory.user_facts.size());
     append_section(content, "Recent turns", memory.recent.c_str(),
                    memory.recent.size());
     append_section(content, "Retrieved archive", memory.archive.c_str(),

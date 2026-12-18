@@ -18,11 +18,11 @@ constexpr std::size_t kTaskCatalogCapacity = 8;
 constexpr std::size_t kArchiveResultsCapacity = 4;
 // Tool calls the model may chain within one turn before it must reply.
 constexpr std::size_t kToolStepCapacity = 4;
-// Tools in one surface's catalog. 9 so the phone's executor can carry seven
+// Tools in one surface's catalog. 12 so the phone's executor can carry seven
 // (current_time, phone_lookup, copy_to_clipboard, echo, sensor_alert,
-// phone_sensors, phone_maps) next to the two builtin memory tools that share
-// the budget (docs/agent-boundaries.md).
-constexpr std::size_t kToolCatalogCapacity = 9;
+// phone_sensors, phone_maps) next to the builtin tools that share the budget
+// (remember_fact, invalidate_fact, delegate_agent; docs/agent-boundaries.md).
+constexpr std::size_t kToolCatalogCapacity = 12;
 constexpr std::size_t kToolDescriptionCapacity = 128;
 constexpr std::size_t kToolArgHintCapacity = 64;
 
@@ -197,6 +197,38 @@ struct MemoryContext {
     MemoryText protected_facts;
     MemoryText archive;
     bool recent_truncated = false;
+    // Durable facts about the user that carry across tasks and sessions
+    // (ITaskMemory::recall_user_facts): the consolidated user profile plus
+    // long-term protected facts from every stored task. Empty when the store
+    // has none or does not support cross-session memory.
+    MemoryText user_facts;
+    bool user_facts_truncated = false;
+};
+
+// A self-contained sub-task handed to a specialist agent (ISubAgentRunner).
+struct SubAgentRequest {
+    TaskId parent_task_id = 0;
+    std::uint32_t event_id = 0;
+    // The sub-task description (the tool argument).
+    Text prompt;
+    // Bounded handoff built by the core: parent task title and summary and the
+    // user's durable facts. The sub-agent does not see the parent's transcript.
+    MemoryText context;
+};
+
+// Idle-time user-memory consolidation (IMemoryCurator): merge and tidy the
+// facts recalled across sessions into a compact durable profile.
+struct MemoryConsolidationRequest {
+    MemoryText user_facts;
+    // Soft cap for the consolidated profile in bytes (0: store default).
+    std::uint32_t target_bytes = 0;
+    // Last wall-clock timestamp seen in an event (Unix ms), 0 when unknown.
+    std::uint64_t wall_ms = 0;
+};
+
+struct MemoryConsolidationResult {
+    MemoryText user_facts;
+    bool changed = false;
 };
 
 struct ContextCompressionRequest {
@@ -314,6 +346,9 @@ enum class ResponseKind : std::uint8_t {
     // The turn is paused until the platform calls
     // AgentCore::resolve_approval(); text describes the tool call.
     approval_request,
+    // A transient error notice: the turn failed once and the core is retrying
+    // automatically. is_error is false; text explains what is being retried.
+    retry_notice,
 };
 
 struct AgentResponse {

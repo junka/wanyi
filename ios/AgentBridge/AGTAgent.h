@@ -139,6 +139,8 @@ NS_SWIFT_NAME(AgentResponse)
 @property (nonatomic, readonly) uint32_t taskId;
 @property (nonatomic, readonly) BOOL isError;
 @property (nonatomic, readonly) BOOL isApprovalRequest;
+// A transient error notice: the turn failed once and is retrying itself.
+@property (nonatomic, readonly) BOOL isRetryNotice;
 @property (nonatomic, readonly, copy) NSString *text;
 @end
 

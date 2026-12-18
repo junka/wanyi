@@ -91,13 +91,35 @@ void write_memory(std::string& out, const MemoryContext& memory) {
     o.text("protected", memory.protected_facts);
     o.text("archive", memory.archive);
     o.flag("recent_truncated", memory.recent_truncated);
+    // Optional cross-session user facts (newer peers): omitted when empty so
+    // frames without user memory stay byte-identical to older protocol.
+    if (!memory.user_facts.empty()) {
+        o.text("user_facts", memory.user_facts);
+        if (memory.user_facts_truncated) {
+            o.flag("user_facts_truncated", true);
+        }
+    }
 }
 
 bool read_memory(const json::Value& in, MemoryContext& memory) {
-    return get_text(in, "summary", memory.summary) && get_text(in, "recent", memory.recent) &&
-           get_text(in, "protected", memory.protected_facts) &&
-           get_text(in, "archive", memory.archive) &&
-           get_flag(in, "recent_truncated", memory.recent_truncated);
+    memory.user_facts.clear();
+    memory.user_facts_truncated = false;
+    if (!(get_text(in, "summary", memory.summary) && get_text(in, "recent", memory.recent) &&
+          get_text(in, "protected", memory.protected_facts) &&
+          get_text(in, "archive", memory.archive) &&
+          get_flag(in, "recent_truncated", memory.recent_truncated))) {
+        return false;
+    }
+    const json::Value* facts = in.get("user_facts");
+    if (facts != nullptr && !get_text(in, "user_facts", memory.user_facts)) {
+        return false;
+    }
+    const json::Value* truncated = in.get("user_facts_truncated");
+    if (truncated != nullptr && !get_flag(in, "user_facts_truncated",
+                                          memory.user_facts_truncated)) {
+        return false;
+    }
+    return true;
 }
 
 void write_catalog(std::string& out, const ToolCatalog& catalog) {
@@ -341,7 +363,7 @@ bool read_response(const json::Value& in, AgentResponse& response) {
     response = AgentResponse{};
     return get_num(in, "event_id", response.event_id, kU32) &&
            get_num(in, "task_id", response.task_id, kU32) &&
-           get_enum(in, "kind", response.kind, ResponseKind::approval_request) &&
+           get_enum(in, "kind", response.kind, ResponseKind::retry_notice) &&
            get_flag(in, "error", response.is_error) && get_text(in, "text", response.text);
 }
 

@@ -85,6 +85,7 @@ struct Response {
     std::uint32_t task_id = 0;
     bool is_error = false;
     bool is_approval_request = false;
+    bool is_retry_notice = false;
     std::string text;
 };
 

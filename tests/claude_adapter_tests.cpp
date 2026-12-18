@@ -74,6 +74,7 @@ agent::InferenceRequest sample_request() {
     request.task.title.assign("groceries");
     request.memory.protected_facts.assign("user: allergic to \"peanuts\"\n");
     request.memory.recent.assign("user: buy milk\nagent: noted\n");
+    request.memory.user_facts.assign("user: drinks green tea\n");
     request.event.text.assign("what should I avoid?\tthanks");
     return request;
 }
@@ -120,10 +121,12 @@ bool test_request_body() {
     const std::string& content = v.get("messages")->array.at(0).get("content")->str();
     ok = expect(content.find("Protected facts:\nuser: allergic to \"peanuts\"") !=
                         std::string::npos &&
+                    content.find("About the user:\nuser: drinks green tea\n") !=
+                        std::string::npos &&
                     content.find("Recent turns:\nuser: buy milk") != std::string::npos &&
                     content.find("User: what should I avoid?\tthanks") !=
                         std::string::npos,
-                "user message carries memory sections and the input") && ok;
+                "user message carries memory sections, cross-session user facts and the input") && ok;
     ok = expect(body.find("test-key") == std::string::npos,
                 "the API key never appears in the body") && ok;
     return ok;

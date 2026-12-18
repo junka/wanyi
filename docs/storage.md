@@ -14,7 +14,7 @@
 非目标（本期不做）：
 
 - MCU/RTOS 上的持久化。那里不用 SQLite，按 [porting.md](porting.md) 用 flash KV 自行实现接口，或把记忆委托给手机/网关。
-- 语义/向量检索、跨任务检索、全局长期用户记忆。
+- 语义/向量检索、跨任务聊天记录检索（跨会话的**用户事实**已实现，见 §6 的 Schema v6；那是用户画像，不是跨任务全文检索）。
 - 多进程共享同一数据库。
 
 ## 2. 现状中会被持久化放大的问题
@@ -66,7 +66,6 @@ CREATE TABLE tasks (
   turn_count       INTEGER NOT NULL,
   compacted_recent TEXT                   -- apply_compression() 的结果；NULL 表示无
 );
-CREATE UNIQUE INDEX tasks_one_active ON tasks(status) WHERE status = 0;  -- 至多一个活跃任务
 CREATE INDEX tasks_by_status ON tasks(status, updated_at_ms DESC);
 
 CREATE TABLE memory (
@@ -170,6 +169,9 @@ CREATE TABLE compactions (
 | `archive_before_compression(task)` | `INSERT OR IGNORE INTO archive ... SELECT` 该任务 `archive_allowed` 的近期与受保护记录；`memory_seq UNIQUE` 保证重复调用幂等 |
 | `apply_compression(task, recent)` | 同一事务：写 `tasks.compacted_recent`，把该任务 `in_recent=1` 的行置 0 |
 | `search_archive(task, query, results)` | 查询 ≥3 个字符走 `archive_fts MATCH`（按 `task_id` 过滤，`ORDER BY id DESC LIMIT 4`）；更短的查询用 `instr(text, ?)` 在该任务归档内扫描。结果数超过 4 时如实报告 `count`，与现有约定一致。检索失败返回 `false`，绝不编造结果 |
+| `recall_user_facts(out, truncated)`（v6） | 读 `user_profile` 原文 + `user_facts` 按 `seq` 渲染成 `user: ...\n` 行，去重，超容量置 `truncated` |
+| `replace_user_facts(profile)`（v6） | 事务：upsert（或删除空画像）`user_profile`，并删除被画像包含的 `user_facts` 行 |
+| `promote_user_fact(task, match, at_ms)`（v6） | 事务：按与 `invalidate_fact` 相同的规则选中受保护事实，`INSERT OR IGNORE` 到 `user_facts` |
 
 ## 6. 需要先做的核心调整
 
@@ -181,7 +183,33 @@ CREATE TABLE compactions (
 - **C4 去重键（修 P4）**：v1 不按 `event_id` 去重，记录以 `seq` 为身份。bridge 注释里“store 按 (task, turn, role) 去重”的说法改为“需要调用方提供跨重启唯一 id 才能去重”，跨重启幂等列为后续工作。
 - **C5 擦除（P6 的最小部分）**：`ITaskMemory` 增加 `erase_task(TaskId)`（级联删除快照、记忆、归档，并 `VACUUM`/`secure_delete` 视平台而定），供应用实现“删除数据”。
 
-不改的部分：`TaskStack::apply_route()` 的“先暂停旧任务再建新任务”是两次独立 `save()`，已有手工回滚；部分唯一索引 `tasks_one_active` 与这个顺序相容，本期不引入跨方法事务接口。
+不改的部分：`TaskStack::apply_route()` 的“先暂停旧任务再建新任务”是两次独立 `save()`，已有手工回滚；本期不引入跨方法事务接口。
+
+### Schema v5（多活跃任务，已实现）
+
+`TaskStack` 支持多个活跃任务（在途 turn 各自绑定任务，切任务只 suspend 没有在途 turn 的），v1 的 `tasks_one_active`（`status = 0` 唯一）会拒绝第二个活跃快照。v5 删除该索引，改为普通 `tasks_by_status_active`；`load_active()` 仍返回其中一个 active 任务，启动恢复的语义不变。
+
+### Schema v6（跨会话用户记忆，已实现）
+
+```sql
+CREATE TABLE user_facts (
+  seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  text    TEXT    NOT NULL UNIQUE,
+  at_ms   INTEGER NOT NULL
+);
+CREATE INDEX user_facts_by_task ON user_facts(task_id);
+CREATE TABLE user_profile (
+  id   INTEGER PRIMARY KEY CHECK (id = 1),
+  text TEXT    NOT NULL
+);
+```
+
+- `user_facts`：通过 `promote_user_fact(task_id, match, at_ms)` 从受保护事实提升的长期事实，按正文唯一（`INSERT OR IGNORE`）。`match` 的匹配规则与 `invalidate_fact` 相同：优先正文完全相等，否则唯一包含。随任务外键级联，`erase_task()` 也会显式删除该任务的行；`invalidate_fact()` 在同一事务里删除对应的 `(task_id, text)` 行。
+- `user_profile`：空闲整理（`IMemoryCurator`）产出的合并画像，单行（`id = 1`）。`replace_user_facts()` 写入画像（空文本则删除）并 `DELETE FROM user_facts WHERE instr(profile, text) > 0`，把已被画像包含的提升事实折叠掉。
+- `recall_user_facts()`：先返回画像原文，再按 `seq` 返回剩余提升事实，每条渲染为 `"user: <text>
+"`；重复文本去重；超出 `MemoryText` 容量时置 `truncated` 而不是失败。
+- 新表随 v6 迁移创建，旧库升级不丢已有任务与记忆；`kSchemaVersion` 升到 6，测试 `test_file_hygiene_and_schema` 校验新表为空且版本号为 6。
 
 ## 7. 持久性与 tick 延迟（P5）
 
@@ -227,6 +255,7 @@ v1 采用**同步写**：`remember()` 在 tick 中完成一次 WAL 提交（一�
 - **崩溃一致性**：子进程在 `remember()` 返回后立即 `_exit`，父进程重开数据库确认记录存在；在事务中途杀进程确认无半状态。
 - **中文检索**：trigram 子串命中、1–2 字查询走 `instr` 回退。
 - **迁移**：从 `user_version=1` 的库升级的框架测试（v1 时为空迁移）。
+- **跨会话用户事实**：`test_user_facts()` 覆盖提升、跨任务召回、去重、画像替换与折叠、失效删除、任务擦除级联、空画像清除、重开数据库后仍保留。
 
 ## 12. 待决事项
 

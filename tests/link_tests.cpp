@@ -251,6 +251,7 @@ bool test_codec() {
     request.event.text.assign("买 \"牛奶\"\n");
     request.event.retention = RetentionPolicy::archive_allowed;
     request.memory.recent.assign("user: hi\n");
+    request.memory.user_facts.assign("user: drinks green tea\n");
     request.tools.count = 1;
     request.tools.items[0].name.assign("echo");
     request.tools.items[0].description.assign("Echo");
@@ -270,9 +271,35 @@ bool test_codec() {
     ok = expect(back.task_id == 9 && back.event.timestamp_ms == 1764400000123ULL &&
                     back.event.text.equals("买 \"牛奶\"\n") &&
                     back.event.retention == RetentionPolicy::archive_allowed &&
-                    back.memory.recent.equals("user: hi\n") && back.tools.count == 1 &&
+                    back.memory.recent.equals("user: hi\n") &&
+                    back.memory.user_facts.equals("user: drinks green tea\n") &&
+                    !back.memory.user_facts_truncated && back.tools.count == 1 &&
                     back.steps.count == 1 && back.steps.items[0].continuation == 77,
-                "every field is kept") && ok;
+                "every field is kept, including cross-session user facts") && ok;
+
+    // Frames without user facts stay byte-identical to the older protocol.
+    InferenceRequest plain;
+    plain.task_id = 9;
+    plain.event.id = 4;
+    std::string plain_text;
+    link::write_inference_request(plain_text, plain);
+    ok = expect(plain_text.find("user_facts") == std::string::npos,
+                "user_facts is omitted from the wire when empty") && ok;
+
+    AgentResponse notice;
+    notice.event_id = 4;
+    notice.task_id = 9;
+    notice.kind = ResponseKind::retry_notice;
+    notice.text.assign("retrying after error: inference failed");
+    std::string response_text;
+    link::write_response(response_text, notice);
+    AgentResponse notice_back;
+    ok = expect(link::json::parse(response_text, value, error) &&
+                    link::read_response(value, notice_back) &&
+                    notice_back.kind == ResponseKind::retry_notice &&
+                    !notice_back.is_error &&
+                    notice_back.text.equals("retrying after error: inference failed"),
+                "a retry notice response survives the round trip") && ok;
 
     std::string decision_text;
     AgentDecision decision;

@@ -165,7 +165,7 @@ bool cache_listener_methods(JNIEnv* env, Listener& l) {
     if (cls == nullptr) {
         return false;
     }
-    l.onResponse = method(env, cls, "onResponse", "(IJZZLjava/lang/String;)V");
+    l.onResponse = method(env, cls, "onResponse", "(IJZZLjava/lang/String;Z)V");
     l.onState = method(env, cls, "onState", "(I)V");
     l.onApproval = method(env, cls, "onApproval", "(Ljava/lang/String;Ljava/lang/String;)V");
     l.onTrace = method(env, cls, "onTrace", "(Ljava/lang/String;)V");
@@ -868,7 +868,8 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetListener(
                              static_cast<jint>(response.event_id),
                              static_cast<jlong>(response.task_id),
                              response.is_error ? JNI_TRUE : JNI_FALSE,
-                             response.is_approval_request ? JNI_TRUE : JNI_FALSE, text);
+                             response.is_approval_request ? JNI_TRUE : JNI_FALSE, text,
+                             response.is_retry_notice ? JNI_TRUE : JNI_FALSE);
         if (text != nullptr) env2->DeleteLocalRef(text);
         if (env2->ExceptionCheck()) env2->ExceptionClear();
     };

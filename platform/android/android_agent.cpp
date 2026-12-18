@@ -66,6 +66,7 @@ AgentStateUi map_state(AgentState state) {
         case AgentState::waiting_network: return AgentStateUi::network;
         case AgentState::waiting_tool: return AgentStateUi::running_tool;
         case AgentState::waiting_approval: return AgentStateUi::awaiting_approval;
+        case AgentState::waiting_sub_agent: return AgentStateUi::running_tool;
         case AgentState::idle: break;
     }
     return AgentStateUi::idle;
@@ -503,6 +504,7 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
         value.task_id = response.task_id;
         value.is_error = response.is_error;
         value.is_approval_request = response.kind == ResponseKind::approval_request;
+        value.is_retry_notice = response.kind == ResponseKind::retry_notice;
         value.text = std::string(response.text.c_str(), response.text.size());
         deliver([this, value] {
             if (callbacks->on_response) {

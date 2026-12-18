@@ -128,8 +128,10 @@ bool TaskStack::apply_route(const TaskRouteDecision& decision,
     if (decision.action == TaskRouteAction::continue_active) {
         if (has_active_task()) {
             const std::size_t index = find(active_[0].snapshot.id);
+            const std::uint64_t previous = active_[index].snapshot.updated_at_ms;
             active_[index].snapshot.updated_at_ms = event.timestamp_ms;
             if (!store_.save(active_[index].snapshot)) {
+                active_[index].snapshot.updated_at_ms = previous;
                 return false;
             }
             bound_task = active_[index].snapshot.id;
@@ -149,6 +151,22 @@ bool TaskStack::apply_route(const TaskRouteDecision& decision,
     }
 
     if (decision.action == TaskRouteAction::new_task) {
+        // Refuse before writing anything when every active slot is held by a
+        // task with a live turn: the new task could not be activated.
+        std::size_t kept_active = 0;
+        for (std::size_t i = 0; i < active_count_; ++i) {
+            if (is_live(active_[i].snapshot.id, live_tasks, live_count)) {
+                ++kept_active;
+            }
+        }
+        if (kept_active >= active_.size()) {
+            return false;
+        }
+        std::array<TaskSnapshot, kMaxActiveTasks> backup{};
+        const std::size_t backup_count = active_count_;
+        for (std::size_t i = 0; i < backup_count; ++i) {
+            backup[i] = active_[i].snapshot;
+        }
         TaskSnapshot created;
         if (!create_task(decision, event, created)) {
             return false;
@@ -162,10 +180,16 @@ bool TaskStack::apply_route(const TaskRouteDecision& decision,
         for (std::size_t i = 0; i < live_count && kept_count < kMaxActiveTasks + 1; ++i) {
             kept[kept_count++] = live_tasks[i];
         }
-        if (!suspend_others(kept, kept_count, event.timestamp_ms)) {
-            return false;
-        }
-        if (!activate(created)) {
+        if (!suspend_others(kept, kept_count, event.timestamp_ms) ||
+            !activate(created)) {
+            // Roll back the switch: restore the snapshots that were suspended
+            // and drop the task that was already persisted as active.
+            for (std::size_t i = 0; i < backup_count; ++i) {
+                store_.save(backup[i]);
+                active_[i].snapshot = backup[i];
+            }
+            active_count_ = backup_count;
+            store_.erase(created.id);
             return false;
         }
         bound_task = created.id;
@@ -177,8 +201,31 @@ bool TaskStack::apply_route(const TaskRouteDecision& decision,
             return false;
         }
         TaskSnapshot restored;
-        if (!load(decision.task_id, restored)) {
+        if (!load(decision.task_id, restored) ||
+            restored.status == TaskStatus::completed) {
             return false;
+        }
+        const TaskSnapshot original = restored;
+        // Refuse before writing anything when the active set is full of live
+        // tasks and the target is not already among them.
+        std::size_t kept_active = 0;
+        bool already_active = false;
+        for (std::size_t i = 0; i < active_count_; ++i) {
+            const TaskId id = active_[i].snapshot.id;
+            if (id == restored.id) {
+                already_active = true;
+                ++kept_active;
+            } else if (is_live(id, live_tasks, live_count)) {
+                ++kept_active;
+            }
+        }
+        if (!already_active && kept_active >= active_.size()) {
+            return false;
+        }
+        std::array<TaskSnapshot, kMaxActiveTasks> backup{};
+        const std::size_t backup_count = active_count_;
+        for (std::size_t i = 0; i < backup_count; ++i) {
+            backup[i] = active_[i].snapshot;
         }
         restored.status = TaskStatus::active;
         restored.updated_at_ms = event.timestamp_ms;
@@ -191,10 +238,16 @@ bool TaskStack::apply_route(const TaskRouteDecision& decision,
         for (std::size_t i = 0; i < live_count && kept_count < kMaxActiveTasks + 1; ++i) {
             kept[kept_count++] = live_tasks[i];
         }
-        if (!suspend_others(kept, kept_count, event.timestamp_ms)) {
-            return false;
-        }
-        if (!activate(restored)) {
+        if (!suspend_others(kept, kept_count, event.timestamp_ms) ||
+            !activate(restored)) {
+            // Roll back: put the target back to its previous snapshot and
+            // restore the active tasks suspended by the failed switch.
+            store_.save(original);
+            for (std::size_t i = 0; i < backup_count; ++i) {
+                store_.save(backup[i]);
+                active_[i].snapshot = backup[i];
+            }
+            active_count_ = backup_count;
             return false;
         }
         bound_task = restored.id;
@@ -227,6 +280,10 @@ bool TaskStack::restore(TaskId id) noexcept {
     }
     restored.status = TaskStatus::active;
     if (!store_.save(restored)) {
+        if (found && active_snapshot.id != id) {
+            active_snapshot.status = TaskStatus::active;
+            store_.save(active_snapshot);
+        }
         return false;
     }
     active_count_ = 0;

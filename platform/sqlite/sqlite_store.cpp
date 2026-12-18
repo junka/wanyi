@@ -175,6 +175,31 @@ CREATE TABLE compactions (
 CREATE INDEX compactions_by_task ON compactions(task_id, id);
 )sql";
 
+// v5: concurrent turns may keep several tasks active (TaskStack's active set),
+// so the single-active partial unique index from v1 would reject the second
+// active snapshot. Replace it with a plain status index.
+constexpr const char* kSchemaV5 = R"sql(
+DROP INDEX tasks_one_active;
+CREATE INDEX tasks_by_status_active ON tasks(status);
+)sql";
+
+// v6: cross-session user memory (ITaskMemory::recall_user_facts): durable
+// facts promoted from tasks (user_facts, unique by text) and the consolidated
+// profile written by idle-curation (user_profile, one row).
+constexpr const char* kSchemaV6 = R"sql(
+CREATE TABLE user_facts (
+  seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  text    TEXT    NOT NULL UNIQUE,
+  at_ms   INTEGER NOT NULL
+);
+CREATE INDEX user_facts_by_task ON user_facts(task_id);
+CREATE TABLE user_profile (
+  id   INTEGER PRIMARY KEY CHECK (id = 1),
+  text TEXT    NOT NULL
+);
+)sql";
+
 // UUIDv7: 48-bit Unix milliseconds, version 7, then random bits from SQLite's
 // OS-seeded PRNG. Time-ordered across rows; collisions are negligible.
 void uuid7_function(sqlite3_context* context, int, sqlite3_value**) {
@@ -293,6 +318,21 @@ constexpr const char* kDeviceId = "SELECT value FROM identity WHERE key = 'devic
 constexpr const char* kEraseArchive = "DELETE FROM archive WHERE task_id = ?1";
 constexpr const char* kClearCompacted =
     "UPDATE tasks SET compacted_recent = NULL WHERE id = ?1";
+constexpr const char* kSelectUserProfile = "SELECT text FROM user_profile WHERE id = 1";
+constexpr const char* kUpsertUserProfile =
+    "INSERT INTO user_profile(id, text) VALUES (1, ?1) "
+    "ON CONFLICT(id) DO UPDATE SET text = excluded.text";
+constexpr const char* kDeleteUserProfile = "DELETE FROM user_profile";
+constexpr const char* kSelectUserFacts = "SELECT text FROM user_facts ORDER BY seq";
+constexpr const char* kCountUserFacts = "SELECT COUNT(*) FROM user_facts WHERE ?1 >= 0";
+constexpr const char* kPromoteUserFact =
+    "INSERT OR IGNORE INTO user_facts(task_id, text, at_ms) VALUES (?1, ?2, ?3)";
+constexpr const char* kDeleteUserFact =
+    "DELETE FROM user_facts WHERE task_id = ?1 AND text = ?2";
+constexpr const char* kFactText = "SELECT text FROM memory WHERE seq = ?1";
+constexpr const char* kDeleteTaskUserFacts = "DELETE FROM user_facts WHERE task_id = ?1";
+constexpr const char* kPruneProfileFacts =
+    "DELETE FROM user_facts WHERE instr(?1, text) > 0";
 
 }  // namespace
 
@@ -509,6 +549,22 @@ bool SqliteAgentStore::migrate(int target_version) noexcept {
             return false;
         }
         version = 4;
+    }
+    if (version < 5 && target_version >= 5) {
+        Transaction txn(*this);
+        if (!txn.began() || !exec(kSchemaV5) || !exec("PRAGMA user_version = 5") ||
+            !txn.commit()) {
+            return false;
+        }
+        version = 5;
+    }
+    if (version < 6 && target_version >= 6) {
+        Transaction txn(*this);
+        if (!txn.began() || !exec(kSchemaV6) || !exec("PRAGMA user_version = 6") ||
+            !txn.commit()) {
+            return false;
+        }
+        version = 6;
     }
     return true;
 }
@@ -1039,7 +1095,8 @@ bool SqliteAgentStore::erase_task(TaskId task_id) noexcept {
     if (sqlite3_step(tombstone) != SQLITE_DONE) {
         return fail("tombstone records");
     }
-    for (const char* sql : {kEraseArchive, kEraseMemory, kEraseCompactions, kClearCompacted}) {
+    for (const char* sql : {kEraseArchive, kEraseMemory, kEraseCompactions, kClearCompacted,
+                             kDeleteTaskUserFacts}) {
         sqlite3_stmt* stmt = prepare(sql);
         if (stmt == nullptr) {
             return false;
@@ -1095,6 +1152,22 @@ FactInvalidation SqliteAgentStore::invalidate_fact(TaskId task_id,
     if (!exact && containing > 1) {
         return FactInvalidation::ambiguous;
     }
+    // Remember the text before the row leaves protected recall.
+    std::string fact_text;
+    {
+        sqlite3_stmt* text_stmt = prepare(kFactText);
+        if (text_stmt == nullptr) {
+            return FactInvalidation::failed;
+        }
+        sqlite3_bind_int64(text_stmt, 1, chosen);
+        if (sqlite3_step(text_stmt) == SQLITE_ROW) {
+            const auto* raw = reinterpret_cast<const char*>(sqlite3_column_text(text_stmt, 0));
+            if (raw != nullptr) {
+                fact_text.assign(raw, static_cast<std::size_t>(sqlite3_column_bytes(text_stmt, 0)));
+            }
+        }
+        reset_all();
+    }
     // Archive first: it finds its copy through the memory row's uuid.
     for (const char* sql : {kInvalidateArchive, kInvalidateMemory}) {
         sqlite3_stmt* stmt = prepare(sql);
@@ -1108,7 +1181,185 @@ FactInvalidation SqliteAgentStore::invalidate_fact(TaskId task_id,
             return FactInvalidation::failed;
         }
     }
+    // An invalidated fact leaves the cross-session profile too.
+    {
+        sqlite3_stmt* del = prepare(kDeleteUserFact);
+        if (del == nullptr) {
+            return FactInvalidation::failed;
+        }
+        sqlite3_bind_int64(del, 1, task_id);
+        sqlite3_bind_text(del, 2, fact_text.c_str(), static_cast<int>(fact_text.size()),
+                          SQLITE_STATIC);
+        if (sqlite3_step(del) != SQLITE_DONE) {
+            fail("drop user fact");
+            return FactInvalidation::failed;
+        }
+    }
     return txn.commit() ? FactInvalidation::invalidated : FactInvalidation::failed;
+}
+
+bool SqliteAgentStore::recall_user_facts(MemoryText& user_facts, bool& truncated) noexcept {
+    ResetGuard reset(*this);
+    truncated = false;
+    user_facts.clear();
+    if (db_ == nullptr) {
+        return false;
+    }
+    sqlite3_stmt* profile = prepare(kSelectUserProfile);
+    if (profile == nullptr) {
+        return false;
+    }
+    if (sqlite3_step(profile) == SQLITE_ROW) {
+        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(profile, 0));
+        const int size = sqlite3_column_bytes(profile, 0);
+        if (text != nullptr && !user_facts.append(text, static_cast<std::size_t>(size))) {
+            truncated = true;
+        }
+    }
+    reset_all();
+    sqlite3_stmt* facts = prepare(kSelectUserFacts);
+    if (facts == nullptr) {
+        return false;
+    }
+    while (sqlite3_step(facts) == SQLITE_ROW) {
+        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(facts, 0));
+        const int size = sqlite3_column_bytes(facts, 0);
+        MemoryText line;
+        if (text != nullptr) {
+            if (!line.append("user: ") || !line.append(text, static_cast<std::size_t>(size)) ||
+                !line.append("\n")) {
+                truncated = true;
+                break;
+            }
+        }
+        // The consolidated profile already mentions this fact.
+        if (!user_facts.empty() &&
+            user_facts.contains(text != nullptr ? text : "", static_cast<std::size_t>(size))) {
+            continue;
+        }
+        if (!user_facts.append(line.c_str(), line.size())) {
+            truncated = true;
+            break;
+        }
+    }
+    return true;
+}
+
+bool SqliteAgentStore::replace_user_facts(const MemoryText& user_facts) noexcept {
+    if (db_ == nullptr) {
+        return false;
+    }
+    Transaction txn(*this);
+    if (!txn.began()) {
+        return false;
+    }
+    sqlite3_stmt* stmt = prepare(kUpsertUserProfile);
+    if (stmt == nullptr) {
+        return false;
+    }
+    if (user_facts.empty()) {
+        stmt = prepare(kDeleteUserProfile);
+        if (stmt == nullptr || sqlite3_step(stmt) != SQLITE_DONE) {
+            return fail("clear user profile");
+        }
+    } else {
+        if (stmt == nullptr) {
+            return false;
+        }
+        sqlite3_bind_text(stmt, 1, user_facts.c_str(), static_cast<int>(user_facts.size()),
+                          SQLITE_STATIC);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            return fail("store user profile");
+        }
+        stmt = prepare(kPruneProfileFacts);
+        if (stmt == nullptr) {
+            return false;
+        }
+        sqlite3_bind_text(stmt, 1, user_facts.c_str(), static_cast<int>(user_facts.size()),
+                          SQLITE_STATIC);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            return fail("fold user facts");
+        }
+    }
+    return txn.commit();
+}
+
+bool SqliteAgentStore::promote_user_fact(TaskId task_id,
+                                         const Text& match,
+                                         std::uint64_t at_ms) noexcept {
+    if (db_ == nullptr || match.empty()) {
+        return false;
+    }
+    Transaction txn(*this);
+    bool exists = false;
+    if (!txn.began() || !task_exists(task_id, exists) || !exists) {
+        return false;
+    }
+    sqlite3_stmt* candidates = prepare(kFactCandidates);
+    if (candidates == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(candidates, 1, task_id);
+    sqlite3_bind_text(candidates, 2, match.c_str(), static_cast<int>(match.size()),
+                      SQLITE_STATIC);
+    std::int64_t chosen = 0;
+    std::size_t containing = 0;
+    bool exact = false;
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(candidates)) == SQLITE_ROW) {
+        if (sqlite3_column_int(candidates, 1) != 0) {
+            chosen = sqlite3_column_int64(candidates, 0);
+            exact = true;
+            break;
+        }
+        chosen = sqlite3_column_int64(candidates, 0);
+        ++containing;
+    }
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        fail("find fact to promote");
+        return false;
+    }
+    if (!exact && containing != 1) {
+        return false;
+    }
+    std::string fact_text;
+    {
+        sqlite3_stmt* text_stmt = prepare(kFactText);
+        if (text_stmt == nullptr) {
+            return false;
+        }
+        sqlite3_bind_int64(text_stmt, 1, chosen);
+        if (sqlite3_step(text_stmt) == SQLITE_ROW) {
+            const auto* raw = reinterpret_cast<const char*>(sqlite3_column_text(text_stmt, 0));
+            if (raw != nullptr) {
+                fact_text.assign(raw, static_cast<std::size_t>(sqlite3_column_bytes(text_stmt, 0)));
+            }
+        }
+        reset_all();
+    }
+    if (fact_text.empty()) {
+        return false;
+    }
+    sqlite3_stmt* insert = prepare(kPromoteUserFact);
+    if (insert == nullptr) {
+        return false;
+    }
+    sqlite3_bind_int64(insert, 1, task_id);
+    sqlite3_bind_text(insert, 2, fact_text.c_str(), static_cast<int>(fact_text.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_int64(insert, 3, as_int64(at_ms));
+    if (sqlite3_step(insert) != SQLITE_DONE) {
+        return fail("promote user fact");
+    }
+    return txn.commit();
+}
+
+std::size_t SqliteAgentStore::user_fact_count() noexcept {
+    ResetGuard reset(*this);
+    std::int64_t value = 0;
+    return db_ != nullptr && count(kCountUserFacts, 0, value)
+               ? static_cast<std::size_t>(value)
+               : 0;
 }
 
 std::size_t SqliteAgentStore::archive_size(TaskId task_id) noexcept {
