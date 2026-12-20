@@ -181,3 +181,65 @@ ViT 是一张图开销的大头。按计算量估，InternViT-300M 处理 1025 �
 
 - **提高模型选动作的准确率**：用眼镜实拍画面和动作标签给 1B 做 LoRA 微调。高通运行时能不能加载 LoRA 适配器待确认。在此之前，模型的建议动作只能作提示。
 - **关键词分类比较粗**：例如用户说“付款码在哪”也会被当成扫码。上线前应由路由模型或应用显式指定任务。
+
+## 8. 能力边界（`vision_policy.hpp`）
+
+SoC 小模型的任务边界是一张显式策略表，不是分散在各处的关键词判断。`sim/glasses/vision_policy.hpp` 是唯一的决策点，`SimLocalLlm`（模拟桩）、`TieredInferenceEngine`（真实模型分层）和云端/本地的带图门控都查它。
+
+输入是 `plan_vlm` 给出的任务计划（`VlmTask`）和请求形状（事件文本、字节数、是否有工具步骤），输出三档：
+
+| 档 | 包含 | 行为 |
+| --- | --- | --- |
+| `local_only` | `describe`、`road`、`classify_domain`、`classify_kind` | 小模型做；失败如实说明，不升级（同一帧换个模型不会更好） |
+| `local_first` | 短 `ask`（场景提问、问候）、短 `translate`（OCR ≤ 90 字节） | 本地先做，模型拒绝或不可用时升级到手机/云端 |
+| `remote_only` | `motion`（实测 1B 答“看不清”）、问题文本 > 90 字节、带工具步骤的续接、知识类问题（解释/总结/计划/天气/日程等） | 永不进本地；直接交给手机/云端，按 `prefer_phone` 排序 |
+
+边界依据（全部来自前文的实测，不是拍脑袋）：
+
+- **上下文**：1B 模型看到“近期对话”会照抄上一轮，所以不带记忆、不带工具、上下文 ≤ 2k（[soc-llm.md](soc-llm.md) 7.5–7.6）；带工具步骤（`request.steps.count > 0`）的请求一定不是本地层发起的，续接留在原层。
+- **长度**：问题或 OCR 文本超过 90 字节，按 20 tok/s 生成速度与 2k 上下文都超出短答范围。
+- **任务种类**：开放式解释、计划、长翻译不是 1B 的能力；`motion` 在实测里失败；动作选择（危险、收款码、链接）由确定性规则决定，VLM 只在分类表给的封闭选项里选（[scene-taxonomy.md](scene-taxonomy.md)）。
+
+同一张表也决定**是否带图**（`vision_shows_frame`）：固定视觉任务（`describe`/`road`/`translate`/`motion`/分类）和关于画面的提问（`ask` 且不是问候/知识类问题）带当前帧；问候和知识类问题不带图，不为此多付一次图像费用。本地真实模型（`vlm_frames`，`event_visual_`）、SoC 直连云端（`app/glasses_sim.cpp` 的 `image_lookup`）和手机路径（`SocNode::event_image` + `infer` 的可选 `image`）用同一个门控；普通视觉提问（如“前面有人吗”）在本地下带图、在云端也带图、经手机也带图，不再出现“本地带图、远端不带图”的裂缝。手机路径的单帧规格与本地/云端一致：448×448 JPEG q85，base64，上限 192 KiB；`motion` 的两帧不随链路发。
+
+应用（`SocContext`）按任务查询能力，而不是按“有没有模型”：
+
+```cpp
+virtual VisionSide vision_side(VlmTask task) const;  // local / phone / cloud / none
+virtual bool can_see_locally(VlmTask task) const;    // vision_side(task) == local
+virtual bool can_see_in_cloud(VlmTask task) const;   // vision_side(task) == cloud
+```
+
+`vision_side_for` 是唯一那张表：`ask` 返回 `none`（取决于文本，交给路由器）；否则有本地模型且策略不要求 `remote_only` → `local`；再按 `prefer_phone` 在可达远端里选：`prefer_phone` 时手机优先、直连云端兜底，否则直连云端优先、手机兜底；都不可达 → `none`。`SocNode::vision_side` 传入本地模型、`phone_connected()`、云端可用性和 `config_.prefer_phone`。
+
+`RoadWatcher` 用 `VlmTask::road` 的结果分别指定 `Escalation::local` / `phone` / `cloud`，`none` 时记录“没有可看路的模型”；`LookAround` 的分类细化用 `VlmTask::classify_domain`；翻译在 `can_see_locally(VlmTask::translate)` 且 OCR ≤ 90 字节时走本地任务，否则正文交给 Agent（由策略决定本地/手机/云端）。进程模式应用（`app_process` / `app_client`）通过 `vision_side` / `can_see_locally` / `can_see_in_cloud` op 查询，受 `agent.ask` 授权约束。
+
+### 8.1 决策记录
+
+每次路由（`tiered_inference.cpp`）留下一条 `TierDecision`：答的层级、原因（`TierReason`）、任务（`VlmTask`）、策略档（`VisionTier`）、首选远端、是否降级（首选项不可达）、是否真实本地模型。日志行和测试、评估脚本都读它：
+
+```
+事件 1 交给 SoC 中模型（策略 local_first（ask）：local_available，真实模型）
+事件 2 交给 手机 Agent（策略 remote_only（motion）：policy_remote_only）
+事件 3 交给 云端大模型（策略 local_first（ask）：local_declined）
+事件 4 交给 无可用后端（离线回复）（策略 remote_only（ask）：no_backend）
+```
+
+原因取值：`local_available`（自动，策略允许本地且模型能答）、`local_pinned`（应用指定本地）、`policy_remote_only`（策略禁止本地）、`local_declined`（自动，本地模型拒绝，远端接管）、`phone_pinned` / `cloud_pinned`（应用指定；指定的远端不可达而另一个远端在时降级到另一个，标 `fallback`）、`pinned_absent_local`（指定的远端不在，本地兜底）、`continuation`（工具步骤续接留在原层，不重复计数）、`no_backend`（都不可达，给出离线回复）、`submit_failed`（选中的远端及其兜底远端都拒绝提交，离线回复）。`fallback` 为真时日志追加“首选不可达”。
+
+### 8.2 评估基线与路径契约
+
+策略表之上的评估分两层，作为后续任何改动（加帧、换模型、调阈值）的回归基线：
+
+**路径契约**（`tests/glasses_sim_tests.cpp`，纯本地、无网络）：真实本地引擎下场景提问带一帧（`VlmCost` 的 `vit_runs`、日志“图 1 张”）而问候不带帧；云端门控对场景提问为真、对知识问题为假；委托请求带 `device_context`（`glasses scene:` / `glasses motion:` / `glasses ambient:`）和模型可调用工具（不含 `user_only`），`PhoneContextEngine` 按场景追加手机传感器块；工具续接带回工具步骤且留在原层、只计一次；路由矩阵覆盖策略 × 指定 × 可达性（含 `pinned_absent_local`、离线、`submit_failed`）；路由日志行格式固定。
+
+**同帧对照**：`sim/tools/eval_vision_tiers.py` 用同一份 `vision_tiers` 会话（`make_session.sh … vision_tiers`：场景提问、问候、运动提问、知识问题、外文标识五种事件，同一组帧）分别跑本地 VLM、仿真手机和直连云端，逐事件输出层级、决策文本、本地成本行、耗时和回答（Markdown 表或 `--json`）：
+
+```bash
+sim/tools/make_session.sh /tmp/vision_tiers.tar vision_tiers
+python3 sim/tools/eval_vision_tiers.py --paths phone,cloud        # 手机桩 + 直连云端
+python3 sim/tools/eval_vision_tiers.py --paths local \
+  --llama-server /path/to/llama-server                            # 真实 1B（需 libcurl 构建）
+```
+
+本机基线（InternVL3.5-1B Q4，`vision_tiers` 会话）：本地路径下场景提问“前面有人吗”首字 1.23 s、答“看不清”；问候不带图（`图 0 张`），首字 0.06 s；外文标识走 `translate` 本地任务，首字 1.25 s、答“请勿触碰”；运动与知识问题本地不接（离线时给出离线回复，`no_backend`）。手机/云端路径下问候仍由模拟小模型本地答，其余四问按 `policy_remote_only` / `local_declined` 交给远端；云端对场景提问与外文标识带图，对运动与知识问题不带图；经链路到手机的请求同样在场景提问/外文标识时携帧、问候和知识问题不带帧（仿真手机用桩时不看帧，`--phone-cloud` 或真机云模型才真正看图）。测试：`test_vision_policy`（策略表逐条）、`test_vision_policy_tier`（真实本地引擎 + 手机存在时：`motion` 去手机、短场景提问留本地、带上下文的翻译请求去手机）、`test_contract_*`（含 `test_contract_phone_frame`：委托请求的图片元数据与 SoC 编码的单帧）与 `test_tier_routing_matrix`（上面的路径契约）。

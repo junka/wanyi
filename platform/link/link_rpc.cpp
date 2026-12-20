@@ -78,6 +78,9 @@ void LinkRemote::pump(const std::function<void(const LinkMessage&)>& other) {
         } else if (now > call.deadline_ms) {
             call.done = true;
             call.error = "手机响应超时";
+            // Stop the phone from spending a model slot on a request the SoC
+            // has already given up on.
+            endpoint_.send("{\"type\":\"cancel\",\"id\":" + std::to_string(entry.first) + "}");
         }
     }
 }
@@ -227,8 +230,14 @@ bool LinkInferenceEngine::submit(const InferenceRequest& request, RequestId& id)
     }
     *slot = Slot{};
     if (remote_.connected()) {
+        RequestImageData image;
+        const bool has_image = image_source_ && image_source_(request, image) && image.present();
         std::string body;
-        write_inference_request(body, request);
+        std::string error;
+        if (!write_inference_request(body, request, has_image ? &image : nullptr, &error)) {
+            last_error_ = error.empty() ? "图片过大" : error;
+            return false;
+        }
         if (!remote_.call("infer", body, slot->call)) {
             slot->call = 0;
         }
@@ -285,10 +294,22 @@ void LinkInferenceEngine::cancel(RequestId id) noexcept {
 // --- LinkService -----------------------------------------------------------
 
 LinkService::LinkService(LinkEndpoint& endpoint, ITaskRouter& router, IInferenceEngine& engine,
-                         ErrorText engine_error)
-    : endpoint_(endpoint), router_(router), engine_(engine), engine_error_(std::move(engine_error)) {}
+                         ErrorText engine_error, LinkImageStore* store)
+    : endpoint_(endpoint), router_(router), engine_(engine), engine_error_(std::move(engine_error)),
+      images_(store != nullptr ? *store : owned_images_) {}
 
 LinkService::~LinkService() { reset(); }
+
+std::function<std::vector<claude::ImageInput>(std::uint32_t event_id)>
+link_image_lookup(const LinkImageStore& store) {
+    return [&store](std::uint32_t event_id) -> std::vector<claude::ImageInput> {
+        RequestImageData data;
+        if (!store.get(event_id, data)) return {};
+        const char* name = image_media_type_name(data.media_type);
+        if (name[0] == '\0') return {};
+        return {claude::ImageInput{name, data.base64}};
+    };
+}
 
 void LinkService::reply_error(bool infer, std::uint32_t remote_id, const std::string& error) {
     std::string frame = infer ? "{\"type\":\"infer_result\"" : "{\"type\":\"route_result\"";
@@ -320,6 +341,7 @@ bool LinkService::handle(const LinkMessage& message) {
             } else {
                 router_.cancel(it->second.local_id);
             }
+            if (it->second.has_image) images_.remove(it->second.image_event_id);
             jobs_.erase(it);
         }
         return true;
@@ -340,12 +362,25 @@ bool LinkService::handle(const LinkMessage& message) {
         }
     } else {
         InferenceRequest request;
-        if (body == nullptr || !read_inference_request(*body, request)) {
-            reply_error(true, remote_id, "无效的推理请求");
+        RequestImageData image;
+        std::string read_error;
+        if (body == nullptr || !read_inference_request(*body, request, &image, &read_error)) {
+            reply_error(true, remote_id, read_error.empty() ? "无效的推理请求" : read_error);
             return true;
         }
+        if (image.present()) {
+            // In memory for this job only; the engine's image lookup reads it
+            // by the glasses event id during submit and every tool step.
+            images_.put(request.event.id, image);
+            job.has_image = true;
+            job.image_event_id = request.event.id;
+        }
         if (!engine_.submit(request, job.local_id)) {
-            const std::string detail = engine_error_ ? engine_error_() : std::string();
+            if (job.has_image) images_.remove(job.image_event_id);
+            const char* engine_detail = engine_.failure_detail();
+            const std::string detail = engine_detail != nullptr && engine_detail[0] != '\0'
+                                           ? std::string(engine_detail)
+                                           : (engine_error_ ? engine_error_() : std::string());
             reply_error(true, remote_id,
                         detail.empty() ? "手机模型不可用" : "手机模型不可用：" + detail);
             return true;
@@ -373,10 +408,14 @@ void LinkService::poll() {
                 frame += '}';
                 endpoint_.send(frame);
             } else {
-                const std::string detail = engine_error_ ? engine_error_() : std::string();
+                const char* engine_detail = engine_.failure_detail();
+                const std::string detail = engine_detail != nullptr && engine_detail[0] != '\0'
+                                               ? std::string(engine_detail)
+                                               : (engine_error_ ? engine_error_() : std::string());
                 reply_error(true, job.remote_id,
                             detail.empty() ? "手机推理失败" : "手机推理失败：" + detail);
             }
+            if (job.has_image) images_.remove(job.image_event_id);
         } else {
             TaskRouteDecision decision;
             const PollStatus status = router_.poll(job.local_id, decision);
@@ -407,6 +446,7 @@ void LinkService::reset() {
         }
     }
     jobs_.clear();
+    images_.clear();
 }
 
 // --- Notifications ---------------------------------------------------------

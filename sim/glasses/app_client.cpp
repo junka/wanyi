@@ -72,6 +72,9 @@ public:
     std::string claim_utterance() override { return ask_text("claim_utterance"); }
     std::string take_utterance() override { return ask_text("claim_utterance"); }
     bool phone_connected() const override { return ask_bool("phone_connected"); }
+    bool can_see_locally(VlmTask task) const override { return ask_vision("can_see_locally", task); }
+    bool can_see_in_cloud(VlmTask task) const override { return ask_vision("can_see_in_cloud", task); }
+    VisionSide vision_side(VlmTask task) const override { return ask_vision_side(task); }
     void log(const std::string& text) override { oneway("log", text); }
     bool hand_off(const std::string& kind, const std::string& payload) override;
     void show_card(HudLayer layer, HudCard card) override;
@@ -90,6 +93,8 @@ private:
     mutable CallStatus status_ = CallStatus::ok;
     std::string ask_text(const char* op) const;
     bool ask_bool(const char* op) const;
+    bool ask_vision(const char* op, VlmTask task) const;
+    VisionSide ask_vision_side(VlmTask task) const;
     // Sends a call and waits for its reply. Returns false when the channel is
     // gone (the host is shutting the app down).
     bool call(const std::string& json, appipc::Message& reply) const;
@@ -148,6 +153,35 @@ bool ClientContext::ask_bool(const char* op) const {
     json += '}';
     appipc::Message reply;
     return call(json, reply) && reply.boolean("ok", true) && reply.boolean("value", false);
+}
+
+bool ClientContext::ask_vision(const char* op, VlmTask task) const {
+    std::string json = "{\"seq\":0";
+    appipc::append_member(json, "op", op);
+    appipc::append_number(json, "task", static_cast<double>(static_cast<int>(task)));
+    json += '}';
+    appipc::Message reply;
+    if (!call(json, reply)) return false;
+    const bool ok = reply.boolean("ok", true);
+    if (!ok) {
+        const CallStatus status = reply.text("error") == "denied" ? CallStatus::denied : CallStatus::failed;
+        status_ = status;
+        return false;
+    }
+    status_ = CallStatus::ok;
+    return reply.boolean("value", false);
+}
+
+VisionSide ClientContext::ask_vision_side(VlmTask task) const {
+    std::string json = "{\"seq\":0";
+    appipc::append_member(json, "op", "vision_side");
+    appipc::append_number(json, "task", static_cast<double>(static_cast<int>(task)));
+    json += '}';
+    appipc::Message reply;
+    if (!call(json, reply) || !reply.boolean("ok", true)) return VisionSide::none;
+    const int side = static_cast<int>(reply.number("value", 0));
+    if (side < 0 || side > static_cast<int>(VisionSide::cloud)) return VisionSide::none;
+    return static_cast<VisionSide>(side);
 }
 
 std::uint32_t ClientContext::ask(const std::string& text, Escalation where) {

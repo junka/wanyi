@@ -33,6 +33,10 @@
 #include <memory>
 #include <vector>
 
+namespace agent::link {
+struct RequestImageData;
+}
+
 namespace agent::glasses {
 
 enum class SocPower : std::uint8_t { off, booting, active, sleeping };
@@ -187,10 +191,16 @@ public:
     // The frame the SoC saw when the agent was asked about an event (the
     // image a vision-language model gets); null when none.
     FramePtr frame_for_event(std::uint32_t event_id) const;
-    // Whether a request asked about what the wearer sees (its text carries a
-    // visual tag: [场景], [道路], [翻译], [分类]). Only those are shown the
-    // frame by a model asked directly, so a text-only request is not billed
-    // for an image.
+    // The frame as it is sent to a remote model: one 448x448 JPEG at q85,
+    // base64, when the vision policy says the event is about what the wearer
+    // sees and a frame was recorded (docs/soc-prompts.md section 8). False
+    // otherwise. The bytes live in the caller's RequestImageData (never in
+    // the core's InferenceRequest).
+    bool event_image(std::uint32_t event_id, link::RequestImageData& out) const;
+    // Whether a request is about what the wearer sees (sim/glasses/vision_policy.hpp:
+    // the visual tasks and questions about the scene). Only those are shown
+    // the frame by a model asked directly, so a text-only request is not
+    // billed for an image.
     bool visual_event(std::uint32_t event_id) const;
     // The frames the vision-language model gets for an event, oldest first:
     // the frame when asked, preceded for the motion task by the frame about
@@ -247,6 +257,9 @@ private:
     std::string claim_utterance() override;
     bool phone_connected() const override;
     void log(const std::string& text) override;
+    bool can_see_locally(VlmTask task) const override;
+    bool can_see_in_cloud(VlmTask task) const override;
+    VisionSide vision_side(VlmTask task) const override;
     bool local_vision_model() const override { return backends_.local_model != nullptr; }
     bool cloud_vision_model() const override {
         return backends_.cloud != nullptr && (!backends_.cloud_up || backends_.cloud_up());
@@ -323,10 +336,11 @@ private:
         FramePtr before;  // about vlm_watch_period_ms earlier
     };
     void record_event_frames(std::uint32_t event_id);
+    void note_visual(std::uint32_t event_id, const char* text);
     std::map<std::uint32_t, EventFrames> event_frames_;
     std::map<std::uint32_t, VlmTask> event_tasks_;
-    // Events whose request is about what the wearer sees (the VLM tasks that
-    // take a frame); a text-only request is not shown one.
+    // Events whose request is about what the wearer sees (vision_policy.hpp);
+    // a text-only request is not shown a frame.
     std::map<std::uint32_t, bool> event_visual_;
     std::deque<FramePtr> history_;  // the last ~2 s of SoC frames
     // The frame questions refer to while an app reacts to a scene or a reply:

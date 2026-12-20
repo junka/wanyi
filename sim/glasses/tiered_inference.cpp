@@ -1,8 +1,43 @@
 #include "tiered_inference.hpp"
 
+#include "vision_policy.hpp"
+
 #include <algorithm>
 
 namespace agent::glasses {
+
+const char* tier_reason_name(TierReason reason) noexcept {
+    switch (reason) {
+        case TierReason::unknown: return "unknown";
+        case TierReason::continuation: return "continuation";
+        case TierReason::local_pinned: return "local_pinned";
+        case TierReason::local_available: return "local_available";
+        case TierReason::policy_remote_only: return "policy_remote_only";
+        case TierReason::local_declined: return "local_declined";
+        case TierReason::phone_pinned: return "phone_pinned";
+        case TierReason::cloud_pinned: return "cloud_pinned";
+        case TierReason::pinned_absent_local: return "pinned_absent_local";
+        case TierReason::no_backend: return "no_backend";
+        case TierReason::submit_failed: return "submit_failed";
+    }
+    return "?";
+}
+
+std::string tier_decision_text(const TierDecision& decision) {
+    std::string text = "策略 ";
+    text += vision_tier_name(decision.policy);
+    text += "（";
+    text += vlm_task_name(decision.task);
+    text += "）：";
+    text += tier_reason_name(decision.reason);
+    if (decision.fallback) {
+        text += "，首选不可达";
+    }
+    if (decision.local_engine) {
+        text += "，真实模型";
+    }
+    return text;
+}
 
 TieredInferenceEngine::Slot* TieredInferenceEngine::free_slot() noexcept {
     for (Slot& slot : slots_) {
@@ -36,20 +71,27 @@ bool TieredInferenceEngine::available(Escalation tier) const {
     return true;
 }
 
-void TieredInferenceEngine::note(std::uint32_t event_id, Escalation tier) {
-    tiers_[event_id] = tier;
+void TieredInferenceEngine::note(std::uint32_t event_id, const TierDecision& decision, bool counted) {
+    tiers_[event_id] = decision;
     while (tiers_.size() > 64) {
         tiers_.erase(tiers_.begin());
     }
-    ++counts_[static_cast<int>(tier)];
+    if (counted) {
+        ++counts_[static_cast<int>(decision.tier)];
+    }
     if (note_) {
-        note_(event_id, tier);
+        note_(event_id, decision);
     }
 }
 
 Escalation TieredInferenceEngine::tier_of(std::uint32_t event_id) const {
     auto it = tiers_.find(event_id);
-    return it == tiers_.end() ? Escalation::automatic : it->second;
+    return it == tiers_.end() ? Escalation::automatic : it->second.tier;
+}
+
+TierDecision TieredInferenceEngine::tier_decision(std::uint32_t event_id) const {
+    auto it = tiers_.find(event_id);
+    return it == tiers_.end() ? TierDecision{} : it->second;
 }
 
 std::uint32_t estimate_tokens(const char* text) noexcept {
@@ -72,9 +114,12 @@ std::uint32_t estimate_tokens(const char* text) noexcept {
 
 bool TieredInferenceEngine::waiting_on_host() const {
     for (const Slot& slot : slots_) {
-        if (slot.active && slot.kind == Kind::local_engine && !slot.have_result) {
-            return true;
-        }
+        if (!slot.active) continue;
+        if (slot.kind == Kind::local_engine && !slot.have_result) return true;
+        // A delegated request runs on the phone link or over HTTP, outside the
+        // virtual clock; a fast replay holds time until it answers, so the run
+        // does not finish with the reply still in flight.
+        if (slot.kind == Kind::delegated) return true;
     }
     return false;
 }
@@ -98,31 +143,70 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
     const std::uint32_t event_id = request.event.id;
     const Escalation hint = hints_ ? hints_(event_id) : Escalation::automatic;
 
+    // The small model's capacity is the policy table (vision_policy.hpp):
+    // remote_only tasks never go local, even when the caller pinned local.
+    const VlmPlan plan = plan_vlm(request.event.text.c_str());
+    const VisionTier capacity = vision_tier(plan, request);
+    const bool local_capable =
+        local_engine_ != nullptr ? !local_.declines(request) : local_.can_answer(request);
+    TierDecision decision;
+    decision.task = plan.task;
+    decision.policy = capacity;
     Escalation tier = Escalation::automatic;
+    TierReason reason = TierReason::unknown;
+    Escalation preferred = Escalation::automatic;
+    bool fallback = false;
     if (request.steps.count > 0) {
         // Tool steps continue on the tier that made the call.
         tier = tier_of(event_id);
-    } else if (hint == Escalation::local ||
-               (hint == Escalation::automatic &&
-                (local_engine_ != nullptr ? !local_.declines(request) : local_.can_answer(request)))) {
+        reason = TierReason::continuation;
+    } else if (capacity != VisionTier::remote_only &&
+               (hint == Escalation::local || (hint == Escalation::automatic && local_capable))) {
         tier = Escalation::local;
+        reason = hint == Escalation::local ? TierReason::local_pinned : TierReason::local_available;
     } else {
         Escalation order[2] = {Escalation::phone, Escalation::cloud};
         if (hint == Escalation::cloud || (hint == Escalation::automatic && !prefer_phone_)) {
             order[0] = Escalation::cloud;
             order[1] = Escalation::phone;
         }
+        preferred = order[0];
         for (Escalation candidate : order) {
             if (available(candidate)) {
                 tier = candidate;
                 break;
             }
         }
-        // Pinned to a remote tier that is away: the medium model is better
-        // than nothing when it can answer at all.
-        if (tier == Escalation::automatic && hint != Escalation::automatic &&
-            local_.can_answer(request)) {
-            tier = Escalation::local;
+        if (tier == Escalation::automatic) {
+            // Pinned to a remote tier that is away: the medium model is better
+            // than nothing when it can answer at all.
+            fallback = hint != Escalation::automatic;
+            if (hint != Escalation::automatic && capacity != VisionTier::remote_only &&
+                local_capable) {
+                tier = Escalation::local;
+                reason = TierReason::pinned_absent_local;
+            } else {
+                // No remote tier is reachable and the small one did not take
+                // it: the final tier is the offline reply (policy and task stay
+                // in the decision for the log).
+                reason = TierReason::no_backend;
+            }
+        } else if (hint == Escalation::local) {
+            // Pinned local, refused by the vision policy: a remote tier stands in.
+            reason = TierReason::policy_remote_only;
+            fallback = true;
+        } else if (hint == Escalation::phone) {
+            reason = TierReason::phone_pinned;
+            fallback = tier != Escalation::phone;
+        } else if (hint == Escalation::cloud) {
+            reason = TierReason::cloud_pinned;
+            fallback = tier != Escalation::cloud;
+        } else {
+            // Automatic: why the small model was passed over, and `preferred`
+            // says which remote tier came first.
+            reason = capacity == VisionTier::remote_only ? TierReason::policy_remote_only
+                                                         : TierReason::local_declined;
+            fallback = tier != order[0];
         }
     }
 
@@ -133,8 +217,28 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
             const std::string context = device_context_(event_id);
             delegated.device_context.assign(context.c_str(), std::min(context.size(), delegated.device_context.capacity()));
         }
-        if (engine == nullptr || !engine->submit(delegated, slot->inner)) {
+        if (image_info_) {
+            delegated.image = image_info_(event_id);
+        }
+        bool submitted = engine != nullptr && engine->submit(delegated, slot->inner);
+        if (!submitted) {
+            // The chosen remote side refused the request (for example a frame
+            // over the link budget, or its slots are busy): the other remote
+            // side is the fallback before giving up with the offline reply.
+            const Escalation other =
+                tier == Escalation::phone ? Escalation::cloud : Escalation::phone;
+            IInferenceEngine* alternate = available(other) ? engine_for(other) : nullptr;
+            if (alternate != nullptr && alternate->submit(delegated, slot->inner)) {
+                tier = other;
+                engine = alternate;
+                fallback = true;
+                submitted = true;
+            }
+        }
+        if (!submitted) {
             tier = Escalation::automatic;
+            reason = TierReason::submit_failed;
+            fallback = true;
         } else {
             slot->kind = Kind::delegated;
             slot->engine = engine;
@@ -146,7 +250,6 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
         slot->started = clock_();
         // The task and frames first: the host model's image lookup asks for
         // the same frames while it builds the request.
-        const VlmPlan plan = plan_vlm(request.event.text.c_str());
         std::vector<std::uint32_t> frames;
         if (local_engine_ != nullptr && vlm_frames_) frames = vlm_frames_(event_id, plan.task);
         if (local_engine_ != nullptr && local_engine_->submit(request, slot->inner)) {
@@ -164,10 +267,16 @@ bool TieredInferenceEngine::submit(const InferenceRequest& request, RequestId& i
         }
     } else if (tier == Escalation::automatic) {
         slot->kind = Kind::offline;
+        if (reason == TierReason::unknown) reason = TierReason::no_backend;
     }
-    if (request.steps.count == 0) {
-        note(event_id, tier);
-    }
+    decision.tier = tier;
+    decision.reason = reason;
+    decision.preferred = preferred;
+    decision.fallback = fallback;
+    decision.local_engine = slot->kind == Kind::local_engine;
+    // A continuation updates the trace (why the tier stayed) but is not a
+    // new answer: the tier counts only the first request of the turn.
+    note(event_id, decision, request.steps.count == 0);
     next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
     slot->id = next_id_;
     slot->active = true;

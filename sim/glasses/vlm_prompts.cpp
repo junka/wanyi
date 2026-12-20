@@ -73,6 +73,15 @@ VlmPlan plan_vlm(const char* event_text) {
     return plan;
 }
 
+VlmPlan plan_from_task(VlmTask task) {
+    VlmPlan plan;
+    plan.task = task;
+    plan.template_id = static_cast<std::uint32_t>(task);
+    plan.template_tokens = vlm_template(task).tokens;
+    plan.after = vlm_template(task).text;
+    return plan;
+}
+
 VlmPlan plan_text(const char* event_text) {
     VlmPlan plan;
     const char* text = event_text != nullptr ? event_text : "";
@@ -107,6 +116,7 @@ VlmPlan plan_text(const char* event_text) {
         if (*rest != '\0') {
             plan.after += std::string("\n问题：") + rest;
             plan.question_tokens = kQuestionPrefixTokens + estimate_tokens(rest);
+            plan.input_bytes = static_cast<std::uint32_t>(std::strlen(rest));
         }
         return plan;
     }
@@ -117,6 +127,7 @@ VlmPlan plan_text(const char* event_text) {
         if (*ocr != '\0') {
             plan.after += std::string("\n识别到的文字：") + ocr;
             plan.question_tokens = kOcrPrefixTokens + estimate_tokens(ocr);
+            plan.input_bytes = static_cast<std::uint32_t>(std::strlen(ocr));
         }
         return plan;
     }
@@ -131,6 +142,7 @@ VlmPlan plan_text(const char* event_text) {
     if (*text != '\0') {
         plan.after += std::string("\n问题：") + text;
         plan.question_tokens = kQuestionPrefixTokens + estimate_tokens(text);
+        plan.input_bytes = static_cast<std::uint32_t>(std::strlen(text));
     }
     return plan;
 }

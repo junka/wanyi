@@ -23,8 +23,11 @@
 // its cloud engine: the wait for the model happens off the device, and the
 // phone itself only carries the request and answers. The choice is logged and
 // counted like any other.
-// A cloud answer is NOT given the phone's sensor block: the context engine
-// wraps only the local model, so places and coordinates stay on the device.
+// Both tiers pass through PhoneContextEngine when sensors are configured (the
+// cloud tier gets the same scene context and phone tools as the local one;
+// the phone's own tool calls are answered on the phone, glasses tools go back
+// to the glasses). The cloud engine is what places go to when it runs; see
+// docs/phone-context.md section 2.4.
 //
 // Routing (semantic task routing) is answered by the phone's router; the
 // default is the deterministic stub, and a real phone plugs in its own model.
@@ -86,6 +89,8 @@ public:
     bool submit(const InferenceRequest& request, RequestId& id) noexcept;
     PollStatus poll(RequestId id, AgentDecision& decision) noexcept;
     void cancel(RequestId id) noexcept;
+    // The backend's diagnostic for the most recent failed part (never secrets).
+    const char* failure_detail() const noexcept;
 
     void set_lookup(IPhoneLookup* lookup) { lookup_ = lookup; }
     void set_preprocessor(PhonePreprocessor pre) { preprocessor_ = std::move(pre); }
@@ -112,6 +117,7 @@ private:
         std::vector<std::string> answers;
         std::size_t part = 0;
         RequestId inner = 0;  // the engine's id for the current part
+        bool use_cloud = false;  // the current part's tier (preprocessor may change it)
         std::function<std::string(const std::vector<std::string>&)> merge;
         // Routing: the router's id, when routed through a real router.
         bool route = false;
@@ -141,13 +147,15 @@ private:
     bool cloud_only_ = false;
     Note note_;
     std::function<std::string()> engine_error_;
-    std::unique_ptr<PhoneContextEngine> context_engine_;  // created on first use
+    std::unique_ptr<PhoneContextEngine> context_engine_;  // local model, created on first use
+    std::unique_ptr<PhoneContextEngine> cloud_context_;   // cloud model, created on first use
 
     std::array<Job, kSlots> jobs_{};
     RequestId next_id_ = 1;
     std::uint32_t counts_[2] = {0, 0};
     std::uint32_t failed_ = 0;
     std::uint32_t fell_back_ = 0;
+    std::string last_error_;
 };
 
 // ITaskRouter over a PhoneAgent.
@@ -177,6 +185,7 @@ public:
         return agent_.poll(id, decision);
     }
     void cancel(RequestId id) noexcept override { agent_.cancel(id); }
+    const char* failure_detail() const noexcept override { return agent_.failure_detail(); }
 
 private:
     PhoneAgent& agent_;

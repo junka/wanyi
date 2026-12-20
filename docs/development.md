@@ -45,6 +45,8 @@ cmake --build build-core -j
 | `agent_core` | 始终构建 | 平台无关的 Agent 状态机、规则和任务栈 |
 | `agent_linux` | demo 或测试开启时构建 | Linux 验证适配器 |
 | `agent_linux_demo` | `AGENT_BUILD_LINUX_DEMO=ON` | 命令行交互 demo |
+| `agent_device_sim` | demo 或测试开启时 | 设备侧极简仿真库（MCU 规则循环 + SoC 软件循环，IPC 帧传输，[device-sim.md](device-sim.md)） |
+| `wanyi_device_sim` | `AGENT_BUILD_LINUX_DEMO=ON` | 设备侧进程内/双进程联调命令行 |
 | `agent_core_tests` | `AGENT_BUILD_TESTS=ON` | 核心行为测试可执行文件 |
 
 GNU/Clang 下 `agent_core` 启用 `-Wall -Wextra -Wpedantic -Wconversion -Wshadow` 和 `-fno-exceptions`；Linux adapter 启用常用警告。测试当前是一个自定义断言式可执行程序，通过 CTest 注册。

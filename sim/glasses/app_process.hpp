@@ -97,6 +97,9 @@ public:
         std::function<void(SimTime)> keep_awake;
         std::function<std::string(bool claim)> utterance;
         std::function<bool()> phone_connected;
+        std::function<bool(VlmTask)> can_see_locally;
+        std::function<bool(VlmTask)> can_see_in_cloud;
+        std::function<VisionSide(VlmTask)> vision_side;
         std::function<bool(const std::string&, const std::string&)> hand_off;
         std::function<void(HudLayer, HudCard)> show_card;
         std::function<void(HudLayer)> clear_card;

@@ -110,6 +110,9 @@ public:
     bool submit(const InferenceRequest& request, RequestId& id) noexcept override;
     PollStatus poll(RequestId id, AgentDecision& decision) noexcept override;
     void cancel(RequestId id) noexcept override;
+    const char* failure_detail() const noexcept override {
+        return inner_.failure_detail();
+    }
 
     // Also offer phone_lookup (phone_lookup.hpp); nullptr turns it off.
     void set_lookup(IPhoneLookup* lookup) { lookup_ = lookup; }

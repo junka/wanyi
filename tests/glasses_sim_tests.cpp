@@ -19,6 +19,7 @@
 #include "hud_run.hpp"
 #include "imu.hpp"
 #include "jpeg.hpp"
+#include "link_codec.hpp"
 #include "linux_adapters.hpp"
 #include "location_replay.hpp"
 #include "mini_json.hpp"
@@ -26,6 +27,7 @@
 #include "navigation_replay.hpp"
 #include "ocr.hpp"
 #include "person_detector.hpp"
+#include "phone_context.hpp"
 #include "plugin_loader.hpp"
 #include "sample_apps.hpp"
 #include "scene_taxonomy.hpp"
@@ -34,6 +36,7 @@
 #include "viewer.hpp"
 #include "video_encoder.hpp"
 #include "vlm_prompts.hpp"
+#include "vision_policy.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -72,11 +75,13 @@ struct Rig {
     linux_port::StubInferenceEngine cloud_engine;
     bool phone_up = false;
     bool cloud_up = false;
+    bool prefer_phone = true;
     std::string log;
     SampleApps apps = SampleApps::create();
     std::unique_ptr<GlassesSimulator> sim;
 
-    explicit Rig(bool phone, bool cloud, std::uint32_t seed = 7) : phone_up(phone), cloud_up(cloud) {
+    explicit Rig(bool phone, bool cloud, std::uint32_t seed = 7, bool phone_first = true)
+        : phone_up(phone), cloud_up(cloud), prefer_phone(phone_first) {
         SocBackends backends;
         backends.phone = &phone_engine;
         backends.phone_up = [this] { return phone_up; };
@@ -84,6 +89,7 @@ struct Rig {
         backends.cloud_up = [this] { return cloud_up; };
         GlassesConfig config;
         config.seed = seed;
+        config.soc.prefer_phone = prefer_phone;
         config.camera.width = 160;  // Small synthetic frames keep tests fast.
         config.camera.height = 90;
         sim = std::make_unique<GlassesSimulator>(
@@ -1188,6 +1194,28 @@ bool test_road_watch() {
     return ok;
 }
 
+// The phone carries the frame over the link now, and prefer_phone makes it
+// the preferred remote side: the road is asked of the phone, not the cloud.
+bool test_road_prefers_phone_when_connected() {
+    Rig rig(true, true);
+    rig.sim->set_scene(Label::road, "人行道旁的机动车道");
+    rig.sim->run_until(12000);
+    bool ok = expect(rig.sim->soc().inference().count(Escalation::phone) == 1 &&
+                         rig.sim->soc().inference().count(Escalation::cloud) == 0,
+                     "the road is asked of the phone when the phone is up");
+    ok = expect(rig.log.find("问 Agent（phone）：[道路]") != std::string::npos,
+                "the route line names the phone") && ok;
+
+    // prefer_cloud: the direct cloud is chosen even with a phone up.
+    Rig cloud_first(true, true, 7, false);
+    cloud_first.sim->set_scene(Label::road, "人行道旁的机动车道");
+    cloud_first.sim->run_until(12000);
+    ok = expect(cloud_first.sim->soc().inference().count(Escalation::cloud) == 1 &&
+                    cloud_first.sim->soc().inference().count(Escalation::phone) == 0,
+                "prefer_cloud picks the direct cloud even with a phone up") && ok;
+    return ok;
+}
+
 // Without a vision model on the device or a cloud model to call, the road is
 // still detected and logged, but nobody is asked to look: the glasses never
 // invent what they cannot see, and the text-only phone is not a substitute.
@@ -1282,8 +1310,7 @@ struct SensorRig {
 };
 
 // The on-device vision model, when it runs, answers the road ask itself: no
-// link round trip and no cloud charge. A phone over the link is never asked
-// to look, because it carries text, not frames.
+// link round trip and no cloud charge, even with a phone and cloud reachable.
 bool test_road_prefers_local_vision() {
     SensorRig rig(true);  // a local vision model (the taxonomy engine), plus a phone stub
     rig.play("1s scene road 机动车道\n+12s end\n");
@@ -2900,6 +2927,99 @@ bool test_vlm_prompts_and_cache() {
     return ok;
 }
 
+// The vision capability boundary (sim/glasses/vision_policy.hpp): one table
+// decides what the SoC's small model does, what escalates, and what never
+// goes local; the same table decides whether a frame is sent with a request.
+bool test_vision_policy() {
+    bool ok = expect(vision_tier(plan_vlm("[场景] 我看到了什么？"), InferenceRequest{}) == VisionTier::local_only &&
+                         vision_tier(plan_vlm("[道路] 前方道路的情况"), InferenceRequest{}) == VisionTier::local_only &&
+                         vision_tier(plan_vlm("[分类] 大类"), InferenceRequest{}) == VisionTier::local_only,
+                     "describe, road and classification are fixed local-only tasks");
+    InferenceRequest req;
+    req.event.text.assign("[翻译] PLEASE DO NOT TOUCH");
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::local_first,
+                "a short foreign text translates locally first") && ok;
+    std::string long_ocr = "[翻译] ";
+    long_ocr.append(120, 'A');
+    req.event.text.assign(long_ocr.c_str());
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::remote_only,
+                "a long text is not the 1B model's to translate") && ok;
+
+    req = InferenceRequest{};
+    req.event.text.assign("前面有人吗");
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::local_first,
+                "a short question about the scene is local first") && ok;
+    req.event.text.assign("你好");
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::local_first,
+                "a greeting stays local first (the simulated keyword model answers it)") && ok;
+    req.event.text.assign("今天天气怎么样");
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::remote_only,
+                "a knowledge question is remote only") && ok;
+    req.event.text.assign("那辆车在靠近吗");
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::remote_only,
+                "motion is remote only (measured: the 1B model answers 看不清)") && ok;
+    req.event.text.assign("[场景] 我看到了什么？");
+    req.steps.count = 1;
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::remote_only,
+                "a tool-step continuation never goes to the small model") && ok;
+    req = InferenceRequest{};
+    req.event.text.assign("前面有很多人，请帮我看看他们分别在做什么，然后详细地一个一个告诉我他们是谁");
+    ok = expect(vision_tier(plan_vlm(req.event.text.c_str()), req) == VisionTier::remote_only,
+                "a long question is remote only") && ok;
+
+    // The local engine sees no frame for a non-visual event either.
+    {
+        SlowEngine local;
+        SocBackends backends;
+        backends.local_model = &local;
+        backends.local_timing.target = {0, 1000, 1000, 20};
+        GlassesConfig config;
+        config.camera.width = 160;
+        config.camera.height = 90;
+        config.lockstep = true;
+        SampleApps apps = SampleApps::create();
+        GlassesSimulator sim(config, backends, {});
+        apps.install(sim);
+        std::string error;
+        sim.start(error);
+        sim.say("你好");
+        sim.run_until(6000);
+        ok = expect(local.pending_.event.text.equals("你好") &&
+                        sim.soc().inference().vlm_cache().prompt_tokens() < 259,
+                    "a greeting reaches the local model without a frame in the prompt") && ok;
+    }
+    ok = expect(vision_shows_frame(plan_vlm("[场景] 我看到了什么？"), "[场景] 我看到了什么？") &&
+                    vision_shows_frame(plan_vlm("[翻译] Exit"), "[翻译] Exit") &&
+                    vision_shows_frame(plan_vlm("前面有人吗"), "前面有人吗"),
+                "fixed visual tasks and questions about the scene carry the frame") && ok;
+    ok = expect(!vision_shows_frame(plan_vlm("你好"), "你好") &&
+                    !vision_shows_frame(plan_vlm("这段英文是什么意思"), "这段英文是什么意思"),
+                "greetings and knowledge questions do not pay for an image") && ok;
+
+    ok = expect(vision_can_take(VlmTask::describe, true, false) &&
+                    vision_can_take(VlmTask::describe, true, true) &&
+                    vision_can_take(VlmTask::describe, false, true) &&
+                    vision_can_take(VlmTask::translate, true, false) &&
+                    !vision_can_take(VlmTask::describe, false, false) &&
+                    vision_can_take(VlmTask::road, false, true) &&
+                    !vision_can_take(VlmTask::ask, false, true),
+                "a task is local when a local model runs and the policy allows it; cloud takes fixed visual tasks") &&
+         ok;
+
+    // The same table picks the side: local first, then the preferred remote,
+    // with the other remote as fallback.
+    ok = expect(vision_side_for(VlmTask::road, true, true, true, true) == VisionSide::local &&
+                    vision_side_for(VlmTask::road, false, true, true, true) == VisionSide::phone &&
+                    vision_side_for(VlmTask::road, false, true, true, false) == VisionSide::cloud &&
+                    vision_side_for(VlmTask::road, false, false, true, true) == VisionSide::cloud &&
+                    vision_side_for(VlmTask::road, false, true, false, false) == VisionSide::phone &&
+                    vision_side_for(VlmTask::road, false, false, false, true) == VisionSide::none &&
+                    vision_side_for(VlmTask::ask, false, true, true, true) == VisionSide::none,
+                "vision_side_for: local, then the preferred remote, the other remote as fallback") &&
+         ok;
+    return ok;
+}
+
 bool test_local_model_tier() {
     bool ok = expect(estimate_tokens("前方有很多行人") == 7 && estimate_tokens("hello world!") == 3,
                      "token estimate: one per CJK character, one per four other bytes");
@@ -2976,6 +3096,524 @@ bool test_local_model_failure_is_counted() {
     ok = expect(report.find("SoC 本地模型：请求 1，失败 1（其中 1 次由模拟回答代替）") !=
                     std::string::npos,
                 "the run report carries the local model's failures") && ok;
+    return ok;
+}
+
+// The policy guides the tier even with a real local engine: a motion question
+// never stays on the 1B model; a short question does.
+bool test_vision_policy_tier() {
+    TaxonomyEngine local;
+    linux_port::StubInferenceEngine phone;
+    SocBackends backends;
+    backends.local_model = &local;
+    backends.local_timing.target = {0, 1000, 1000, 20};
+    backends.phone = &phone;
+    backends.phone_up = [] { return true; };
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    sim.say("那辆车在靠近吗");
+    sim.run_until(5000);
+    bool ok = expect(sim.soc().inference().count(Escalation::local) == 0 &&
+                         sim.soc().inference().count(Escalation::phone) == 1,
+                     "motion goes to the phone even when a local engine runs");
+    sim.say("前面有人吗");
+    sim.run_until(12000);
+    ok = expect(sim.soc().inference().count(Escalation::local) == 1,
+                "a short question about the scene stays local") && ok;
+    sim.say("翻译成中文：请勿触摸展品");
+    sim.run_until(22000);
+    ok = expect(sim.soc().inference().count(Escalation::phone) == 2 &&
+                    sim.soc().inference().count(Escalation::local) == 1,
+                "a translation ask with context goes to the phone, not the 1B model") && ok;
+    return ok;
+}
+
+// ------------------------------------------------------- path contracts ---
+// Step 2 of the vision plan: the inference path's contracts, pinned as a
+// regression baseline before any change to frames, models or thresholds
+// (docs/soc-prompts.md section 8, docs/testing.md).
+//   - a visual event carries a frame to the local model and to the cloud;
+//   - greetings and knowledge questions carry none;
+//   - a delegated request carries what the glasses know (device_context) and
+//     the model-callable tools, and phone context adds its own block;
+//   - a tool-step continuation stays on the tier that started the turn;
+//   - every (policy, hint, availability) combination resolves to the right
+//     tier and reason;
+//   - an offline reply and a local failure degrade visibly and are counted.
+
+class RecordingPhoneSensors final : public link::IPhoneSensors {
+public:
+    bool read(link::PhoneSnapshot& s) override {
+        s = link::PhoneSnapshot{};
+        s.has_location = true;
+        s.latitude = 31.23456;
+        s.longitude = 121.47891;
+        s.accuracy_m = 12;
+        s.place = "星巴克";
+        s.place_category = "咖啡店";
+        s.locality = "上海市黄浦区";
+        s.country = "中国";
+        s.activity = "cycling";
+        s.activity_confidence = 90;
+        s.speed_kmh = 18;
+        s.course_deg = 45;
+        s.pressure_kpa = 100.9f;
+        s.altitude_change_m = 12;
+        s.local_time = "周五 18:42";
+        s.battery_percent = 76;
+        return true;
+    }
+};
+
+// A local LLM that takes every request the policy allows (instead of the
+// simulated keyword model) and answers from its own text, so a test can put
+// a local-vs-remote choice on the policy alone.
+class AgreeableLocalLlm final : public ILocalLlm {
+public:
+    bool can_answer(const InferenceRequest&) override { return true; }
+    bool declines(const InferenceRequest&) override { return false; }
+    AgentDecision answer(const InferenceRequest& request) override {
+        AgentDecision decision;
+        decision.kind = DecisionKind::reply;
+        const std::string reply = std::string("local: ") + request.event.text.c_str();
+        decision.text.assign_prefix(reply.data(), reply.size());
+        return decision;
+    }
+    SimTime latency_ms() const override { return 200; }
+};
+
+// A policy-legal local request to the simulated model ("前面有人吗" is a short
+// question about the scene) and a frame: the local engine sees one image and
+// the cost line says so.
+bool test_contract_local_frame() {
+    TaxonomyEngine local;
+    SocBackends backends;
+    backends.local_model = &local;
+    backends.local_timing.target = {0, 1000, 1000, 20};
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    std::string log;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends,
+                         [&log](SimTime, const char*, const std::string& t) { log += t + "\n"; });
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    sim.say("前面有人吗");
+    sim.run_until(6000);
+    const TieredInferenceEngine& tiers = sim.soc().inference();
+    bool ok = expect(tiers.count(Escalation::local) == 1 && tiers.vlm_cache().requests() == 1,
+                     "contract: a scene question is answered by the local model");
+    ok = expect(tiers.vlm_cache().vit_runs() >= 1,
+                "contract: the frame reaches the local model (ViT ran)") && ok;
+    ok = expect(log.find("图 1 张") != std::string::npos,
+                "contract: the cost line reports one image for a visual question") && ok;
+    const TierDecision d = tiers.tier_decision(1);
+    ok = expect(d.tier == Escalation::local && d.policy == VisionTier::local_first &&
+                    d.reason == TierReason::local_available && d.local_engine && !d.fallback &&
+                    d.task == VlmTask::ask,
+                "contract: the decision is local_available, real model, no fallback") && ok;
+    const std::string text = tier_decision_text(d);
+    ok = expect(text == "策略 local_first（ask）：local_available，真实模型",
+                "contract: the decision trace text is stable") && ok;
+    // A greeting takes no frame even locally (the policy's frame gate).
+    sim.say("你好");
+    sim.run_until(14000);
+    ok = expect(tiers.count(Escalation::local) == 2 && log.find("图 0 张（ViT 计算 0，缓存命中 0）") !=
+                                                          std::string::npos,
+                "contract: a greeting reaches the local model without a frame") && ok;
+    return ok;
+}
+
+// The same frame goes to the cloud model for a visual question and none for a
+// knowledge question: the direct-cloud image lookup uses the same policy gate.
+bool test_contract_cloud_frame() {
+    linux_port::StubInferenceEngine cloud;
+    SocBackends backends;
+    backends.cloud = &cloud;
+    backends.cloud_up = [] { return true; };
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    apps.install(sim);
+    // The frame gate the CLI's cloud image lookup reads (app/glasses_sim.cpp):
+    // visual_event decides, and frame_for_event is the frame it would send.
+    std::string error;
+    sim.start(error);
+    sim.say("前面有人吗");
+    sim.run_until(5000);
+    bool ok = expect(sim.soc().visual_event(1) && sim.soc().frame_for_event(1) != nullptr,
+                     "contract: a question about the scene is shown to the cloud model");
+    ok = expect(sim.soc().inference().count(Escalation::cloud) == 1 &&
+                    sim.soc().inference().tier_decision(1).reason == TierReason::local_declined,
+                "contract: the simulated model declines the question, the cloud takes it") && ok;
+    sim.say("今天天气怎么样");
+    sim.run_until(11000);
+    ok = expect(!sim.soc().visual_event(2) &&
+                    sim.soc().inference().count(Escalation::cloud) == 2 &&
+                    sim.soc().inference().tier_decision(2).reason == TierReason::policy_remote_only,
+                "contract: a knowledge question goes to the cloud without a frame") && ok;
+    return ok;
+}
+
+// A delegated request carries the glasses' moment (scene, motion, ambient)
+// and the model-callable tools; PhoneContextEngine adds the phone's own
+// fields by scene.
+bool test_contract_delegated_context() {
+    linux_port::StubInferenceEngine inner;
+    RecordingPhoneSensors sensors;
+    link::PhoneContextEngine context(inner, sensors);
+    SocBackends backends;
+    backends.phone = &context;
+    backends.phone_up = [] { return true; };
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    // A scene path the glasses know ("commerce/..." etc.) and a motion value
+    // from the IMU, then a delegated question (knowledge question -> remote).
+    sim.set_scene(Label::person, "张三");
+    sim.run_until(8000);
+    // The person reminder is pinned to the phone; wait for its answer first.
+    if (!expect(sim.soc().inference().count(Escalation::phone) >= 1,
+                "contract: the person reminder is delegated")) {
+        return false;
+    }
+    const InferenceRequest& reminder = inner.last_request();
+    const std::string ctx(reminder.device_context.c_str());
+    bool ok = expect(ctx.find("glasses scene: social/") != std::string::npos,
+                     "contract: a delegated request carries the glasses' scene");
+    ok = expect(ctx.find("phone place: 星巴克") != std::string::npos,
+                "contract: the phone adds its place to the glasses' context") && ok;
+    bool echo_offered = false;
+    bool alert_offered = false;
+    for (std::size_t i = 0; i < reminder.tools.count; ++i) {
+        const std::string name(reminder.tools.items[i].name.c_str());
+        if (name == "echo") echo_offered = true;
+        if (name == "sensor_alert") alert_offered = true;
+    }
+    ok = expect(echo_offered && !alert_offered,
+                "contract: the model sees the model-callable tools and not the user-only ones") && ok;
+    bool phone_tool_offered = false;
+    for (std::size_t i = 0; i < reminder.tools.count; ++i) {
+        if (std::string(reminder.tools.items[i].name.c_str()) == "phone_sensors") phone_tool_offered = true;
+    }
+    ok = expect(phone_tool_offered, "contract: PhoneContextEngine offers the phone's own tool") && ok;
+    return ok;
+}
+
+// A phone-bound request carries image metadata; the SoC encodes one 448x448
+// JPEG for the phone (same policy gate as the local and cloud paths, within
+// the link's base64 cap); a knowledge question carries none.
+class ImageCapturingEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        seen.push_back(request);
+        id = static_cast<RequestId>(seen.size());
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        if (id == 0 || id > seen.size()) return PollStatus::failed;
+        decision = AgentDecision{};
+        decision.kind = DecisionKind::reply;
+        decision.text.assign("ok");
+        return PollStatus::ready;
+    }
+    void cancel(RequestId) noexcept override {}
+    std::vector<InferenceRequest> seen;
+};
+
+bool test_contract_phone_frame() {
+    ImageCapturingEngine phone;
+    SocBackends backends;
+    backends.phone = &phone;
+    backends.phone_up = [] { return true; };
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    sim.say("前面有人吗");
+    sim.run_until(6000);
+    const TieredInferenceEngine& tiers = sim.soc().inference();
+    bool ok = expect(tiers.count(Escalation::phone) == 1, "contract: the scene question goes to the phone");
+    const InferenceRequest& visual = phone.seen.back();
+    ok = expect(visual.image.present() && visual.image.media_type == ImageMediaType::jpeg &&
+                    visual.image.width == 448 && visual.image.height == 448,
+                "contract: the delegated visual request carries image metadata") && ok;
+    link::RequestImageData data;
+    ok = expect(sim.soc().event_image(1, data) && data.present() &&
+                    data.media_type == ImageMediaType::jpeg && data.width == 448 &&
+                    data.height == 448 && data.base64.rfind("/9j/", 0) == 0 &&
+                    data.base64.size() > 100 && data.base64.size() <= link::kMaxImageBase64Bytes,
+                "contract: the SoC encodes one 448 JPEG tile within the link budget") && ok;
+    ok = expect(sim.soc().frame_for_event(1) != nullptr && sim.soc().visual_event(1),
+                "contract: the frame belongs to the visual event") && ok;
+
+    sim.say("今天天气怎么样");
+    sim.run_until(12000);
+    ok = expect(tiers.count(Escalation::phone) == 2 && !phone.seen.back().image.present(),
+                "contract: a knowledge question reaches the phone without an image") && ok;
+    link::RequestImageData none;
+    ok = expect(!sim.soc().event_image(2, none) && !none.present() && !sim.soc().visual_event(2),
+                "contract: no JPEG is encoded for a knowledge question") && ok;
+
+    // A greeting never leaves the small model and has no frame for the phone.
+    sim.say("你好");
+    sim.run_until(16000);
+    ok = expect(tiers.count(Escalation::local) == 1 && tiers.count(Escalation::phone) == 2 &&
+                    !sim.soc().visual_event(3) && !sim.soc().event_image(3, none),
+                "contract: a greeting stays local and encodes no phone frame") && ok;
+    return ok;
+}
+
+// A tool call turns into a second request with steps; the engine keeps it on
+// the tier that started the turn and records why (continuation), without
+// counting the tier twice.
+bool test_contract_tool_continuation() {
+    linux_port::StubInferenceEngine phone;
+    SocBackends backends;
+    backends.phone = &phone;
+    backends.phone_up = [] { return true; };
+    GlassesConfig config;
+    config.camera.width = 160;
+    config.camera.height = 90;
+    config.lockstep = true;
+    SampleApps apps = SampleApps::create();
+    GlassesSimulator sim(config, backends, {});
+    apps.install(sim);
+    std::string error;
+    sim.start(error);
+    // "tool:hi" makes the stub call the glasses' echo tool; the result goes
+    // back to the model in a continuation, and the stub replies with it.
+    sim.say("tool:hi");
+    sim.run_until(8000);
+    const TieredInferenceEngine& tiers = sim.soc().inference();
+    bool ok = expect(tiers.count(Escalation::phone) == 1,
+                     "contract: a tool turn counts its tier once, not per step");
+    const TierDecision d = tiers.tier_decision(1);
+    ok = expect(d.tier == Escalation::phone && d.reason == TierReason::continuation,
+                "contract: the continuation stays on the starting tier (reason continuation)") && ok;
+    ok = expect(phone.last_request().steps.count == 1 &&
+                    std::string(phone.last_request().steps.items[0].result.c_str()) == "tool: hi" &&
+                    std::string(phone.last_request().steps.items[0].name.c_str()) == "echo",
+                "contract: the continuation carries the tool step and its result") && ok;
+    return ok;
+}
+
+// The routing matrix: policy x hint x availability -> (tier, reason, fallback).
+// Driven directly through TieredInferenceEngine so each combination is one
+// small assertion with no boot or app noise.
+bool test_tier_routing_matrix() {
+    // A local LLM that only declines (so the policy decides), plus a second
+    // that answers everything it is allowed to.
+    class DecliningLocal final : public ILocalLlm {
+    public:
+        bool can_answer(const InferenceRequest&) override { return false; }
+        bool declines(const InferenceRequest&) override { return true; }
+        AgentDecision answer(const InferenceRequest&) override { return AgentDecision{}; }
+        SimTime latency_ms() const override { return 10; }
+    };
+    struct Result {
+        Escalation tier;
+        TierReason reason;
+        bool fallback;
+        Escalation preferred;
+    };
+    auto run = [](ILocalLlm& local, IInferenceEngine* phone, bool phone_up, IInferenceEngine* cloud,
+                  bool cloud_up, bool prefer_phone, Escalation hint, const char* text,
+                  std::uint32_t steps_count = 0) -> Result {
+        linux_port::StubInferenceEngine phone_stub;
+        linux_port::StubInferenceEngine cloud_stub;
+        if (phone_up) phone = &phone_stub;
+        if (cloud_up) cloud = &cloud_stub;
+        TieredInferenceEngine engine(local, [] { return 0; });
+        engine.set_phone(phone, [phone_up] { return phone_up; });
+        engine.set_cloud(cloud, [cloud_up] { return cloud_up; });
+        engine.set_prefer_phone(prefer_phone);
+        engine.set_hint_lookup([hint](std::uint32_t) { return hint; });
+        InferenceRequest request;
+        request.event.id = 1;
+        request.event.text.assign(text);
+        if (steps_count > 0) request.steps.count = steps_count;
+        RequestId id = 0;
+        if (!engine.submit(request, id)) return {Escalation::automatic, TierReason::unknown, true, Escalation::automatic};
+        const TierDecision d = engine.tier_decision(1);
+        return {d.tier, d.reason, d.fallback, d.preferred};
+    };
+    DecliningLocal declining;
+    AgreeableLocalLlm agreeable;
+    bool ok = true;
+    // local_only task (describe) with a local engine: always local, even with
+    // the app pinned to the phone? No: a pinned remote is honoured unless the
+    // policy forbids local. A describe is local_first? It is local_only.
+    {
+        const Result r = run(agreeable, nullptr, false, nullptr, false, true, Escalation::automatic,
+                             "[场景] 我看到了什么？");
+        ok = expect(r.tier == Escalation::local && r.reason == TierReason::local_available &&
+                        !r.fallback,
+                    "matrix: a local_only task stays local when the model takes it") && ok;
+    }
+    {
+        const Result r = run(declining, nullptr, true, nullptr, true, true, Escalation::automatic,
+                             "[场景] 我看到了什么？");
+        ok = expect(r.tier == Escalation::phone && r.reason == TierReason::local_declined &&
+                        !r.fallback && r.preferred == Escalation::phone,
+                    "matrix: a declined task goes remote; phone is the default preference when up") && ok;
+    }
+    {
+        const Result r = run(declining, nullptr, false, nullptr, true, false, Escalation::automatic,
+                             "那辆车在靠近吗");
+        ok = expect(r.tier == Escalation::cloud && r.reason == TierReason::policy_remote_only &&
+                        !r.fallback && r.preferred == Escalation::cloud,
+                    "matrix: prefer_cloud picks the cloud first") && ok;
+    }
+    {
+        const Result r = run(declining, nullptr, true, nullptr, false, true, Escalation::cloud,
+                             "这附近有什么好玩的");
+        ok = expect(r.tier == Escalation::phone && r.reason == TierReason::cloud_pinned && r.fallback,
+                    "matrix: pinned cloud but only phone is up falls back, marked fallback") && ok;
+    }
+    {
+        const Result r = run(agreeable, nullptr, false, nullptr, false, true, Escalation::cloud,
+                             "前面有人吗");
+        ok = expect(r.tier == Escalation::local && r.reason == TierReason::pinned_absent_local &&
+                        r.fallback,
+                    "matrix: pinned remote away, a capable local stands in (pinned_absent_local)") && ok;
+    }
+    {
+        const Result r = run(agreeable, nullptr, true, nullptr, false, true, Escalation::local,
+                             "那辆车在靠近吗");
+        ok = expect(r.tier == Escalation::phone && r.reason == TierReason::policy_remote_only &&
+                        r.fallback,
+                    "matrix: a local pin on a remote_only task is overridden by the policy") && ok;
+    }
+    {
+        const Result r = run(agreeable, nullptr, false, nullptr, false, true, Escalation::local,
+                             "那辆车在靠近吗");
+        ok = expect(r.tier == Escalation::automatic && r.reason == TierReason::no_backend && r.fallback,
+                    "matrix: no remote, local refused by policy: offline reply") && ok;
+    }
+    {
+        const Result r = run(declining, nullptr, false, nullptr, false, true, Escalation::automatic,
+                             "今天天气怎么样");
+        ok = expect(r.tier == Escalation::automatic && r.reason == TierReason::no_backend && !r.fallback,
+                    "matrix: nothing reachable for a remote_only task: offline, not a fallback") && ok;
+    }
+    {
+        const Result r = run(declining, nullptr, true, nullptr, true, true, Escalation::phone,
+                             "前面有人吗");
+        ok = expect(r.tier == Escalation::phone && r.reason == TierReason::phone_pinned && !r.fallback,
+                    "matrix: pinned phone goes to the phone") && ok;
+    }
+    {
+        // Continuation: the first request lands on the phone, the next with
+        // steps stays there and reports continuation (same engine).
+        linux_port::StubInferenceEngine phone_stub;
+        TieredInferenceEngine engine(declining, [] { return 0; });
+        engine.set_phone(&phone_stub, [] { return true; });
+        engine.set_hint_lookup([](std::uint32_t) { return Escalation::automatic; });
+        InferenceRequest first;
+        first.event.id = 5;
+        first.event.text.assign("我这附近有什么好吃的");
+        RequestId id = 0;
+        engine.submit(first, id);
+        const TierDecision before = engine.tier_decision(5);
+        InferenceRequest next = first;
+        next.steps.count = 1;
+        next.steps.items[0].name.assign("echo");
+        RequestId id2 = 0;
+        engine.submit(next, id2);
+        const TierDecision after = engine.tier_decision(5);
+        ok = expect(before.tier == Escalation::phone && after.tier == Escalation::phone &&
+                        after.reason == TierReason::continuation && engine.count(Escalation::phone) == 1,
+                    "matrix: a continuation keeps the tier, says continuation, and counts once") && ok;
+    }
+    {
+        TierDecision d;
+        d.tier = Escalation::phone;
+        d.reason = TierReason::cloud_pinned;
+        d.task = VlmTask::ask;
+        d.policy = VisionTier::local_first;
+        d.fallback = true;
+        ok = expect(tier_decision_text(d) == "策略 local_first（ask）：cloud_pinned，首选不可达",
+                    "matrix: a fallback is marked in the decision text") && ok;
+    }
+    // A backend that refuses submission: the other remote is the fallback,
+    // and only when neither takes it does it fall to offline (submit_failed).
+    {
+        class Refusing final : public IInferenceEngine {
+        public:
+            bool submit(const InferenceRequest&, RequestId&) noexcept override { return false; }
+            PollStatus poll(RequestId, AgentDecision&) noexcept override { return PollStatus::failed; }
+            void cancel(RequestId) noexcept override {}
+        };
+        Refusing refusing;
+        linux_port::StubInferenceEngine cloud_stub;
+        TieredInferenceEngine engine(declining, [] { return 0; });
+        engine.set_phone(&refusing, [] { return true; });
+        engine.set_cloud(&cloud_stub, [] { return true; });
+        engine.set_hint_lookup([](std::uint32_t) { return Escalation::automatic; });
+        InferenceRequest request;
+        request.event.id = 8;
+        request.event.text.assign("解释一下量子力学");
+        RequestId id = 0;
+        engine.submit(request, id);
+        const TierDecision d = engine.tier_decision(8);
+        ok = expect(d.tier == Escalation::cloud && d.fallback &&
+                        engine.count(Escalation::cloud) == 1,
+                    "matrix: a refusing phone falls back to the cloud, marked fallback") && ok;
+
+        TieredInferenceEngine solo(declining, [] { return 0; });
+        solo.set_phone(&refusing, [] { return true; });
+        solo.set_hint_lookup([](std::uint32_t) { return Escalation::automatic; });
+        InferenceRequest alone = request;
+        alone.event.id = 9;
+        RequestId id2 = 0;
+        solo.submit(alone, id2);
+        const TierDecision d2 = solo.tier_decision(9);
+        ok = expect(d2.tier == Escalation::automatic && d2.reason == TierReason::submit_failed &&
+                        d2.fallback,
+                    "matrix: a refusing backend with no fallback falls to offline (submit_failed)") && ok;
+    }
+    return ok;
+}
+
+// The route log and the report: the decision text is appended to the route
+// line, the offline reply is visible, and the local failure count reaches the
+// report while the reply stays normal (already covered by
+// test_local_model_failure_is_counted; here the line format itself).
+bool test_route_log_format() {
+    Rig rig(true, false);
+    rig.sim->set_scene(Label::person, "张三");
+    rig.sim->run_until(8000);
+    bool ok = expect(rig.log.find("事件 1 交给 手机 Agent（策略 local_only（describe）：phone_pinned）") !=
+                         std::string::npos,
+                     "route log: a pinned phone request says so with its policy and reason");
+    if (!ok) {
+        std::cerr << "  got log:\n" << rig.log << "\n";
+    }
     return ok;
 }
 
@@ -4406,12 +5044,22 @@ int main() {
     ok = test_gyro_uses() && ok;
     ok = test_scene_taxonomy() && ok;
     ok = test_road_watch() && ok;
+    ok = test_road_prefers_phone_when_connected() && ok;
     ok = test_road_prefers_local_vision() && ok;
     ok = test_road_without_a_vision_model() && ok;
     ok = test_scene_refinement() && ok;
     ok = test_pay_flow() && ok;
     ok = test_vlm_prompts_and_cache() && ok;
+    ok = test_vision_policy() && ok;
     ok = test_local_model_tier() && ok;
+    ok = test_vision_policy_tier() && ok;
+    ok = test_contract_local_frame() && ok;
+    ok = test_contract_cloud_frame() && ok;
+    ok = test_contract_delegated_context() && ok;
+    ok = test_contract_phone_frame() && ok;
+    ok = test_contract_tool_continuation() && ok;
+    ok = test_tier_routing_matrix() && ok;
+    ok = test_route_log_format() && ok;
     ok = test_local_model_failure_is_counted() && ok;
     ok = test_llama_server_failures() && ok;
     ok = test_archery_game() && ok;

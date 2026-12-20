@@ -403,7 +403,7 @@ void run_action(const ActionDecision& d, PendingAction& pending, SocContext& ctx
             if (d.anchored) ctx.anchor_next_ask(d.anchor_x, d.anchor_y);
             // Short text: the SoC's VLM translates with the frame and the OCR
             // text as a hint; long text or no real model: phone or cloud.
-            if (ctx.local_vision_model() && d.payload.size() <= 90) {
+            if (ctx.can_see_locally(VlmTask::translate) && d.payload.size() <= 90) {
                 ctx.ask("[翻译] " + d.payload, Escalation::local);
             } else {
                 ctx.ask("翻译成中文：" + d.payload);
@@ -612,10 +612,12 @@ public:
 };
 
 // The road ahead (the MCU's road detector, after a debounce + cooldown). The
-// glasses look at it on their own: the SoC's vision model when one runs on
-// the device, else the cloud model it calls directly. A phone over the link
-// carries text only, so it is not asked to look. Cooldown keeps a walk down
-// the same street from asking twice in a minute.
+// glasses look at it on their own: vision_side (vision_policy.hpp) decides
+// which tier can see the frame — the SoC's local vision model, else the phone
+// over the link (which carries the frame) or the cloud model the SoC calls
+// directly, in the preferred order; either remote side is the other's
+// fallback. Cooldown keeps a walk down the same street from asking twice in a
+// minute.
 class RoadWatcher final : public SocApp {
 public:
     const char* name() const override { return "前方道路"; }
@@ -628,12 +630,20 @@ public:
             const ScenePath p = classify_scene(*scene);
             ctx.log("前方道路：" + p.path() + "；" + scene->caption);
         }
-        if (ctx.local_vision_model()) {
-            ctx.ask("[道路] 前方道路的情况，一句话提醒我注意什么", Escalation::local);
-        } else if (ctx.cloud_vision_model()) {
-            ctx.ask("[道路] 前方道路的情况，一句话提醒我注意什么", Escalation::cloud);
-        } else {
-            ctx.log("前方没有可看路的模型（本地图文模型或云端都不可用），只给了中模型的描述");
+        const char* question = "[道路] 前方道路的情况，一句话提醒我注意什么";
+        switch (ctx.vision_side(VlmTask::road)) {
+            case VisionSide::local:
+                ctx.ask(question, Escalation::local);
+                break;
+            case VisionSide::phone:
+                ctx.ask(question, Escalation::phone);
+                break;
+            case VisionSide::cloud:
+                ctx.ask(question, Escalation::cloud);
+                break;
+            case VisionSide::none:
+                ctx.log("前方没有可看路的模型（本地图文模型、手机和云端都不可用），只给了中模型的描述");
+                break;
         }
         ctx.keep_awake(6000);
     }
@@ -735,7 +745,7 @@ public:
             return;
         }
         const ActionDecision d = decide_action(*scene, "");
-        if (d.refine && ctx.local_vision_model()) {
+        if (d.refine && ctx.can_see_locally(VlmTask::classify_domain)) {
             refine_.active = true;
             refine_.scene = *scene;
             const ScenePath p = classify_scene(*scene);

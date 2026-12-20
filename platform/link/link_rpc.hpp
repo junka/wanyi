@@ -21,6 +21,8 @@
 //                  {"type":"soc_input","kind":"text"|"wake_word"|"gesture"|"threshold","text":"..."}
 
 #include "agent/platform.hpp"
+#include "claude_messages.hpp"
+#include "link_codec.hpp"
 #include "link_endpoint.hpp"
 
 #include <array>
@@ -28,6 +30,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace agent::link {
 
@@ -37,11 +40,15 @@ class LinkRemote {
 public:
     enum class CallState { pending, ok, failed, unknown };
 
+    // timeout_ms is shorter than AgentCore's default 90 s wait (and the cloud
+    // engines' 120 s HTTP timeout), so a lost phone answer fails the call and
+    // enters the core's retry path before the core's own timeout. A timed-out
+    // call also sends "cancel" to the phone so it stops spending a model slot.
     explicit LinkRemote(LinkEndpoint& endpoint, std::uint32_t timeout_ms = 60000);
 
     // Takes everything the endpoint received: call results are matched to
     // their calls; every other message goes to other. Fails pending calls
-    // when the link drops or they time out.
+    // when the link drops or they time out (sending "cancel" on timeout).
     void pump(const std::function<void(const LinkMessage&)>& other);
     bool connected() const { return endpoint_.connected(); }
     LinkEndpoint& endpoint() { return endpoint_; }
@@ -96,9 +103,19 @@ private:
     std::string last_error_;
 };
 
+// Outside the engine: the image bytes beside a request (the core's
+// InferenceRequest carries metadata only). Returns false when there is none.
+using LinkImageSource = std::function<bool(const InferenceRequest& request, RequestImageData& out)>;
+
 // SoC: the large model on the phone. While the phone is away it answers
 // with offline_reply (visible, never a made-up answer) so the glasses still
 // respond; rule-handled events (wake word, gesture) never get here.
+//
+// When an image source returns a frame for a request of a visual event, the
+// image travels inside the infer frame (link_codec's optional "image" member,
+// one 448x448 JPEG as base64). A frame too large for the link budget fails
+// the submit with "图片过大" (the core reports it through failure_detail and
+// retries); a tool-step continuation resends the same frame.
 class LinkInferenceEngine final : public IInferenceEngine {
 public:
     explicit LinkInferenceEngine(LinkRemote& remote,
@@ -108,7 +125,13 @@ public:
     PollStatus poll(RequestId id, AgentDecision& decision) noexcept override;
     void cancel(RequestId id) noexcept override;
     const std::string& last_error() const noexcept { return last_error_; }
+    const char* failure_detail() const noexcept override {
+        return last_error_.empty() ? nullptr : last_error_.c_str();
+    }
     void clear_error() noexcept { last_error_.clear(); }
+    // Images attached to requests: called once per submit (each tool step
+    // resends them). Null: text only.
+    void set_image_source(LinkImageSource source) { image_source_ = std::move(source); }
 
 private:
     struct Slot {
@@ -120,6 +143,7 @@ private:
 
     LinkRemote& remote_;
     std::string offline_reply_;
+    LinkImageSource image_source_;
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;
     std::string last_error_;
@@ -129,12 +153,21 @@ private:
 // (separate instances from the phone's own core, so the two never compete
 // for slots). Owner thread only. The engine should declare the tools each
 // request offers (per-request tools): they are the glasses' tools.
+//
+// Images: an infer frame may carry one optional image (link_codec). It is
+// kept in a bounded in-memory LinkImageStore for the life of the job (never
+// written to disk) and removed when the job finishes, is cancelled or the
+// link drops. A serving engine wired with link_image_lookup(store) hands it
+// to its model as the request's image; the store key is the glasses event id
+// and is separate from the phone's own event images (no collision).
 class LinkService {
 public:
     using ErrorText = std::function<std::string()>;
 
+    // store: an external bounded image store (so the serving engine's image
+    // lookup can read the same entries); null keeps a private one.
     LinkService(LinkEndpoint& endpoint, ITaskRouter& router, IInferenceEngine& engine,
-                ErrorText engine_error = {});
+                ErrorText engine_error = {}, LinkImageStore* store = nullptr);
     ~LinkService();
 
     // Handles route / infer / cancel; false for any other message type.
@@ -142,14 +175,19 @@ public:
     // Polls in-flight jobs and sends their results.
     void poll();
     bool busy() const { return !jobs_.empty(); }
-    // Drops in-flight jobs (the link went down).
+    // Drops in-flight jobs (the link went down) and their images.
     void reset();
+    // Images received over the link and still attached to in-flight jobs.
+    LinkImageStore& images() noexcept { return images_; }
+    const LinkImageStore& images() const noexcept { return images_; }
 
 private:
     struct Job {
         std::uint32_t remote_id = 0;
         bool infer = false;
         RequestId local_id = 0;
+        bool has_image = false;
+        std::uint32_t image_event_id = 0;
     };
     void reply_error(bool infer, std::uint32_t remote_id, const std::string& error);
 
@@ -157,8 +195,16 @@ private:
     ITaskRouter& router_;
     IInferenceEngine& engine_;
     ErrorText engine_error_;
+    LinkImageStore owned_images_;
+    LinkImageStore& images_;
     std::map<std::uint32_t, Job> jobs_;  // By remote id.
 };
+
+// An ImageLookup (claude::ImageInput) over a LinkImageStore: every submit of
+// an event with a stored image returns that one image; an event without one
+// returns empty. The engine's lookup runs on the owner thread, like the store.
+std::function<std::vector<claude::ImageInput>(std::uint32_t event_id)>
+link_image_lookup(const LinkImageStore& store);
 
 // Notification frames.
 std::string soc_event_frame(const AgentEvent& event);

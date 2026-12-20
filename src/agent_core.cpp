@@ -560,6 +560,19 @@ TickResult AgentCore::schedule_retry(std::size_t index, const char* message,
 TickResult AgentCore::handle_failure(std::size_t index, const char* message, bool retryable,
                                      AgentState resume_state, bool tool_step) noexcept {
     Turn& turn = turns_[index];
+    // Keep the stable error text the core owns and append the engine's
+    // diagnostic after ": " when one is available; the message stays the
+    // same for retry notices, the advisor and the final response.
+    Text composed;
+    if (inference_ != nullptr && !tool_step &&
+        resume_state == AgentState::waiting_inference &&
+        (message == kInferenceFailed || message == kInferenceSubmitFailed)) {
+        const char* detail = inference_->failure_detail();
+        if (detail != nullptr && detail[0] != '\0' && composed.assign(message) &&
+            composed.append(": ") && composed.append(detail)) {
+            message = composed.c_str();
+        }
+    }
     const auto stop = [&](const char* text) {
         reset_retry_stage(turn);
         if (tool_step) {

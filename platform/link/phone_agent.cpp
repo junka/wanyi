@@ -105,10 +105,14 @@ void PhoneAgent::cancel(RequestId id) noexcept {
     if (job->route) {
         if (job->router_id != 0 && router_ != nullptr) router_->cancel(job->router_id);
     } else {
-        if (context_engine_ != nullptr) context_engine_->cancel(job->inner);
-        else local_.cancel(job->inner);
+        IInferenceEngine& engine = engine_for(*job);
+        engine.cancel(job->inner);
     }
     *job = Job{};
+}
+
+const char* PhoneAgent::failure_detail() const noexcept {
+    return last_error_.empty() ? nullptr : last_error_.c_str();
 }
 
 // --- inference ---------------------------------------------------------------
@@ -116,6 +120,7 @@ void PhoneAgent::cancel(RequestId id) noexcept {
 bool PhoneAgent::submit(const InferenceRequest& request, RequestId& id) noexcept {
     Job* job = take_slot();
     if (job == nullptr) return false;
+    last_error_.clear();
     *job = Job{};
     job->route = false;
     job->tier = choose_tier(request);
@@ -136,8 +141,9 @@ bool PhoneAgent::submit(const InferenceRequest& request, RequestId& id) noexcept
         job->parts.push_back(request);
     }
     if (job->tier == PhoneTier::cloud) note("手机：交给云端");
-    // Step 2 (context + tools) happens inside PhoneContextEngine for the local
-    // engine; a cloud engine gets the request as it is.
+    // Step 2 (context + tools) happens inside PhoneContextEngine for both
+    // tiers: the cloud model gets the same scene context and phone tools, and
+    // its phone-tool calls are answered here; glasses tools still go back.
     if (!submit_part(*job)) {
         *job = Job{};
         ++failed_;
@@ -151,18 +157,24 @@ bool PhoneAgent::submit(const InferenceRequest& request, RequestId& id) noexcept
 }
 
 IInferenceEngine& PhoneAgent::engine_for(Job& job) {
-    if (job.tier == PhoneTier::cloud && cloud_ != nullptr) return *cloud_;
-    if (context_ != nullptr && context_engine_ == nullptr) {
-        context_engine_ = std::make_unique<PhoneContextEngine>(
-            local_, *context_, [this](const std::string& what) { note(what); });
-        context_engine_->set_lookup(lookup_);
+    const bool cloud = job.use_cloud && cloud_ != nullptr;
+    if (context_ != nullptr) {
+        std::unique_ptr<PhoneContextEngine>& wrapper = cloud ? cloud_context_ : context_engine_;
+        if (wrapper == nullptr) {
+            wrapper = std::make_unique<PhoneContextEngine>(
+                cloud ? *cloud_ : local_, *context_,
+                [this](const std::string& what) { note(what); });
+            wrapper->set_lookup(lookup_);
+        }
+        return *wrapper;
     }
-    return context_engine_ != nullptr ? static_cast<IInferenceEngine&>(*context_engine_) : local_;
+    return cloud ? *cloud_ : local_;
 }
 
 // Submits the job's current part. False when the engine refused it.
 bool PhoneAgent::submit_part(Job& job) {
     if (job.part >= job.parts.size()) return true;  // nothing to submit
+    job.use_cloud = job.tier == PhoneTier::cloud && cloud_ != nullptr;
     job.inner = 0;
     return engine_for(job).submit(job.parts[job.part], job.inner);
 }
@@ -185,14 +197,27 @@ PollStatus PhoneAgent::poll(RequestId id, AgentDecision& decision) noexcept {
         const PollStatus status = engine_for(*job).poll(job->inner, d);
         if (status == PollStatus::pending) return status;
         if (status == PollStatus::failed) {
+            IInferenceEngine& engine = engine_for(*job);
+            const char* detail = engine.failure_detail();
+            if (detail != nullptr && detail[0] != '\0') {
+                last_error_ = detail;
+            } else if (engine_error_) {
+                last_error_ = engine_error_();
+            }
             ++failed_;
             if (job->tier == PhoneTier::local) ++fell_back_;
             *job = Job{};
             return PollStatus::failed;
         }
+        if (d.kind != DecisionKind::reply) {
+            // A glasses tool call (or remote delegation): hand it straight
+            // back to the glasses; the next request continues the turn.
+            decision = d;
+            *job = Job{};
+            return PollStatus::ready;
+        }
         // This part is answered: keep it, move to the next.
-        const bool reply = d.kind == DecisionKind::reply;
-        if (reply) job->answers.emplace_back(d.text.c_str());
+        job->answers.emplace_back(d.text.c_str());
         ++job->part;
         if (job->part < job->parts.size() && !submit_part(*job)) {
             ++failed_;

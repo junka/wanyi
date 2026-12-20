@@ -23,6 +23,8 @@
 #include "hud_ui.hpp"
 #include "sensors.hpp"
 #include "sim_types.hpp"
+#include "vision_policy.hpp"
+#include "vlm_prompts.hpp"
 #include "workout_link.hpp"
 
 #include <array>
@@ -334,12 +336,26 @@ public:
     virtual std::string take_utterance() = 0;
     virtual bool phone_connected() const = 0;
     virtual void log(const std::string& text) = 0;
+    // Vision capability boundary (sim/glasses/vision_policy.hpp): whether
+    // the SoC's own vision model may take this task over the frame, or a
+    // cloud model the SoC reaches directly may. The policy table decides,
+    // not the caller: a task the small model cannot do (motion, long text)
+    // is not local even when a local model runs.
+    virtual bool can_see_locally(VlmTask task) const { (void)task; return false; }
+    virtual bool can_see_in_cloud(VlmTask task) const { (void)task; return false; }
+    // The one vision routing decision for a fixed visual task
+    // (vision_policy.hpp: vision_side_for): local when a real local model may
+    // take it, otherwise the reachable remote side in the preferred order
+    // (phone first by default; the SoC's direct cloud is the fallback). Apps
+    // ask this instead of chaining "local? cloud?" themselves.
+    virtual VisionSide vision_side(VlmTask task) const { (void)task; return VisionSide::none; }
     // A real vision-language model runs on the SoC (InternVL), not only the
-    // simulated keyword model: local translation and description are good.
+    // simulated keyword model.
     virtual bool local_vision_model() const { return false; }
     // A cloud model the SoC reaches directly, which can be shown the frame:
     // the stand-in for the on-device vision model when there is none. (A
-    // phone over the link carries text only, never frames.)
+    // phone over the link can also be shown the frame; use vision_side() to
+    // pick the tier.)
     virtual bool cloud_vision_model() const { return false; }
     // Hands a confirmed action to the phone (kind "pay" / "open_link" with
     // the QR text); the phone opens the payment app or the link. False when

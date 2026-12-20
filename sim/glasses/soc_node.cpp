@@ -7,6 +7,10 @@
 #include "imu.hpp"
 #include "scene_taxonomy.hpp"
 #include "vlm_prompts.hpp"
+#include "vision_policy.hpp"
+#include "jpeg.hpp"
+#include "person_detector.hpp"
+#include "link_codec.hpp"
 #include "link_rpc.hpp"
 
 #include <algorithm>
@@ -81,6 +85,14 @@ SocNode::SocNode(SocConfig config, ICamera& camera, IIpcLink& ipc, ISceneModel& 
                       static_cast<double>(c.ttft_ms) / 1000.0);
         log_(now_, "SoC", line);
     });
+    tiered_->set_image_info([this](std::uint32_t event_id) {
+        RequestImage info;
+        if (!visual_event(event_id) || !frame_for_event(event_id)) return info;
+        info.media_type = ImageMediaType::jpeg;
+        info.width = 448;
+        info.height = 448;
+        return info;
+    });
     tiered_->set_device_context([this](std::uint32_t) {
         // One "key: value" per line; the phone reads these to pick its own
         // sensor fields (platform/link/phone_context.hpp).
@@ -99,13 +111,15 @@ SocNode::SocNode(SocConfig config, ICamera& camera, IIpcLink& ipc, ISceneModel& 
         auto it = askers_.find(event_id);
         return it == askers_.end() ? Escalation::automatic : it->second.hint;
     });
-    tiered_->set_route_note([this](std::uint32_t event_id, Escalation tier) {
+    tiered_->set_route_note([this](std::uint32_t event_id, const TierDecision& decision) {
         if (log_) {
+            const Escalation tier = decision.tier;
             const char* where = tier == Escalation::local   ? "SoC 中模型"
                                 : tier == Escalation::phone ? "手机 Agent"
                                 : tier == Escalation::cloud ? "云端大模型"
                                                             : "无可用后端（离线回复）";
-            log_(now_, "SoC", "事件 " + std::to_string(event_id) + " 交给 " + where);
+            log_(now_, "SoC", "事件 " + std::to_string(event_id) + " 交给 " + where + "（" +
+                                   tier_decision_text(decision) + "）");
         }
     });
     ContextBudget budget;
@@ -213,6 +227,9 @@ AppProcess::Host SocNode::make_app_host_hooks() {
     host.keep_awake = [this](SimTime ms) { keep_awake(ms); };
     host.utterance = [this](bool claim) { return claim ? claim_utterance() : utterance(); };
     host.phone_connected = [this] { return phone_connected(); };
+    host.can_see_locally = [this](VlmTask task) { return can_see_locally(task); };
+    host.can_see_in_cloud = [this](VlmTask task) { return can_see_in_cloud(task); };
+    host.vision_side = [this](VlmTask task) { return vision_side(task); };
     host.hand_off = [this](const std::string& kind, const std::string& payload) {
         return hand_off(kind, payload);
     };
@@ -262,6 +279,44 @@ FramePtr SocNode::frame_for_event(std::uint32_t event_id) const {
     return it == event_frames_.end() ? nullptr : it->second.now;
 }
 
+bool SocNode::event_image(std::uint32_t event_id, link::RequestImageData& out) const {
+    out = link::RequestImageData{};
+    // Same gate as every other path that shows a model the frame.
+    if (!visual_event(event_id)) return false;
+    const FramePtr frame = frame_for_event(event_id);
+    if (!frame || frame->rgb.empty()) return false;
+    std::vector<std::uint8_t> tile;
+    resize_nearest_rgb(frame->rgb.data(), frame->width, frame->height, 448, tile);
+    out.media_type = ImageMediaType::jpeg;
+    out.width = 448;
+    out.height = 448;
+    out.base64 = base64_encode(encode_jpeg(tile.data(), 448, 448, 85));
+    return out.present();
+}
+
+bool SocNode::can_see_locally(VlmTask task) const {
+    return vision_side(task) == VisionSide::local;
+}
+
+bool SocNode::can_see_in_cloud(VlmTask task) const {
+    const bool cloud_up = backends_.cloud != nullptr &&
+                          (!backends_.cloud_up || backends_.cloud_up());
+    return vision_side_for(task, false, false, cloud_up, config_.prefer_phone) == VisionSide::cloud;
+}
+
+VisionSide SocNode::vision_side(VlmTask task) const {
+    const bool phone_up = backends_.phone != nullptr && phone_connected();
+    const bool cloud_up = backends_.cloud != nullptr &&
+                          (!backends_.cloud_up || backends_.cloud_up());
+    return vision_side_for(task, backends_.local_model != nullptr, phone_up, cloud_up,
+                           config_.prefer_phone);
+}
+
+void SocNode::note_visual(std::uint32_t event_id, const char* text) {
+    event_visual_[event_id] = vision_shows_frame(plan_vlm(text), text);
+    while (event_visual_.size() > 32) event_visual_.erase(event_visual_.begin());
+}
+
 bool SocNode::visual_event(std::uint32_t event_id) const {
     auto it = event_visual_.find(event_id);
     return it != event_visual_.end() && it->second;
@@ -269,6 +324,9 @@ bool SocNode::visual_event(std::uint32_t event_id) const {
 
 std::vector<FramePtr> SocNode::vlm_frames(std::uint32_t event_id) const {
     std::vector<FramePtr> frames;
+    // The same frame gate as a cloud model: a greeting or a knowledge question
+    // is answered without an image (vision_policy.hpp).
+    if (!visual_event(event_id)) return frames;
     auto it = event_frames_.find(event_id);
     if (it == event_frames_.end() || !it->second.now) return frames;
     auto task = event_tasks_.find(event_id);
@@ -313,7 +371,12 @@ void SocNode::record_event_frames(std::uint32_t event_id) {
     }
 }
 
-void SocNode::poll_host() { core_->tick(static_cast<std::uint32_t>(now_)); }
+void SocNode::poll_host() {
+    // Pump the phone link first, as tick() does: a delegated request's result
+    // comes through the endpoint's pump callbacks and the link service.
+    if (backends_.pump) backends_.pump();
+    core_->tick(static_cast<std::uint32_t>(now_));
+}
 
 void SocNode::on_frame(const FramePtr& frame) {
     last_frame_ = frame;
@@ -374,7 +437,8 @@ void SocNode::remote_input(const AgentEvent& event) {
     copy.timestamp_ms = now_;
     if (events_.try_push(copy)) {
         askers_[copy.id] = {};
-        record_event_frames(copy.id);
+        note_visual(copy.id, copy.text.c_str());
+        if (visual_event(copy.id)) record_event_frames(copy.id);
         last_busy_ = now_;
     }
 }
@@ -397,11 +461,10 @@ std::uint32_t SocNode::ask(const std::string& text, Escalation where) {
         return 0;
     }
     askers_[event.id] = {current_app_, where};
-    // A request the VLM understands as a task over the frame (describe,
-    // translate, classify, or a question about motion) is shown the frame by
-    // a model asked directly; plain chat is not.
-    event_visual_[event.id] = plan_vlm(text.c_str()).task != VlmTask::ask;
-    while (event_visual_.size() > 32) event_visual_.erase(event_visual_.begin());
+    // Whether a model shown this event gets the frame is the vision policy's
+    // call (vision_policy.hpp): fixed visual tasks and questions about the
+    // scene do, greetings and knowledge questions do not.
+    note_visual(event.id, text.c_str());
     if (pending_anchor_.on) {
         anchors_[event.id] = pending_anchor_;
         pending_anchor_ = CaptionAnchor{};
@@ -410,7 +473,7 @@ std::uint32_t SocNode::ask(const std::string& text, Escalation where) {
     while (askers_.size() > 32) {
         askers_.erase(askers_.begin());
     }
-    record_event_frames(event.id);
+    if (visual_event(event.id)) record_event_frames(event.id);
     if (backends_.mirror) {
         backends_.mirror(link::soc_event_frame(event));
     }

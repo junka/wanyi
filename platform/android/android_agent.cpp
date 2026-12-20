@@ -434,6 +434,9 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
     std::unique_ptr<link::IPairingStore> pairings;
     std::unique_ptr<link::LinkEndpoint> link;
     std::unique_ptr<link::PhoneContextEngine> serve_context;
+    // Frames sent by the glasses over the link, in memory only (never
+    // persisted, separate from the phone's own event images).
+    link::LinkImageStore serve_images;
     std::unique_ptr<link::LinkService> service;
     link::LinkState last_link_state = link::LinkState::stopped;
     std::string last_link_detail;
@@ -920,10 +923,12 @@ bool AndroidAgent::start(std::string& error) {
                 chat.api_key = config.api_key;
                 chat.base_url = config.base_url;
                 chat.model = config.model;
+                chat.vision = config.supports_vision;
                 chat.per_request_tools = true;
                 impl.serve_engine = std::make_unique<openai::CurlChatInferenceEngine>(chat);
                 auto* raw = static_cast<openai::CurlChatInferenceEngine*>(
                     impl.serve_engine.get());
+                raw->set_image_lookup(link::link_image_lookup(impl_ptr->serve_images));
                 impl.serve_error = [raw] { return raw->last_error(); };
             } else {
                 claude::ClaudeConfig claude;
@@ -934,6 +939,7 @@ bool AndroidAgent::start(std::string& error) {
                 impl.serve_engine = std::make_unique<claude::ClaudeInferenceEngine>(claude);
                 auto* raw = static_cast<claude::ClaudeInferenceEngine*>(
                     impl.serve_engine.get());
+                raw->set_image_lookup(link::link_image_lookup(impl_ptr->serve_images));
                 impl.serve_error = [raw] { return raw->last_error(); };
             }
             if (config.use_openai_api) {
@@ -1025,7 +1031,8 @@ bool AndroidAgent::start(std::string& error) {
             impl.serve_context->set_lookup(lookup_);
             impl.serve_context->set_maps(maps_);
             impl.service = std::make_unique<link::LinkService>(
-                *impl.link, *impl.serve_router, *impl.serve_context, impl.serve_error);
+                *impl.link, *impl.serve_router, *impl.serve_context, impl.serve_error,
+                &impl_ptr->serve_images);
         }
 #endif
         if (!impl.service) {

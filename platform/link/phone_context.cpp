@@ -211,6 +211,9 @@ PollStatus PhoneContextEngine::poll(RequestId id, AgentDecision& decision) noexc
             }
             step.failed = false;
             step.result.assign(result.c_str(), utf8_cut(result, step.result.capacity()));
+            // Keep the backend's continuation handle so a replayed model turn
+            // (Claude thinking blocks) stays valid across the phone's own tool.
+            step.continuation = d.continuation;
             ++phone_tool_calls_;
             if (note_) note_("手机执行 " + std::string(d.tool_name.c_str()) + "(" + args + ")：" + result);
             if (inner_.submit(r, slot->inner)) return PollStatus::pending;

@@ -31,6 +31,9 @@ public:
     using ImageLookup = std::function<std::vector<claude::ImageInput>(std::uint32_t event_id)>;
     void set_image_lookup(ImageLookup lookup);
     const std::string& last_error() const noexcept { return last_error_; }
+    const char* failure_detail() const noexcept override {
+        return last_error_.empty() ? nullptr : last_error_.c_str();
+    }
 
 private:
     struct Impl;

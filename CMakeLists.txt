@@ -296,6 +296,8 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
             include/agent/types.hpp
             include/agent/fixed_text.hpp
             sim/glasses/app_api.hpp
+            sim/glasses/vlm_prompts.hpp
+            sim/glasses/vision_policy.hpp
             sim/glasses/app_ipc.hpp
             sim/glasses/app_client.hpp
             sim/glasses/app_permissions.hpp
@@ -473,6 +475,9 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
 endif()
 
 if(AGENT_BUILD_LINUX_DEMO)
+    add_executable(wanyi_device_sim app/device_sim.cpp)
+    target_link_libraries(wanyi_device_sim PRIVATE agent_device_sim)
+
     add_executable(wanyi_glasses_sim app/glasses_sim.cpp)
     target_link_libraries(wanyi_glasses_sim PRIVATE glasses_sim)
 
@@ -504,8 +509,34 @@ if(AGENT_BUILD_LINUX_DEMO)
     endif()
 endif()
 
+# Layer 2 device-side simulation (docs/device-sim.md): the minimal MCU
+# firmware loop and SoC Linux software loop on the real IPC frame wire.
+if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
+    add_library(agent_device_sim
+        sim/device/device_link.cpp
+        sim/device/device_mcu.cpp
+        sim/device/device_soc.cpp
+        sim/device/device_node.cpp
+        sim/glasses/ipc.cpp
+        sim/glasses/sim_types.cpp
+    )
+    target_include_directories(agent_device_sim PUBLIC
+        sim/device
+        sim/glasses
+    )
+    target_link_libraries(agent_device_sim PUBLIC agent_core agent_linux)
+    target_compile_features(agent_device_sim PUBLIC cxx_std_17)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(agent_device_sim PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
 if(AGENT_BUILD_TESTS)
     enable_testing()
+    add_executable(device_sim_tests tests/device_sim_tests.cpp)
+    target_link_libraries(device_sim_tests PRIVATE agent_device_sim)
+    add_test(NAME device_sim_tests COMMAND device_sim_tests)
+
     add_executable(agent_core_tests tests/core_tests.cpp)
     target_link_libraries(agent_core_tests PRIVATE agent_linux)
     add_test(NAME agent_core_tests COMMAND agent_core_tests)

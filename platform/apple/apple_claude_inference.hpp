@@ -47,6 +47,9 @@ public:
     void set_image_lookup(ImageLookup lookup);
     // Diagnostic for the most recent failure. Never contains the API key.
     const std::string& last_error() const noexcept { return last_error_; }
+    const char* failure_detail() const noexcept override {
+        return last_error_.empty() ? nullptr : last_error_.c_str();
+    }
 
 private:
     struct Impl;

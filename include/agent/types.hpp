@@ -314,6 +314,30 @@ struct ToolCatalog {
     }
 };
 
+// Media type of an image attached beside a request.
+enum class ImageMediaType : std::uint8_t {
+    none,
+    jpeg,
+    png,
+    webp,
+    gif,
+};
+
+// Metadata of an image attached beside a request: a 448x448 frame for a
+// visual task, carried like RealtimeMediaView / ImageLookup. The bytes never
+// live in this value type (it stays small enough to copy into a turn slot);
+// platforms keep them and hand them to the transport for the request's event.
+// bytes is the encoded (base64) byte count when known (0 before a transport
+// measures it).
+struct RequestImage {
+    ImageMediaType media_type = ImageMediaType::none;
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+    std::uint32_t bytes = 0;
+
+    bool present() const noexcept { return media_type != ImageMediaType::none; }
+};
+
 struct InferenceRequest {
     TaskId task_id = 0;
     TaskSnapshot task;
@@ -331,6 +355,9 @@ struct InferenceRequest {
     // phone's sensors appended by the phone (docs/phone-context.md). Shown
     // to the model as its own section; empty for most requests.
     MemoryText device_context;
+    // The frame attached to this request, if any (metadata only; the
+    // platform keeps the bytes beside the request).
+    RequestImage image;
 };
 
 struct RemoteRequest {

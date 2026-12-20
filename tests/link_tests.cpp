@@ -324,6 +324,99 @@ bool test_codec() {
     return ok;
 }
 
+// Image frames: optional in the wire format (old frames byte-identical), the
+// size cap, the metadata in InferenceRequest, and the bounded memory-only store.
+bool test_codec_image() {
+    InferenceRequest request;
+    request.task_id = 3;
+    request.event.id = 7;
+    request.event.text.assign("前面有人吗");
+    link::RequestImageData image;
+    image.media_type = ImageMediaType::jpeg;
+    image.width = 448;
+    image.height = 448;
+    image.base64 = "/9j/AAAA";
+
+    std::string wire;
+    std::string error;
+    bool ok = expect(link::write_inference_request(wire, request, &image, &error) &&
+                         wire.find("\"image\"") != std::string::npos,
+                     "an image is written when present");
+    link::json::Value value;
+    InferenceRequest back;
+    link::RequestImageData back_image;
+    ok = expect(link::json::parse(wire, value, error) &&
+                    link::read_inference_request(value, back, &back_image, &error) &&
+                    back.image.present() && back.image.media_type == ImageMediaType::jpeg &&
+                    back.image.width == 448 && back.image.height == 448 &&
+                    back.image.bytes == image.base64.size() && back_image.present() &&
+                    back_image.base64 == image.base64 &&
+                    link::image_media_type_name(back_image.media_type) == std::string("image/jpeg") &&
+                    link::image_media_type_from_name("image/jpeg") == ImageMediaType::jpeg,
+                "the image metadata and bytes round-trip") &&
+         ok;
+    // Reading without an image output still yields the metadata; the bytes
+    // are dropped when the caller does not ask for them.
+    ok = expect(link::json::parse(wire, value, error) &&
+                    link::read_inference_request(value, back) && back.image.present(),
+                "metadata arrives even without an image output") &&
+         ok;
+
+    std::string plain;
+    ok = expect(link::write_inference_request(plain, request) &&
+                    plain.find("image") == std::string::npos,
+                "without an image the frame is unchanged (older peers)") && ok;
+
+    link::RequestImageData huge = image;
+    huge.base64.assign(link::kMaxImageBase64Bytes + 1, 'A');
+    std::string refused;
+    error.clear();
+    ok = expect(!link::write_inference_request(refused, request, &huge, &error) &&
+                    error == "图片过大" && refused.empty(),
+                "an image over the cap is refused, not sent") &&
+         ok;
+    std::string too_big_wire;
+    link::write_inference_request(too_big_wire, request);
+    const std::string too_big_json =
+        too_big_wire.substr(0, too_big_wire.size() - 1) +
+        ",\"image\":{\"type\":1,\"width\":448,\"height\":448,\"data\":\"" +
+        std::string(link::kMaxImageBase64Bytes + 4, 'A') + "\"}}";
+    error.clear();
+    ok = expect(link::json::parse(too_big_json, value, error) &&
+                    !link::read_inference_request(value, back, nullptr, &error) &&
+                    error == "图片过大",
+                "a received image over the cap is rejected with a reason") &&
+         ok;
+    const std::string bad_image =
+        too_big_wire.substr(0, too_big_wire.size() - 1) +
+        ",\"image\":{\"type\":9,\"width\":448,\"height\":448,\"data\":\"AAAA\"}}";
+    ok = expect(link::json::parse(bad_image, value, error) &&
+                    !link::read_inference_request(value, back),
+                "an unknown image media type is rejected") &&
+         ok;
+
+    link::LinkImageStore store;
+    store.put(1, image);
+    link::RequestImageData got;
+    ok = expect(store.size() == 1 && store.get(1, got) && got.base64 == image.base64,
+                "the link image store keeps the frame") &&
+         ok;
+    for (std::uint32_t id = 2; id <= 6; ++id) store.put(id, image);
+    ok = expect(store.size() == link::LinkImageStore::kCapacity && !store.get(1, got) &&
+                    store.get(6, got),
+                "the store is bounded and drops the oldest") &&
+         ok;
+    const auto lookup = link::link_image_lookup(store);
+    const std::vector<claude::ImageInput> inputs = lookup(6);
+    ok = expect(inputs.size() == 1 && inputs[0].media_type == "image/jpeg" &&
+                    inputs[0].base64 == image.base64 && lookup(1).empty(),
+                "the image lookup returns the stored frame for its event") &&
+         ok;
+    store.clear();
+    ok = expect(store.empty() && lookup(6).empty(), "clearing drops every frame") && ok;
+    return ok;
+}
+
 bool test_pairing() {
     link::MemoryPairingStore soc_store;
     link::MemoryPairingStore phone_store;
@@ -544,6 +637,241 @@ bool test_remote_core() {
     return ok;
 }
 
+// A phone engine that records the image lookup it sees, like the real Claude /
+// OpenAI engines do at submit time; pending_polls controls when it answers.
+class ImageCaptureEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        if (fail_submit) return false;
+        seen.push_back(request);
+        if (images) image_seen.push_back(images(request.event.id));
+        id = static_cast<RequestId>(seen.size());
+        last_id = id;
+        active = true;
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        if (!active || id != last_id) return PollStatus::failed;
+        if (pending_polls > 0) {
+            --pending_polls;
+            return PollStatus::pending;
+        }
+        active = false;
+        decision = AgentDecision{};
+        decision.kind = DecisionKind::reply;
+        decision.text.assign("captured");
+        return PollStatus::ready;
+    }
+    void cancel(RequestId id) noexcept override {
+        if (active && id == last_id) {
+            active = false;
+            ++cancels;
+        }
+    }
+    const char* failure_detail() const noexcept override {
+        return fail_reason.empty() ? nullptr : fail_reason.c_str();
+    }
+    std::function<std::vector<claude::ImageInput>(std::uint32_t)> images;
+    std::vector<InferenceRequest> seen;
+    std::vector<std::vector<claude::ImageInput>> image_seen;
+    std::vector<std::uint32_t> cancelled;
+    bool fail_submit = false;
+    std::string fail_reason;
+    int pending_polls = 0;
+    int cancels = 0;
+    RequestId last_id = 0;
+    bool active = false;
+};
+
+// Images over the real loopback link: the infer frame carries one image, the
+// phone keeps it in memory only while the job runs, hands it to its engine's
+// lookup, and drops it when the job finishes, is cancelled or the link drops.
+// Also: failure reasons travel to the glasses; an oversized image is refused.
+bool test_link_image() {
+    link::MemoryPairingStore soc_store;
+    link::MemoryPairingStore phone_store;
+    link::LinkEndpoint soc_link(soc_config(soc_store));
+    std::string error;
+    bool ok = expect(soc_link.start(error), "the SoC listens");
+    auto phone_link = std::make_unique<link::LinkEndpoint>(
+        phone_config(phone_store, soc_link.status().port, "123456"));
+    phone_link->start(error);
+    ok = expect(wait_for([&] { return phone_link->connected() && soc_link.connected(); }),
+                "the pair connects") &&
+         ok;
+
+    ImageCaptureEngine engine;
+    link::LinkImageStore store;
+    engine.images = link::link_image_lookup(store);
+    linux_port::StubTaskRouter phone_router;
+    auto service = std::make_unique<link::LinkService>(*phone_link, phone_router, engine, nullptr,
+                                                       &store);
+    link::LinkRemote remote(soc_link, 5000);
+    link::LinkInferenceEngine inference(remote);
+    const link::RequestImageData jpeg{ImageMediaType::jpeg, 448, 448, "/9j/AAAA"};
+    inference.set_image_source([&jpeg](const InferenceRequest& request,
+                                       link::RequestImageData& out) {
+        if (request.event.id != 11) return false;
+        out = jpeg;
+        return true;
+    });
+
+    const auto pump = [&] {
+        remote.pump({});
+        link::LinkMessage message;
+        while (phone_link->receive(message)) service->handle(message);
+        service->poll();
+    };
+    const auto run_until_ready = [&](RequestId id, AgentDecision& decision) {
+        return wait_for([&] {
+            pump();
+            const PollStatus status = inference.poll(id, decision);
+            if (status == PollStatus::pending) return false;
+            return status == PollStatus::ready || status == PollStatus::failed;
+        });
+    };
+
+    InferenceRequest request;
+    request.event.id = 11;
+    request.event.text.assign("前面有人吗");
+    request.image = RequestImage{ImageMediaType::jpeg, 448, 448,
+                                 static_cast<std::uint32_t>(jpeg.base64.size())};
+    RequestId id = 0;
+    AgentDecision decision;
+    ok = expect(inference.submit(request, id), "the SoC sends the request with its image") && ok;
+    ok = expect(wait_for([&] { pump(); return engine.last_id != 0 && engine.image_seen.size() == 1; }),
+                "the phone receives and looks up the image") &&
+         ok;
+    ok = expect(engine.image_seen[0].size() == 1 &&
+                    engine.image_seen[0][0].media_type == "image/jpeg" &&
+                    engine.image_seen[0][0].base64 == jpeg.base64 &&
+                    engine.seen[0].image.present() &&
+                    engine.seen[0].image.media_type == ImageMediaType::jpeg &&
+                    engine.seen[0].image.bytes == jpeg.base64.size(),
+                "the image bytes and metadata reach the phone's engine") &&
+         ok;
+    ok = expect(run_until_ready(id, decision) && decision.kind == DecisionKind::reply &&
+                    std::string(decision.text.c_str()) == "captured",
+                "the phone answers") &&
+         ok;
+    ok = expect(store.empty() && service->images().empty(),
+                "the phone drops the image once the job is answered") &&
+         ok;
+
+    // A text-only event has no image and no stored entry.
+    engine.last_id = 0;
+    InferenceRequest text_request;
+    text_request.event.id = 12;
+    text_request.event.text.assign("今天天气怎么样");
+    ok = expect(inference.submit(text_request, id), "the SoC sends a text request") && ok;
+    ok = expect(run_until_ready(id, decision) && engine.last_id != 0 &&
+                    engine.image_seen.size() == 2 && engine.image_seen[1].empty() && store.empty(),
+                "a text request carries no image") &&
+         ok;
+
+    // Cancel drops the image and cancels the phone's job.
+    engine.pending_polls = 1000;
+    engine.last_id = 0;
+    ok = expect(inference.submit(request, id), "the SoC sends a pending request") && ok;
+    ok = expect(wait_for([&] { pump(); return engine.last_id != 0; }) && store.size() == 1,
+                "the image waits in the phone's store while the job runs") &&
+         ok;
+    inference.cancel(id);
+    ok = expect(wait_for([&] { pump(); return engine.cancels == 1 && store.empty(); }),
+                "cancelling a job drops its image on the phone") &&
+         ok;
+    engine.pending_polls = 0;
+
+    // The phone engine's failure detail reaches the glasses as last_error.
+    engine.fail_submit = true;
+    engine.fail_reason = "missing API key";
+    ok = expect(inference.submit(text_request, id), "the SoC submits to the failing engine") && ok;
+    ok = expect(wait_for([&] {
+                    pump();
+                    const PollStatus status = inference.poll(id, decision);
+                    return status == PollStatus::failed;
+                }),
+                "the failed submit is reported") &&
+         ok;
+    ok = expect(inference.last_error().find("手机模型不可用：missing API key") != std::string::npos,
+                "the phone's failure detail travels back to the glasses") &&
+         ok;
+    engine.fail_submit = false;
+    engine.fail_reason.clear();
+
+    // An oversized image is refused by the SoC before a frame is sent.
+    link::LinkInferenceEngine big_engine(remote);
+    big_engine.set_image_source([&jpeg](const InferenceRequest&, link::RequestImageData& out) {
+        out = jpeg;
+        out.base64.assign(link::kMaxImageBase64Bytes + 1, 'A');
+        return true;
+    });
+    RequestId big_id = 0;
+    ok = expect(!big_engine.submit(request, big_id) &&
+                    std::string(big_engine.failure_detail() ? big_engine.failure_detail() : "") ==
+                        "图片过大",
+                "an oversized image fails with a reason instead of sending") &&
+         ok;
+
+    // The phone rejects an oversized image frame with a reason the glasses
+    // can read (a peer that does not enforce the cap itself).
+    std::string wire;
+    link::write_inference_request(wire, text_request);
+    const std::string huge_wire =
+        wire.substr(0, wire.size() - 1) +
+        ",\"image\":{\"type\":1,\"width\":448,\"height\":448,\"data\":\"" +
+        std::string(link::kMaxImageBase64Bytes + 4, 'A') + "\"}}";
+    link::LinkMessage huge;
+    huge.type = "infer";
+    huge.json = "{\"type\":\"infer\",\"id\":77,\"request\":" + huge_wire + "}";
+    ok = expect(service->handle(huge), "the phone receives the oversized frame") && ok;
+    link::LinkMessage reply;
+    ok = expect(wait_for([&] { return soc_link.receive(reply); }) &&
+                    reply.type == "infer_result" &&
+                    reply.json.find("\"ok\":false") != std::string::npos &&
+                    reply.json.find("图片过大") != std::string::npos,
+                "the phone answers with ok:false and the image reason") &&
+         ok;
+
+    // A timed-out call sends cancel to the phone (its job is cancelled).
+    {
+        link::LinkRemote short_remote(soc_link, 30);
+        link::LinkInferenceEngine short_inference(short_remote);
+        engine.pending_polls = 1000;
+        engine.last_id = 0;
+        RequestId short_id = 0;
+        ok = expect(short_inference.submit(text_request, short_id), "short-timeout submit") && ok;
+        ok = expect(wait_for([&] { pump(); return engine.last_id != 0; }),
+                    "the phone starts the job") &&
+             ok;
+        PollStatus status = PollStatus::pending;
+        const auto short_pump = [&] {
+            short_remote.pump({});
+            link::LinkMessage message;
+            while (phone_link->receive(message)) service->handle(message);
+            service->poll();
+        };
+        ok = expect(wait_for([&] {
+                        short_pump();
+                        status = short_inference.poll(short_id, decision);
+                        return status != PollStatus::pending;
+                    }),
+                    "the call times out") &&
+             ok;
+        ok = expect(status == PollStatus::failed &&
+                        short_inference.last_error() == "手机响应超时",
+                    "a timeout fails with the timeout reason") &&
+             ok;
+        ok = expect(wait_for([&] { short_pump(); return engine.cancels == 2; }),
+                    "the timed-out call sends cancel, so the phone stops the job") &&
+             ok;
+        engine.pending_polls = 0;
+    }
+
+    service.reset();
+    return ok;
+}
+
 bool test_soc_input() {
     AgentEvent event;
     std::string error;
@@ -681,6 +1009,57 @@ bool test_phone_context() {
     ok = expect(old_wire.find("device_context") == std::string::npos && claude::json::parse(old_wire, v, error) &&
                     link::read_inference_request(v, back) && back.device_context.empty(),
                 "without context the frame is unchanged (older peers)") && ok;
+    return ok;
+}
+
+// PhoneContextEngine keeps the backend's continuation handle on a step it
+// answered itself, so a model turn replayed across the phone's tool stays valid
+// (Claude thinking blocks key on it). The scripted backend hands one out.
+class ContinuationEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        seen.push_back(request);
+        id = static_cast<RequestId>(seen.size());
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        decision = AgentDecision{};
+        const InferenceRequest& r = seen[id - 1];
+        if (r.steps.count == 0) {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("phone_sensors");
+            decision.tool_args.assign("place");
+            decision.continuation = 4242;
+        } else {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("echo");
+            decision.tool_args.assign("x");
+            decision.continuation = 99;
+        }
+        return PollStatus::ready;
+    }
+    void cancel(RequestId) noexcept override {}
+    std::vector<InferenceRequest> seen;
+};
+
+bool test_phone_context_continuation() {
+    FakePhoneSensors sensors;
+    ContinuationEngine inner;
+    link::PhoneContextEngine engine(inner, sensors);
+    InferenceRequest request;
+    request.event.text.assign("这家店在哪");
+    RequestId id = 0;
+    AgentDecision d;
+    bool ok = expect(engine.submit(request, id), "the phone engine accepts the request");
+    ok = expect(engine.poll(id, d) == PollStatus::pending, "phone_sensors is answered on the phone") && ok;
+    ok = expect(inner.seen.size() == 2 && inner.seen[1].steps.count == 1 &&
+                    inner.seen[1].steps.items[0].continuation == 4242,
+                "the step the phone answered carries the backend's continuation handle") &&
+         ok;
+    ok = expect(engine.poll(id, d) == PollStatus::ready && d.kind == DecisionKind::call_tool &&
+                    d.continuation == 99 && std::string(d.tool_name.c_str()) == "echo",
+                "the glasses tool's own continuation still reaches the glasses") &&
+         ok;
     return ok;
 }
 
@@ -855,6 +1234,88 @@ bool test_phone_agent() {
     for (int i = 0; i < 8 && status == PollStatus::pending; ++i) status = forward_engine.poll(id, decision);
     ok = expect(status == PollStatus::ready && forwarder.cloud_count() == 1 && forwarder.local_count() == 0,
                 "with no on-device model, the request goes to the cloud engine") &&
+         ok;
+    return ok;
+}
+
+// The phone's cloud tier passes through PhoneContextEngine like the local
+// tier: the cloud model gets the phone's scene context and tools, phone tool
+// calls are answered on the phone, and a glasses tool call goes back to the
+// glasses instead of being dropped on the floor.
+class CloudToolEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        seen.push_back(request);
+        id = static_cast<RequestId>(seen.size());
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        decision = AgentDecision{};
+        const InferenceRequest& r = seen[id - 1];
+        if (r.steps.count == 0) {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("phone_sensors");
+            decision.tool_args.assign("place");
+        } else if (r.steps.count == 1) {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("echo");
+            decision.tool_args.assign("from cloud");
+        } else {
+            decision.kind = DecisionKind::reply;
+            const std::string reply =
+                std::string("云端看到: ") + r.steps.items[1].result.c_str();
+            decision.text.assign_prefix(reply.data(), reply.size());
+        }
+        return PollStatus::ready;
+    }
+    void cancel(RequestId) noexcept override {}
+    std::vector<InferenceRequest> seen;
+};
+
+bool test_phone_agent_cloud_context() {
+    linux_port::StubInferenceEngine local;
+    CloudToolEngine cloud;
+    FakePhoneSensors sensors;
+    link::PhoneAgent agent(local, &cloud, &sensors, nullptr);
+    link::PhoneEngine engine(agent);
+    InferenceRequest request;
+    request.event.text.assign("前面那家店在哪个区");
+    request.task.sync = SyncScope::cloud;
+    request.device_context.assign("glasses scene: commerce/dining (消费 › 用餐)\n");
+    RequestId id = 0;
+    bool ok = expect(engine.submit(request, id), "the cloud-tier request is accepted");
+    AgentDecision d;
+    PollStatus status = PollStatus::pending;
+    for (int i = 0; i < 8 && status == PollStatus::pending; ++i) status = engine.poll(id, d);
+    ok = expect(status == PollStatus::ready && agent.cloud_count() == 1 && agent.local_count() == 0,
+                "the cloud tier answers and is counted as cloud") &&
+         ok;
+    ok = expect(d.kind == DecisionKind::call_tool && std::string(d.tool_name.c_str()) == "echo" &&
+                    std::string(d.tool_args.c_str()) == "from cloud",
+                "a glasses tool call from the cloud tier reaches the glasses") &&
+         ok;
+    ok = expect(cloud.seen.size() == 2 &&
+                    std::string(cloud.seen[0].device_context.c_str()).find("phone place: 星巴克") !=
+                        std::string::npos &&
+                    cloud.seen[1].steps.count == 1 &&
+                    std::string(cloud.seen[1].steps.items[0].result.c_str()).find("上海市黄浦区") !=
+                        std::string::npos,
+                "the cloud model gets the phone's context; its phone_sensors call ran on the phone") &&
+         ok;
+    // The next request (the glasses' continuation with the tool result) is
+    // answered from the cloud with the step in place.
+    InferenceRequest continuation = request;
+    continuation.steps.count = 2;
+    continuation.steps.items[0].name.assign("phone_sensors");
+    continuation.steps.items[0].result.assign("phone place: 星巴克");
+    continuation.steps.items[1].name.assign("echo");
+    continuation.steps.items[1].result.assign("tool: from cloud");
+    ok = expect(engine.submit(continuation, id), "the continuation is accepted") && ok;
+    status = PollStatus::pending;
+    for (int i = 0; i < 8 && status == PollStatus::pending; ++i) status = engine.poll(id, d);
+    ok = expect(status == PollStatus::ready && d.kind == DecisionKind::reply &&
+                    std::string(d.text.c_str()).find("云端看到") == 0 && agent.cloud_count() == 2,
+                "the cloud continuation replies with the glasses tool result") &&
          ok;
     return ok;
 }
@@ -2068,13 +2529,17 @@ int main() {
     ok = test_noise() && ok;
     ok = test_link_is_encrypted() && ok;
     ok = test_codec() && ok;
+    ok = test_codec_image() && ok;
     ok = test_capability_lists() && ok;
     ok = test_soc_input() && ok;
     ok = test_pairing() && ok;
     ok = test_remote_core() && ok;
+    ok = test_link_image() && ok;
     ok = test_phone_context() && ok;
+    ok = test_phone_context_continuation() && ok;
     ok = test_phone_lookup() && ok;
     ok = test_phone_agent() && ok;
+    ok = test_phone_agent_cloud_context() && ok;
     ok = test_ancs() && ok;
     ok = test_notify_filter() && ok;
     ok = test_phone_notice_mapping() && ok;

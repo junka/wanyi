@@ -13,6 +13,7 @@
 
 #include "agent/platform.hpp"
 #include "models.hpp"
+#include "vision_policy.hpp"
 #include "vlm_prompts.hpp"
 
 #include <array>
@@ -21,6 +22,38 @@
 #include <string>
 
 namespace agent::glasses {
+
+// Why a tier answered an event (the decision trace: log line, tests, eval).
+enum class TierReason : std::uint8_t {
+    unknown,
+    continuation,         // tool steps continue on the tier that started the turn
+    local_pinned,         // the app pinned local (and the policy allows it)
+    local_available,      // automatic: the policy allows local and the model can take it
+    policy_remote_only,   // the vision policy forbids the small model
+    local_declined,       // the local model cannot answer; a remote tier takes it
+    phone_pinned,         // the app pinned the phone
+    cloud_pinned,         // the app pinned the cloud
+    pinned_absent_local,  // the pinned remote tier is away; the local model stands in
+    no_backend,           // nothing reachable: offline reply
+    submit_failed,        // the chosen backend refused submission: offline reply
+};
+
+const char* tier_reason_name(TierReason reason) noexcept;
+
+// One event's routing decision, kept for the route log and the report.
+struct TierDecision {
+    Escalation tier = Escalation::automatic;  // who answered (automatic: offline)
+    TierReason reason = TierReason::unknown;
+    VlmTask task = VlmTask::ask;
+    VisionTier policy = VisionTier::local_first;
+    Escalation preferred = Escalation::automatic;  // first remote candidate tried
+    bool fallback = false;    // the preferred/pinned tier was unavailable
+    bool local_engine = false;  // the real local model (not SimLocalLlm) answered
+};
+
+// A short description for the route log:
+// "策略 local_first（ask）：local_available，真实模型".
+std::string tier_decision_text(const TierDecision& decision);
 
 // The SoC's own model as it runs on the target NPU: the answer comes from a
 // real model on the host (llama.cpp serving the same weights), the timing
@@ -40,7 +73,7 @@ public:
     using Clock = std::function<SimTime()>;
     using Available = std::function<bool()>;
     using HintLookup = std::function<Escalation(std::uint32_t event_id)>;
-    using RouteNote = std::function<void(std::uint32_t event_id, Escalation tier)>;
+    using RouteNote = std::function<void(std::uint32_t event_id, const TierDecision& decision)>;
     // The frames (sequence numbers, oldest first) a local request shows the
     // model for its task; the same frames the host model is sent.
     using VlmFrames = std::function<std::vector<std::uint32_t>(std::uint32_t event_id, VlmTask task)>;
@@ -48,6 +81,9 @@ public:
     // What the glasses know about the moment, for requests they delegate
     // (InferenceRequest::device_context: scene, motion, ambient sound).
     using DeviceContext = std::function<std::string(std::uint32_t event_id)>;
+    // Metadata of the frame attached to a delegated request, if any (the
+    // bytes stay with the platform; RequestImage carries only the shape).
+    using ImageInfo = std::function<RequestImage(std::uint32_t event_id)>;
 
     TieredInferenceEngine(ILocalLlm& local, Clock clock) : local_(local), clock_(std::move(clock)) {}
 
@@ -85,6 +121,7 @@ public:
     void set_vlm_frames(VlmFrames frames) { vlm_frames_ = std::move(frames); }
     void set_cost_note(CostNote note) { cost_note_ = std::move(note); }
     void set_device_context(DeviceContext context) { device_context_ = std::move(context); }
+    void set_image_info(ImageInfo info) { image_info_ = std::move(info); }
     // Watch mode: the SoC encodes a frame into the ViT cache; NPU time counts.
     void watch_encode(std::uint32_t frame) { npu_ms_ += vlm_.encode(frame); }
     const VlmCacheModel& vlm_cache() const { return vlm_; }
@@ -103,6 +140,8 @@ public:
 
     // Which tier answered the given event (automatic when unknown).
     Escalation tier_of(std::uint32_t event_id) const;
+    // The full decision (tier + why) for an event; default when unknown.
+    TierDecision tier_decision(std::uint32_t event_id) const;
     std::uint32_t count(Escalation tier) const { return counts_[static_cast<int>(tier)]; }
     bool local_busy() const;
 
@@ -126,7 +165,7 @@ private:
     Slot* find(RequestId id) noexcept;
     IInferenceEngine* engine_for(Escalation tier) const;
     bool available(Escalation tier) const;
-    void note(std::uint32_t event_id, Escalation tier);
+    void note(std::uint32_t event_id, const TierDecision& decision, bool counted);
 
     ILocalLlm& local_;
     Clock clock_;
@@ -139,7 +178,7 @@ private:
     RouteNote note_;
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;
-    std::map<std::uint32_t, Escalation> tiers_;  // event id -> tier (bounded below)
+    std::map<std::uint32_t, TierDecision> tiers_;  // event id -> decision (bounded below)
     std::array<std::uint32_t, 4> counts_{};
     IInferenceEngine* local_engine_ = nullptr;
     LocalModelTiming timing_;
@@ -147,6 +186,7 @@ private:
     VlmFrames vlm_frames_;
     CostNote cost_note_;
     DeviceContext device_context_;
+    ImageInfo image_info_;
     SimTime npu_ms_ = 0;
     SimTime cpu_ms_ = 0;
     std::string local_error_;

@@ -30,7 +30,7 @@
    - SoC 本地中模型（`ILocalLlm`）能答且允许，就本地答；
    - 否则按策略交给手机 Agent 或云端大模型，谁可达用谁（默认手机优先：手机上有用户的记忆，也是手机付模型费用）；
    - 都不可达时给出明确的离线回复，不编造答案。
-   应用可以用 `Escalation` 指定某一级，例如认人提醒指定手机，“看一看”指定本地。同一轮的工具调用会留在发起它的那一级。
+   应用可以用 `Escalation` 指定某一级，例如认人提醒指定手机，“看一看”指定本地。同一轮的工具调用会留在发起它的那一级。每次路由在日志里留下决策行 `事件 N 交给 …（策略 <档>（<任务>）：<原因>）`，原因和评估基线见 [soc-prompts.md](soc-prompts.md) 8.1–8.2。
 4. **回到休眠**：SoC 空闲 6 秒后关闭 CSI、通知 MCU 并挂起到内存；显示屏由 MCU 驱动，SoC 休眠时照常可用。
 
 ## 2. 视频输入与眼镜画面
@@ -153,8 +153,10 @@ SESSION_VIDEO=sim/media/pov/walk_nanjing_road.mp4 sim/tools/make_session.sh sim/
 眼镜在路上走着，没人轻触也没人说话，它也会自己抬头看一眼：MCU 的小模型新加了一个“道路”标签（`Label::road`），去抖后（2 帧 / 2.5 秒，然后静默 1 分钟，走完同一条街只问一次）唤醒 SoC。SoC 唤醒后先用中模型把这一帧归到“出行 › 街道”（`scene_taxonomy` 的规则），再由 `前方道路` 应用（`RoadWatcher`）把当前帧交给看图模型：
 
 - SoC 有本地图文模型（`--soc-vlm`）时交给本地；
-- 否则交给 SoC 直连的云端模型（`--cloud claude|openai`，请求带图，见下）；
-- 手机经链路只传文本、不传帧，所以不交给手机；两者都没有时只记录中模型的描述，不编造。
+- 否则按 `prefer_phone`（`--prefer phone|cloud`，默认手机优先）在可达的远端里选：手机路径（`--phone` / `--phone-service` / `--phone-sim`，经链路带一帧）或 SoC 直连的云端模型（`--cloud claude|openai`，请求带图，见下）；首选远端不可达或拒绝提交时，另一个远端自动兜底（`submit_failed` 只在两个远端都失败后出现）；
+- 都不可用时只记录中模型的描述，不编造。
+
+选择由能力策略表（`sim/glasses/vision_policy.hpp` 的 `vision_side_for`）统一给出，应用和路由器共用同一张表：本地是否可接任务、手机是否在线、直连云端是否可用、`prefer_phone` 四个输入，输出 `local` / `phone` / `cloud` / `none`。
 
 回答以字幕显示、不朗读，避免打断通话或与人交谈。示例（`make_session.sh … road_watch` 生成）：
 
@@ -163,7 +165,7 @@ SESSION_VIDEO=sim/media/pov/walk_nanjing_road.mp4 sim/tools/make_session.sh sim/
 ./build-strict/wanyi_glasses_sim --session sim/sessions/road_watch.tar --until 70 --cloud claude   # 交给云端看图
 ```
 
-**云端看图**：`--cloud` 配的是 Claude / OpenAI 兼容引擎，也可以被 SoC 直接拿来看图。只有当请求是“关于画面”的（`[场景]`、`[道路]`、`[翻译]`、`[分类]`，即 `plan_vlm` 给出 `ask` 以外的任务）时才附上当前帧（缩放成 448×448 的 JPEG），纯文字聊天不带图，不为此多付一次图像费用。手机经链路转发的请求不带图：链路帧上限 256 KiB，而且 `link_codec` 只编码文本。`SocContext::cloud_vision_model()` / `local_vision_model()` 让应用据此决定交给谁。
+**云端看图**：`--cloud` 配的是 Claude / OpenAI 兼容引擎，也可以被 SoC 直接拿来看图。是否带当前帧由能力策略表决定（`sim/glasses/vision_policy.hpp`、[soc-prompts.md](soc-prompts.md) 第 8 节）：固定视觉任务（`[场景]`、`[道路]`、`[翻译]`、`[分类]`）和关于画面的提问带图（缩放成 448×448 的 JPEG）；问候和知识类问题（天气、解释、总结等）不带图，不为此多付一次图像费用。本地真实模型用同一张表：`vlm_frames` 对不带图的事件返回空帧。手机路径用同一张表：`SocNode::event_image` 给视觉事件编一张 448×448 JPEG（base64，≤192 KiB），随 `infer` 帧的可选 `image` 发给手机（`LinkInferenceEngine::set_image_source`），手机边（`--phone-service`/真机）放进只活在任务期间的内存存储再交给手机模型；`--phone-sim` 的云引擎直接读同一张表。超过链路帧预算的图会在眼镜侧拒绝（`图片过大`），不会把半帧发出去。应用用 `SocContext::vision_side(task)` 按任务拿到统一结论（`can_see_locally(task)` / `can_see_in_cloud(task)` 等价于结论为 local / cloud）。
 
 ### 其他传感器（插件）
 

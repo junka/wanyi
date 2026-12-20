@@ -14,7 +14,8 @@
 #
 #   sim/tools/make_session.sh [out.tar] [name]
 #
-# name: nanjing_walk (default), hud_apps, run_hud, sensors, pov_taps, road_watch.
+# name: nanjing_walk (default), hud_apps, run_hud, sensors, pov_taps, road_watch,
+#       archery, vision_tiers.
 #
 # The video is synthesized here (a test pattern of the length the session
 # needs) so the sample needs no download. SESSION_VIDEO=/path/to/clip.mp4
@@ -37,7 +38,8 @@ case "$name" in
     pov_taps)     duration=75 ;;
     road_watch)   duration=75 ;;
     archery)      duration=50 ;;
-    *) echo "unknown session '$name' (nanjing_walk, hud_apps, run_hud, sensors, pov_taps, road_watch, archery)" >&2; exit 2 ;;
+    vision_tiers) duration=30 ;;
+    *) echo "unknown session '$name' (nanjing_walk, hud_apps, run_hud, sensors, pov_taps, road_watch, archery, vision_tiers)" >&2; exit 2 ;;
 esac
 
 # The archery demo is a game screen: it needs no phone traffic, notifications
@@ -45,6 +47,9 @@ esac
 # Minimal sessions skip those members; the manifest is built from what exists.
 minimal=0
 [ "$name" = "archery" ] && minimal=1
+# The vision-tier probe keeps the scenario alone: no notifications or calls
+# that would interleave with the answers the eval table reads.
+[ "$name" = "vision_tiers" ] && minimal=1
 
 # --- video: an H.264 clip, decoded by ffmpeg as the camera -----------------
 # A real first-person walk when one was fetched (sim/tools/fetch_session_video.sh
@@ -242,6 +247,21 @@ TXT
 +2s   head  turn right
 +1s   head  dwell 0 40
 +40s  end
+TXT
+    ;;
+  vision_tiers)
+    cat > "$work/scenario.txt" <<'TXT'
+# The vision-tier question set (sim/tools/eval_vision_tiers.py): one question
+# per policy row, on the same frames for every backend (local VLM, phone stub,
+# direct cloud); the last step is a foreign sign, which the translator app
+# asks as a translate task.
+3s    say   前面有人吗
++4s   say   你好
++4s   say   那辆车在靠近吗
++4s   say   今天天气怎么样
++4s   scene text PLEASE DO NOT TOUCH
++6s   scene none
++4s   end
 TXT
     ;;
 esac

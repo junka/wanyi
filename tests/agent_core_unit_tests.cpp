@@ -384,7 +384,11 @@ struct FakeInference final : IInferenceEngine {
     RequestId next_id = 0;
     RequestId active_id = 0;
     bool active = false;
+    std::string detail;
 
+    const char* failure_detail() const noexcept override {
+        return detail.empty() ? nullptr : detail.c_str();
+    }
     void push(const AgentDecision& decision) {
         if (script_count < script.size()) {
             script[script_count++] = decision;
@@ -1219,6 +1223,52 @@ bool test_inference_failures_and_invalid_decision() {
     drain(invalid);
     ok = expect(last_error_is(invalid, "invalid agent decision"), "unknown decision kind reported") &&
          ok;
+    return ok;
+}
+
+// The engine's diagnostic is appended to the core's stable error text (and
+// travels into retry notices, the advisor's context and the final response);
+// with no detail the plain text is unchanged (covered by the tests above).
+bool test_inference_failure_detail() {
+    FixedHarness submit;
+    submit.inference.fail_submit = true;
+    submit.inference.detail = "missing API key";
+    bool ok = expect(submit.events.try_push(text_event(1, "hello")), "queue accepts");
+    drain(submit);
+    ok = expect(last_error_is(submit, "inference submission failed: missing API key"),
+                "submit failure carries the engine detail") && ok;
+
+    FixedHarness poll;
+    poll.inference.status = PollStatus::failed;
+    poll.inference.detail = "HTTP 503 overloaded";
+    ok = expect(poll.events.try_push(text_event(2, "hello")), "queue accepts") && ok;
+    drain(poll);
+    ok = expect(last_error_is(poll, "inference failed: HTTP 503 overloaded"),
+                "poll failure carries the engine detail") && ok;
+
+    FixedHarness retry(ContextBudget{}, AgentTimeouts{}, AgentLimits{4, 2}, nullptr, true, true,
+                       true, true, true, false, false);
+    retry.inference.fail_polls_remaining = 100;
+    retry.inference.detail = "transport: timeout";
+    ok = expect(retry.events.try_push(text_event(3, "hello")), "queue accepts") && ok;
+    ok = expect(drive(retry), "the turn ends") && ok;
+    ok = expect(retry.output.responses[0].kind == ResponseKind::retry_notice &&
+                    retry.output.responses[0].text.equals(
+                        "retrying after error: inference failed: transport: timeout") &&
+                    retry.advisor.last_context.error != nullptr &&
+                    std::strcmp(retry.advisor.last_context.error,
+                                "inference failed: transport: timeout") == 0 &&
+                    last_error_is(retry, "inference failed: transport: timeout"),
+                "the detail reaches the retry notice, the advisor and the final error") && ok;
+
+    // An over-long detail is dropped rather than truncating the stable text.
+    FixedHarness long_detail;
+    long_detail.inference.status = PollStatus::failed;
+    long_detail.inference.detail = std::string(300, 'x');
+    ok = expect(long_detail.events.try_push(text_event(4, "hello")), "queue accepts") && ok;
+    drain(long_detail);
+    ok = expect(last_error_is(long_detail, "inference failed"),
+                "an over-capacity detail keeps the plain stable error") && ok;
     return ok;
 }
 
@@ -2680,6 +2730,7 @@ int main() {
     ok = test_context_budget_and_token_counter_failures() && ok;
     ok = test_compression_failures_and_timeout() && ok;
     ok = test_inference_failures_and_invalid_decision() && ok;
+    ok = test_inference_failure_detail() && ok;
     ok = test_remote_dispatch_failures_and_timeout() && ok;
     ok = test_tool_dispatch_failures() && ok;
     ok = test_memory_write_failures_in_finish() && ok;

@@ -1,5 +1,7 @@
 #include "models.hpp"
 
+#include "vision_policy.hpp"
+
 #include <cstring>
 
 namespace agent::glasses {
@@ -73,24 +75,30 @@ SceneResult SimSceneModel::analyze(const Frame& frame) {
 }
 
 bool SimLocalLlm::declines(const InferenceRequest& request) {
-    const Text& text = request.event.text;
-    static const char* kHard[] = {"翻译", "总结", "解释", "为什么", "怎么", "计划", "写", "意思",
-                                  "translate", "explain"};
-    for (const char* word : kHard) {
-        if (contains(text, word)) {
-            return true;
-        }
-    }
-    return text.size() > 60;
+    // The boundary is the policy table (vision_policy.hpp), not a word list:
+    // local_only and local_first stay, remote_only goes to the phone/cloud.
+    const VlmPlan plan = plan_vlm(request.event.text.c_str());
+    return vision_tier(plan, request) == VisionTier::remote_only;
 }
 
 bool SimLocalLlm::can_answer(const InferenceRequest& request) {
-    const Text& text = request.event.text;
-    if (declines(request)) {
+    // What the simulated keyword model itself can answer, on top of the
+    // policy: it does not translate or classify; it answers greetings and
+    // simple questions about the current scene.
+    const VlmPlan plan = plan_vlm(request.event.text.c_str());
+    const VisionTier tier = vision_tier(plan, request);
+    if (tier == VisionTier::remote_only) {
         return false;
     }
+    if (tier == VisionTier::local_only) {
+        return plan.task != VlmTask::classify_domain && plan.task != VlmTask::classify_kind;
+    }
+    if (plan.task == VlmTask::translate) {
+        return false;
+    }
+    const Text& text = request.event.text;
     return contains(text, "你好") || contains(text, "看到") || contains(text, "是谁") ||
-           contains(text, "是什么") || contains(text, "这是") || contains(text, "[场景]");
+           contains(text, "是什么") || contains(text, "这是");
 }
 
 AgentDecision SimLocalLlm::answer(const InferenceRequest& request) {

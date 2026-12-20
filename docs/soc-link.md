@@ -63,6 +63,8 @@
 | 眼镜 → 手机 | `soc_event`、`soc_response`、`soc_status` | 眼镜听到的输入、显示的回复、电量与状态 |
 | 眼镜 → 手机 | `soc_action`，`{kind, payload}` | 佩戴者在眼镜上确认过的动作：`pay`（收款码，手机唤起支付 App）、`open_link`（打开网址）。手机端尚未处理，见 [soc-prompts.md](soc-prompts.md) 7.3 |
 | 眼镜 → 手机 | `infer` 里可选的 `device_context` | 眼镜知道的场景、运动、环境声；手机据此追加自己的传感器（[phone-context.md](phone-context.md)） |
+| 眼镜 → 手机 | `infer` 里可选的 `image` | 视觉事件的一帧画面（`{type, width, height, data}`，448×448 JPEG q85，base64，最多 192 KiB base64）；手机放进有界内存 `LinkImageStore`，任务结束、取消或断链即丢弃，不落盘；只按眼镜的 `event.id` 查，不和手机自己的事件图片混用 |
+| 手机 → 眼镜 | `infer_result` 的 `ok:false` + `error` | 失败原因随帧回来（例如“图片过大”“手机模型不可用：<引擎诊断>”），眼镜的 `LinkInferenceEngine::failure_detail()` 把它附在核心的稳定错误文本后 |
 | 手机 → 眼镜 | `soc_input`，`{kind, text}` | 手机替眼镜输入文字或模拟传感器（`text` / `wake_word` / `gesture` / `threshold`） |
 
 核心类型的编码（`link_codec`）是严格的：超出固定容量的文本、缺字段或未知枚举值都会被拒绝，不会截断或猜测，保证两端看到的是同一个请求。
@@ -70,7 +72,8 @@
 ## 5. 当前限制
 
 - **加密**：链路已用 Noise_NNpsk0 加密（见第 3 节），应用帧的机密性、完整性、前向保密和防重放都成立。剩余的弱点：配对时仍靠 6 位配对码，抓到一次配对过程的人可以离线枚举（`bad_code` 锁定 30 秒只是减缓）；要根治需要更长的配对码或带外确认（例如眼镜屏幕与手机同时确认一串短验证码）。
-- 只传文本；眼镜的摄像头画面与音频流后续走 `IRealtimeSession`（见 [realtime-api.md](realtime-api.md)）。
+- 文本之外只带**按需的单帧图像**（`infer` 的可选 `image`，每帧一张 448×448 JPEG，受 256 KiB 帧上限约束；`motion` 的两帧不随链路发，仍走本地/直连云端）。音频流和连续画面后续走 `IRealtimeSession`（见 [realtime-api.md](realtime-api.md)）。
+- 帧只留在内存里的有界存储（每条任务一张，容量 4）；手机不持久化，`soc_event`/`soc_response` 镜像也不含图。
 - 手机端服务只在 App 前台运行时可用（iOS 后台限制）。
 
 ## 6. 自检
@@ -83,7 +86,7 @@
 cmake --build --preset dev && ctest --preset dev
 ```
 
-- `link_tests`：SHA-256 / HMAC 标准向量、编解码往返与越界拒绝、错误配对码与重新配对、凭密钥重连、眼镜取消配对、过期密钥；完整的眼镜 `AgentCore` 经回环 TCP 由“手机”`LinkService` 完成路由、推理和工具往返，以及手机离开后的离线回复。
+- `link_tests`：SHA-256 / HMAC 标准向量、编解码往返与越界拒绝、错误配对码与重新配对、凭密钥重连、眼镜取消配对、过期密钥；完整的眼镜 `AgentCore` 经回环 TCP 由“手机”`LinkService` 完成路由、推理和工具往返，以及手机离开后的离线回复；链路带图（旧帧不变、超限拒绝、图片在手机引擎的 lookup 里、任务结束/取消后清空、超时发 `cancel`、失败原因透传）、`PhoneContextEngine` 保留 `continuation`、云端层同样经过 `PhoneContextEngine`。
 - `apple_bridge_tests`：`AGTAgent` 开启链路后用配对码连接测试用眼镜端，替眼镜推理，并上报眼镜事件。
 
 用本机模拟眼镜、与真机互联：

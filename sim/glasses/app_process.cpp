@@ -208,6 +208,23 @@ bool AppProcess::Impl::serve(const appipc::Message& message, appipc::Frame& out)
         if (!auth.check(AppCapability::link_status)) return deny(AppCapability::link_status, "status"), true;
         appipc::append_bool(extra, "value",
                             host != nullptr && host->phone_connected && host->phone_connected());
+    } else if (op == "can_see_locally" || op == "can_see_in_cloud") {
+        // The vision capability boundary (vision_policy.hpp) is part of the
+        // ask path: what the agent may be asked about the frame.
+        if (!auth.check(AppCapability::agent_ask)) return deny(AppCapability::agent_ask, "ask"), true;
+        const auto task = static_cast<VlmTask>(static_cast<int>(message.number("task", 0)));
+        const bool local = op == "can_see_locally";
+        const bool allowed = host != nullptr &&
+                             (local ? (host->can_see_locally && host->can_see_locally(task))
+                                    : (host->can_see_in_cloud && host->can_see_in_cloud(task)));
+        appipc::append_bool(extra, "value", allowed);
+    } else if (op == "vision_side") {
+        // The one tier for a fixed visual task: local, phone, cloud or none.
+        if (!auth.check(AppCapability::agent_ask)) return deny(AppCapability::agent_ask, "ask"), true;
+        const auto task = static_cast<VlmTask>(static_cast<int>(message.number("task", 0)));
+        const auto side = host != nullptr && host->vision_side ? host->vision_side(task)
+                                                                : VisionSide::none;
+        appipc::append_number(extra, "value", static_cast<double>(static_cast<int>(side)));
     } else if (op == "hand_off") {
         const std::string kind = message.text("kind");
         if (!auth.check(AppCapability::link_handoff, kind)) {

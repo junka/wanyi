@@ -607,6 +607,9 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     std::unique_ptr<link::PhoneContextEngine> serve_context;
     std::unique_ptr<ITaskRouter> serve_router;
     std::function<std::string()> serve_error;
+    // Frames sent by the glasses over the link, in memory only (never
+    // persisted, separate from the phone's own event images).
+    link::LinkImageStore serve_images;
     std::unique_ptr<link::LinkService> service;
     // The phone_maps tool: the maps SDKs, the service that picks between them
     // by region, and the tool the model calls (docs/phone-tools.md §2b). Both
@@ -1026,7 +1029,8 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
                                          : model;
     // Builds the configured provider's engine and router; called twice when
     // the glasses link is on (the glasses get their own pair).
-    auto make_engine = [&](bool per_request_tools) -> std::unique_ptr<IInferenceEngine> {
+    auto make_engine = [&](bool per_request_tools,
+                           bool serving) -> std::unique_ptr<IInferenceEngine> {
         if (openai_api) {
             agent::openai::ChatConfig config;
             config.api_key = api_key;
@@ -1037,8 +1041,13 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
             config.boundaries = agent::link::boundary_prompt(agent::link::phone_capabilities());
             auto engine_ptr = std::make_unique<agent::apple::AppleOpenAIInferenceEngine>(
                 config, [raw] { raw->signal(); });
-            engine_ptr->set_image_lookup(
-                [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
+            if (serving) {
+                engine_ptr->set_image_lookup(
+                    agent::link::link_image_lookup(engine->serve_images));
+            } else {
+                engine_ptr->set_image_lookup(
+                    [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
+            }
             return engine_ptr;
         }
         agent::claude::ClaudeConfig config;
@@ -1049,8 +1058,13 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         config.boundaries = agent::link::boundary_prompt(agent::link::phone_capabilities());
         auto engine_ptr = std::make_unique<agent::apple::AppleClaudeInferenceEngine>(
             config, [raw] { raw->signal(); });
-        engine_ptr->set_image_lookup(
-            [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
+        if (serving) {
+            engine_ptr->set_image_lookup(
+                agent::link::link_image_lookup(engine->serve_images));
+        } else {
+            engine_ptr->set_image_lookup(
+                [raw](std::uint32_t event_id) { return raw->images.get(event_id); });
+        }
         return engine_ptr;
     };
     auto make_router = [&]() -> std::unique_ptr<agent::apple::AppleModelTaskRouter> {
@@ -1072,7 +1086,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     NSString* provider = _configuration.providerName.length > 0 ? _configuration.providerName
                                                                 : (openai_api ? @"OpenAI 兼容" : @"Claude");
     if (has_model) {
-        auto main_engine = make_engine(false);
+        auto main_engine = make_engine(false, false);
         if (openai_api) {
             engine->openai_inference.reset(
                 static_cast<agent::apple::AppleOpenAIInferenceEngine*>(main_engine.release()));
@@ -1128,7 +1142,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     // Glasses link: the phone serves their routing and inference.
     if (_configuration.linkEnabled) {
         if (has_model) {
-            engine->serve_engine = make_engine(true);
+            engine->serve_engine = make_engine(true, true);
             engine->serve_router = make_router();
             IInferenceEngine* serving = engine->serve_engine.get();
             engine->serve_error = [serving, openai_api]() -> std::string {
@@ -1173,7 +1187,8 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         agent::link::PhoneSnapshot warmup;
         agent::apple::shared_phone_sensors().read(warmup);
         engine->service = std::make_unique<agent::link::LinkService>(
-            *engine->link, *engine->serve_router, *engine->serve_context, engine->serve_error);
+            *engine->link, *engine->serve_router, *engine->serve_context, engine->serve_error,
+            &engine->serve_images);
     }
 
     engine->rules.configure(MakeSensorRuleConfig(_configuration.sensorRules));

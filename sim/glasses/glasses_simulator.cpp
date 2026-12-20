@@ -869,6 +869,9 @@ void GlassesSimulator::run_until(SimTime t) {
     while (now_ < t) {
         if (config_.lockstep && soc_->waiting_on_host()) {
             soc_->poll_host();
+            // A host model or remote backend answers in wall time without
+            // advancing virtual time; yield the CPU briefly instead of busy
+            // looping a thousand times a second.
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }

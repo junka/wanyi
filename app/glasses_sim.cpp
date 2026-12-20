@@ -658,6 +658,14 @@ int main(int argc, char** argv) {
     GlassesSimulator* sim_ptr = nullptr;
     location_replay.set_clock([&sim_ptr] { return sim_ptr != nullptr ? sim_ptr->now() : SimTime{0}; });
     SocBackends backends;
+    // One 448x448 JPEG tile for a visual event (the vision policy's frame
+    // gate), shared by every path that shows a model the frame: the SoC's
+    // direct cloud model, the in-process phone's cloud model, the link's
+    // image source (--phone, --phone-service) and the real phone's engine.
+    auto event_image = [&sim_ptr](std::uint32_t event_id, link::RequestImageData& out) {
+        if (sim_ptr == nullptr) return false;
+        return sim_ptr->soc().event_image(event_id, out);
+    };
     if (o.phone) {
         ::mkdir(o.state_dir.c_str(), 0700);
         pairings = std::make_unique<link::FilePairingStore>(o.state_dir + "/pairings");
@@ -684,6 +692,12 @@ int main(int argc, char** argv) {
         link_inference = std::make_unique<link::LinkInferenceEngine>(*remote);
         link::LinkRemote* r = remote.get();
         link::LinkEndpoint* e = endpoint.get();
+        // Frames for visual events travel inside the infer frame (optional
+        // image member); the phone hands them to its model.
+        link_inference->set_image_source([&event_image](const InferenceRequest& request,
+                                                        link::RequestImageData& out) {
+            return event_image(request.event.id, out);
+        });
         backends.router = link_router.get();
         backends.phone = link_inference.get();
         backends.phone_up = [r] { return r->connected(); };
@@ -742,15 +756,25 @@ int main(int argc, char** argv) {
                            endpoint->status().pair_code);
     }
 
+    auto event_images = [&event_image](std::uint32_t event_id) {
+        std::vector<claude::ImageInput> out;
+        link::RequestImageData image;
+        if (event_image(event_id, image)) out.push_back({"image/jpeg", image.base64});
+        return out;
+    };
+
     // Optional direct cloud access from the SoC.
     // Two engines for two paths that must not be confused:
     //   cloud      the SoC's own cloud model; it is shown the frame for the
     //              requests about what the wearer sees (see images below).
-    //   phone_cloud the phone's cloud model (--phone-service forwards to it).
-    //              A phone over the link carries text only, so this engine is
-    //              never given the glasses' frames.
+    //   phone_cloud the phone's cloud model (--phone-service forwards to it,
+    //              --phone-sim runs in-process). It gets the frame the SoC
+    //              forwards for a visual event (same policy gate).
     std::unique_ptr<IInferenceEngine> cloud;
     std::unique_ptr<IInferenceEngine> phone_cloud;
+#if !defined(AGENT_HAVE_CURL)
+    auto set_cloud_image_lookup = [](IInferenceEngine*, auto) {};
+#endif
 #if !defined(AGENT_HAVE_CURL)
     if (!o.cloud.empty()) {
         std::cerr << "built without libcurl: no direct cloud access\n";
@@ -773,7 +797,9 @@ int main(int argc, char** argv) {
         config.boundaries = link::boundary_prompt(link::glasses_capabilities());
         cloud = std::make_unique<openai::CurlChatInferenceEngine>(config);
         openai::ChatConfig phone_config = config;
-        phone_config.vision = false;  // the phone sends text, never frames
+        // The phone's model can be shown the frame the SoC forwards over the
+        // link (visual events only, same policy gate); its lookup is set below.
+        phone_config.vision = true;
         phone_cloud = std::make_unique<openai::CurlChatInferenceEngine>(phone_config);
         log(0, "云端", "OpenAI 兼容：" + config.base_url + " " + config.model);
     } else if (o.cloud == "claude") {
@@ -789,33 +815,28 @@ int main(int argc, char** argv) {
         config.per_request_tools = true;
         config.boundaries = link::boundary_prompt(link::glasses_capabilities());
         cloud = std::make_unique<claude::ClaudeInferenceEngine>(config);
-        // Claude has no vision switch; it only gets images through the lookup,
-        // which the phone engine never sets, so a copy is all it needs.
+        // Claude has no vision switch; it only gets images through the lookup
+        // set below for the phone path.
         phone_cloud = std::make_unique<claude::ClaudeInferenceEngine>(config);
         log(0, "云端", "Claude：" + config.model);
     } else if (!o.cloud.empty()) {
         std::cerr << "--cloud takes claude or openai\n";
         return 2;
     }
-    // The SoC's own cloud model is shown the frame when the request is about
-    // what the wearer sees (SoC's cloud_vision_model). The phone's copy is not.
-    if (cloud) {
-        auto images = [&sim_ptr](std::uint32_t event_id) {
-            std::vector<claude::ImageInput> out;
-            if (sim_ptr == nullptr || !sim_ptr->soc().visual_event(event_id)) return out;
-            const FramePtr frame = sim_ptr->soc().frame_for_event(event_id);
-            if (!frame || frame->rgb.empty()) return out;
-            std::vector<std::uint8_t> tile;
-            resize_nearest_rgb(frame->rgb.data(), frame->width, frame->height, 448, tile);
-            out.push_back({"image/jpeg", base64_encode(encode_jpeg(tile.data(), 448, 448, 85))});
-            return out;
-        };
+    auto set_cloud_image_lookup = [&o](IInferenceEngine* engine, auto lookup) {
+        if (engine == nullptr) return;
         if (o.cloud == "openai") {
-            static_cast<openai::CurlChatInferenceEngine*>(cloud.get())->set_image_lookup(images);
+            static_cast<openai::CurlChatInferenceEngine*>(engine)->set_image_lookup(std::move(lookup));
         } else if (o.cloud == "claude") {
-            static_cast<claude::ClaudeInferenceEngine*>(cloud.get())->set_image_lookup(images);
+            static_cast<claude::ClaudeInferenceEngine*>(engine)->set_image_lookup(std::move(lookup));
         }
+    };
+    if (cloud) {
+        set_cloud_image_lookup(cloud.get(), event_images);
     }
+    // The phone's cloud copy gets its lookup where its path is wired below:
+    // over the link's bounded image store (phone-service) or the SoC frames
+    // (in-process phone-sim).
 #endif
     backends.cloud = cloud.get();
 
@@ -832,6 +853,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<link::LinkTaskRouter> svc_router;
     std::unique_ptr<link::LinkInferenceEngine> svc_inference;
     std::unique_ptr<link::PhoneContextEngine> svc_context;  // unused; PhoneAgent owns it
+    link::LinkImageStore svc_images;  // frames in flight over the link, in memory only
     std::unique_ptr<link::PhoneAgent> svc_agent;
     std::unique_ptr<link::PhoneRouter> svc_phone_router;
     std::unique_ptr<link::PhoneEngine> svc_phone_engine;
@@ -879,12 +901,19 @@ int main(int argc, char** argv) {
         svc_agent->set_cloud_only(phone_cloud != nullptr);
         svc_phone_router = std::make_unique<link::PhoneRouter>(*svc_agent);
         svc_phone_engine = std::make_unique<link::PhoneEngine>(*svc_agent);
+        // The phone's serving model reads the frame from the link's image
+        // store by the glasses event id; nothing is persisted.
+        set_cloud_image_lookup(phone_cloud.get(), link::link_image_lookup(svc_images));
         svc_service = std::make_unique<link::LinkService>(*svc_phone_link, *svc_phone_router,
-                                                          *svc_phone_engine);
+                                                          *svc_phone_engine, nullptr, &svc_images);
         // The glasses: routing and inference forwarded over the link.
         svc_remote = std::make_unique<link::LinkRemote>(*svc_soc_link, 60000);
         svc_router = std::make_unique<link::LinkTaskRouter>(*svc_remote);
         svc_inference = std::make_unique<link::LinkInferenceEngine>(*svc_remote);
+        svc_inference->set_image_source([&sim_ptr, &event_image](const InferenceRequest& request,
+                                                                  link::RequestImageData& out) {
+            return event_image(request.event.id, out);
+        });
         backends.router = svc_router.get();
         backends.phone = svc_inference.get();
         backends.phone_up = [r = svc_remote.get()] { return r->connected(); };
@@ -937,6 +966,10 @@ int main(int argc, char** argv) {
         if (inner == nullptr) {
             phone_stub = std::make_unique<linux_port::StubInferenceEngine>();
             inner = phone_stub.get();
+        } else {
+            // The simulated phone's cloud model sees the frame for visual
+            // events (same gate as the direct-cloud path); the stub does not.
+            set_cloud_image_lookup(phone_cloud.get(), event_images);
         }
         phone_sim = std::make_unique<link::PhoneContextEngine>(
             *inner, phone_sensors, [&log, &sim_ptr](const std::string& what) {
@@ -958,6 +991,8 @@ int main(int argc, char** argv) {
         if (inner == nullptr) {
             phone_stub = std::make_unique<linux_port::StubInferenceEngine>();
             inner = phone_stub.get();
+        } else {
+            set_cloud_image_lookup(phone_cloud.get(), event_images);
         }
         phone_sim = std::make_unique<link::PhoneContextEngine>(
             *inner, location_replay, [&log, &sim_ptr](const std::string& what) {

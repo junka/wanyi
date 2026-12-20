@@ -29,6 +29,9 @@ public:
     }
     void num(const char* name, std::uint64_t value) { key(name) += std::to_string(value); }
     void flag(const char* name, bool value) { key(name) += value ? "true" : "false"; }
+    void str(const char* name, const std::string& value) {
+        json::append_string(key(name), value);
+    }
 
 private:
     std::string& out_;
@@ -307,7 +310,13 @@ bool read_route_decision(const json::Value& in, TaskRouteDecision& decision) {
            get_text(in, "title", decision.new_task_title);
 }
 
-void write_inference_request(std::string& out, const InferenceRequest& request) {
+bool write_inference_request(std::string& out, const InferenceRequest& request,
+                             const RequestImageData* image, std::string* error) {
+    if (image != nullptr && image->present() && image->base64.size() > kMaxImageBase64Bytes) {
+        if (error != nullptr) *error = "图片过大";
+        out.clear();
+        return false;
+    }
     Obj o(out);
     o.num("task_id", request.task_id);
     write_snapshot(o.key("task"), request.task);
@@ -318,19 +327,122 @@ void write_inference_request(std::string& out, const InferenceRequest& request) 
     if (!request.device_context.empty()) {
         o.text("device_context", request.device_context);
     }
+    if (image != nullptr && image->present()) {
+        Obj io(o.key("image"));
+        put_enum(io, "type", image->media_type);
+        io.num("width", image->width);
+        io.num("height", image->height);
+        io.str("data", image->base64);
+    }
+    return true;
 }
 
-bool read_inference_request(const json::Value& in, InferenceRequest& request) {
+bool read_inference_request(const json::Value& in, InferenceRequest& request,
+                            RequestImageData* image, std::string* error) {
     request = InferenceRequest{};
+    if (image != nullptr) *image = RequestImageData{};
     const json::Value* task = in.get("task");
     const json::Value* event = in.get("event");
     const json::Value* memory = in.get("memory");
-    return task != nullptr && event != nullptr && memory != nullptr &&
-           get_num(in, "task_id", request.task_id, kU32) && read_snapshot(*task, request.task) &&
-           read_event(*event, request.event) && read_memory(*memory, request.memory) &&
-           read_catalog(in.get("tools"), request.tools) && read_steps(in.get("steps"), request.steps) &&
-           // Optional (newer glasses): absent stays empty.
-           (in.get("device_context") == nullptr || get_text(in, "device_context", request.device_context));
+    if (task == nullptr || event == nullptr || memory == nullptr ||
+        !get_num(in, "task_id", request.task_id, kU32) || !read_snapshot(*task, request.task) ||
+        !read_event(*event, request.event) || !read_memory(*memory, request.memory) ||
+        !read_catalog(in.get("tools"), request.tools) || !read_steps(in.get("steps"), request.steps)) {
+        return false;
+    }
+    // Optional (newer glasses): absent stays empty.
+    if (in.get("device_context") != nullptr &&
+        !get_text(in, "device_context", request.device_context)) {
+        return false;
+    }
+    const json::Value* img = in.get("image");
+    if (img == nullptr) {
+        return true;
+    }
+    if (img->kind != json::Value::Kind::object) {
+        if (error != nullptr) *error = "无效的图片";
+        return false;
+    }
+    unsigned type = 0;
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+    if (!get_num(*img, "type", type, static_cast<double>(ImageMediaType::gif)) ||
+        type == static_cast<unsigned>(ImageMediaType::none) ||
+        !get_num(*img, "width", width, 65535.0) ||
+        !get_num(*img, "height", height, 65535.0)) {
+        if (error != nullptr) *error = "无效的图片";
+        return false;
+    }
+    const json::Value* data = img->get("data");
+    if (data == nullptr || data->kind != json::Value::Kind::string || data->string.empty()) {
+        if (error != nullptr) *error = "无效的图片";
+        return false;
+    }
+    if (data->string.size() > kMaxImageBase64Bytes) {
+        if (error != nullptr) *error = "图片过大";
+        return false;
+    }
+    request.image.media_type = static_cast<ImageMediaType>(type);
+    request.image.width = width;
+    request.image.height = height;
+    request.image.bytes = static_cast<std::uint32_t>(data->string.size());
+    if (image != nullptr) {
+        image->media_type = request.image.media_type;
+        image->width = width;
+        image->height = height;
+        image->base64 = data->string;
+    }
+    return true;
+}
+
+ImageMediaType image_media_type_from_name(const std::string& media_type) noexcept {
+    if (media_type == "image/jpeg") return ImageMediaType::jpeg;
+    if (media_type == "image/png") return ImageMediaType::png;
+    if (media_type == "image/webp") return ImageMediaType::webp;
+    if (media_type == "image/gif") return ImageMediaType::gif;
+    return ImageMediaType::none;
+}
+
+const char* image_media_type_name(ImageMediaType type) noexcept {
+    switch (type) {
+        case ImageMediaType::jpeg: return "image/jpeg";
+        case ImageMediaType::png: return "image/png";
+        case ImageMediaType::webp: return "image/webp";
+        case ImageMediaType::gif: return "image/gif";
+        case ImageMediaType::none: break;
+    }
+    return "";
+}
+
+void LinkImageStore::put(std::uint32_t event_id, RequestImageData image) {
+    remove(event_id);
+    if (entries_.size() == kCapacity) {
+        entries_.pop_front();
+    }
+    entries_.emplace_back(event_id, std::move(image));
+}
+
+void LinkImageStore::remove(std::uint32_t event_id) {
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->first == event_id) {
+            entries_.erase(it);
+            return;
+        }
+    }
+}
+
+bool LinkImageStore::get(std::uint32_t event_id, RequestImageData& out) const {
+    const RequestImageData* found = find(event_id);
+    if (found == nullptr) return false;
+    out = *found;
+    return true;
+}
+
+const RequestImageData* LinkImageStore::find(std::uint32_t event_id) const {
+    for (const auto& entry : entries_) {
+        if (entry.first == event_id) return &entry.second;
+    }
+    return nullptr;
 }
 
 void write_decision(std::string& out, const AgentDecision& decision) {

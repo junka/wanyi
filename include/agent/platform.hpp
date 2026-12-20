@@ -156,6 +156,10 @@ public:
     // The default is a no-op for backends that cannot reclaim work; such
     // backends must still bound how long an abandoned job holds resources.
     virtual void cancel(RequestId id) noexcept { (void)id; }
+    // Optional diagnostic for the most recent failed submit or poll (never
+    // contains secrets). The core keeps its stable error text and appends
+    // this detail after ": " when it is non-empty; null keeps the plain text.
+    virtual const char* failure_detail() const noexcept { return nullptr; }
 };
 
 class INetworkClient {

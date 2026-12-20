@@ -76,9 +76,16 @@ struct VlmPlan {
     std::uint32_t template_tokens = 0;
     std::string after;                  // task text, then the question or OCR hint
     std::uint32_t question_tokens = 0;  // what follows the task text, without the tail
+    // The varying input's raw size in bytes: the question after the tag, or
+    // the OCR text for translate. The vision policy bounds the small model
+    // by it (sim/glasses/vision_policy.hpp).
+    std::uint32_t input_bytes = 0;
     std::string schema;                 // JSON schema to constrain the reply, if any
 };
 VlmPlan plan_vlm(const char* event_text);
+// A plan for a task with no question or OCR hint (what an app checking a
+// capability asks about).
+VlmPlan plan_from_task(VlmTask task);
 
 // The target's timing figures, assumptions until measured on the AR1 (the
 // split follows the compute: the 300M ViT on 1025 patches is ~0.7 TFLOP,
