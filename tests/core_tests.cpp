@@ -1625,6 +1625,54 @@ bool test_realtime_bridge_reset_releases_backends() {
     return ok;
 }
 
+bool test_realtime_bridge_tool_failure_answers_the_call() {
+    using namespace agent;
+    using namespace agent::linux_port;
+
+    // A tool whose submit always fails and one whose poll fails.
+    struct FailingSubmitTools final : ISystemToolExecutor {
+        bool submit(const ToolRequest&, RequestId&) noexcept override { return false; }
+        PollStatus poll(RequestId, Text&) noexcept override { return PollStatus::failed; }
+    } fail_submit;
+    struct FailingPollTools final : ISystemToolExecutor {
+        bool submit(const ToolRequest&, RequestId& id) noexcept override {
+            id = ++next;
+            return true;
+        }
+        PollStatus poll(RequestId, Text&) noexcept override { return PollStatus::failed; }
+        RequestId next = 0;
+    } fail_poll;
+
+    LinuxAgentStore store;
+    TaskStack tasks(store);
+    StubTaskRouter router;
+    LoopbackRealtimeSession session;
+    RealtimeAgentBridge bridge(session, tasks, router, store, &fail_submit, nullptr);
+    bool ok = expect(open_bridge_session(session, 96), "submit-failure session opens");
+    RealtimeCallId call_id = 0;
+    Text result;
+    ok = expect(inject(session, RealtimeEventKind::tool_call, "x") &&
+                    bridge.pump(96, 1, 0) && !bridge.tool_pending() &&
+                    !bridge.last_error() && session.take_tool_result(call_id, result) &&
+                    result.equals("tool failed") && bridge.tool_calls_denied() == 0,
+                "a tool whose submit fails answers \"tool failed\" instead of failing the bridge") &&
+         ok;
+
+    LinuxAgentStore store2;
+    TaskStack tasks2(store2);
+    LoopbackRealtimeSession session2;
+    RealtimeAgentBridge poll_bridge(session2, tasks2, router, store2, &fail_poll, nullptr);
+    ok = expect(open_bridge_session(session2, 97), "poll-failure session opens") && ok;
+    ok = expect(inject(session2, RealtimeEventKind::tool_call, "y") &&
+                    poll_bridge.pump(97, 1, 0) && poll_bridge.tool_pending() &&
+                    poll_bridge.pump(97, 1, 10) && !poll_bridge.tool_pending() &&
+                    !poll_bridge.last_error() && session2.take_tool_result(call_id, result) &&
+                    result.equals("tool failed"),
+                "a tool whose poll fails answers \"tool failed\" instead of failing the bridge") &&
+         ok;
+    return ok;
+}
+
 bool test_task_restart_and_erase() {
     using namespace agent;
     using namespace agent::linux_port;
@@ -2330,25 +2378,40 @@ struct ByteCounter final : agent::ITokenCounter {
 
 // Compressor stage with a canned outcome; records what it was asked.
 struct FakeStage final : agent::IContextCompressor {
+    static constexpr std::size_t kSlots = 4;
+    struct Slot {
+        agent::RequestId id = 0;
+        int polls_left = 0;
+    };
     bool submit(const agent::ContextCompressionRequest& request,
                 agent::RequestId& id) noexcept override {
+        std::size_t slot = kSlots;
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (slots[i].id == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == kSlots) {
+            return false;
+        }
         ++submits;
         seen_recent = request.memory.recent;
         id = ++next_;
-        active_ = id;
-        polls_left = delay;
+        slots[slot] = Slot{id, delay};
         return true;
     }
     agent::PollStatus poll(agent::RequestId id,
                           agent::ContextCompressionResult& result) noexcept override {
-        if (id != active_) {
+        Slot* slot = find(id);
+        if (slot == nullptr) {
             return agent::PollStatus::failed;
         }
-        if (polls_left > 0) {
-            --polls_left;
+        if (slot->polls_left > 0) {
+            --slot->polls_left;
             return agent::PollStatus::pending;
         }
-        active_ = 0;
+        *slot = Slot{};
         if (fail) {
             return agent::PollStatus::failed;
         }
@@ -2357,20 +2420,31 @@ struct FakeStage final : agent::IContextCompressor {
         return agent::PollStatus::ready;
     }
     void cancel(agent::RequestId id) noexcept override {
-        if (id == active_) {
-            active_ = 0;
+        Slot* slot = find(id);
+        if (slot != nullptr) {
+            *slot = Slot{};
             ++cancels;
         }
     }
+    Slot* find(agent::RequestId id) noexcept {
+        if (id == 0) {
+            return nullptr;
+        }
+        for (Slot& slot : slots) {
+            if (slot.id == id) {
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+    std::array<Slot, kSlots> slots{};
     const char* output = "";
     bool fail = false;
     int delay = 0;
-    int polls_left = 0;
     int submits = 0;
     int cancels = 0;
     agent::MemoryText seen_recent;
     agent::RequestId next_ = 0;
-    agent::RequestId active_ = 0;
 };
 
 agent::PollStatus drive(agent::ChainedCompressor& chain, agent::RequestId id,
@@ -2431,16 +2505,34 @@ bool test_chained_compressor() {
     ok = expect(chain.submit(request, id) && drive(chain, id, result) == PollStatus::failed,
                 "the chain fails when every stage fails") && ok;
 
-    // One request at a time; cancel reaches the running stage.
+    // Concurrent requests: a second request can run alongside the first,
+    // and cancelling one leaves the other untouched.
     cheap.fail = false;
+    model.fail = false;
+    cheap.output = "short";
     cheap.delay = 5;
     RequestId other = 0;
-    ok = expect(chain.submit(request, id) && !chain.submit(request, other),
-                "a second request is refused while one runs") && ok;
+    ok = expect(chain.submit(request, id) && chain.submit(request, other) && id != other,
+                "a second request runs alongside the first") && ok;
     chain.cancel(id);
-    ok = expect(cheap.cancels == 1 && chain.poll(id, result) == PollStatus::failed &&
-                    chain.submit(request, other),
-                "cancel releases the running stage and the chain") && ok;
+    ok = expect(chain.poll(id, result) == PollStatus::failed &&
+                    chain.poll(other, result) == PollStatus::pending,
+                "cancelling one request leaves the other running") && ok;
+    ok = expect(drive(chain, other, result) == PollStatus::ready && result.recent.equals("short"),
+                "the other request still completes") && ok;
+
+    // A full chain refuses a new request until one finishes.
+    RequestId many[ChainedCompressor::kMaxConcurrentRequests];
+    bool accepted_all = true;
+    for (RequestId& slot : many) {
+        accepted_all = chain.submit(request, slot) && accepted_all;
+    }
+    RequestId overflow = 0;
+    ok = expect(accepted_all && !chain.submit(request, overflow),
+                "a full chain refuses another request") && ok;
+    for (RequestId slot : many) {
+        chain.cancel(slot);
+    }
 
     ChainedCompressor empty(counter);
     ok = expect(!empty.submit(request, id), "a chain without stages refuses work") && ok;
@@ -2860,6 +2952,7 @@ int main() {
     ok = test_cancel_turn_releases_backend() && ok;
     ok = test_realtime_bridge_wait_timeouts() && ok;
     ok = test_realtime_bridge_reset_releases_backends() && ok;
+    ok = test_realtime_bridge_tool_failure_answers_the_call() && ok;
     ok = test_tool_results_loop_back_to_the_model() && ok;
     ok = test_tool_step_limit() && ok;
     ok = test_tool_failures_reach_the_model() && ok;

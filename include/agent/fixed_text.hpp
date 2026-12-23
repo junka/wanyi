@@ -52,8 +52,14 @@ public:
         if (text == nullptr) {
             return false;
         }
+        // Bounded scan: stop as soon as the text cannot fit any more instead
+        // of measuring an arbitrarily long C string first.
+        const std::size_t room = capacity() - size_;
         std::size_t length = 0;
         while (text[length] != '\0') {
+            if (length == room) {
+                return false;
+            }
             ++length;
         }
         return append(text, length);

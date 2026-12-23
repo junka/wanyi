@@ -12,6 +12,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+/** One tool call waiting for the user's yes or no. */
+data class PendingApproval(val eventId: Int, val toolName: String, val arguments: String)
+
 /** The router put a message in another task than the previous one. */
 data class TaskSwitch(val kind: Kind, val from: Int, val to: Int) {
     enum class Kind { NEW, RESUMED }
@@ -105,8 +108,9 @@ class AgentSession(
     private val _glassesBattery = MutableStateFlow<Int?>(null)
     val glassesBattery: StateFlow<Int?> = _glassesBattery.asStateFlow()
 
-    private val _pendingApproval = MutableStateFlow<Pair<String, String>?>(null)
-    val pendingApproval: StateFlow<Pair<String, String>?> = _pendingApproval.asStateFlow()
+    private val _pendingApproval = MutableStateFlow<PendingApproval?>(null)
+    val pendingApproval: StateFlow<PendingApproval?> = _pendingApproval.asStateFlow()
+    private val pendingApprovals = ArrayDeque<PendingApproval>()
 
     private val _backend = MutableStateFlow("")
     val backend: StateFlow<String> = _backend.asStateFlow()
@@ -131,7 +135,7 @@ class AgentSession(
 
     /** Voice call hooks, called after the chat updates. */
     var onResponse: ((ChatMessage) -> Unit)? = null
-    var onApprovalRequest: ((String, String) -> Unit)? = null
+    var onApprovalRequest: ((PendingApproval) -> Unit)? = null
 
     /** Deletes voice files when the conversation is cleared. */
     var onClearVoice: (() -> Unit)? = null
@@ -162,6 +166,7 @@ class AgentSession(
         engine = null
         _link.value = null
         _glassesBattery.value = null
+        pendingApprovals.clear()
         _pendingApproval.value = null
         _state.value = AgentEngine.State.IDLE
 
@@ -289,8 +294,9 @@ class AgentSession(
     }
 
     fun resolveApproval(approved: Boolean) {
-        _pendingApproval.value = null
-        engine?.resolveApproval(approved)
+        val pending = pendingApprovals.removeFirstOrNull()
+        _pendingApproval.value = pendingApprovals.firstOrNull()
+        if (pending != null) engine?.resolveApprovalForEvent(pending.eventId, approved)
     }
 
     fun cancelTurn() {
@@ -437,12 +443,17 @@ class AgentSession(
 
     override fun onState(state: Int) {
         _state.value = AgentEngine.State.values().getOrElse(state) { AgentEngine.State.IDLE }
-        if (_state.value != AgentEngine.State.AWAITING_APPROVAL) _pendingApproval.value = null
+        if (_state.value != AgentEngine.State.AWAITING_APPROVAL) {
+            pendingApprovals.clear()
+            _pendingApproval.value = null
+        }
     }
 
-    override fun onApproval(toolName: String, arguments: String) {
-        _pendingApproval.value = toolName to arguments
-        onApprovalRequest?.invoke(toolName, arguments)
+    override fun onApproval(eventId: Int, toolName: String, arguments: String) {
+        val pending = PendingApproval(eventId, toolName, arguments)
+        pendingApprovals.addLast(pending)
+        _pendingApproval.value = pendingApprovals.firstOrNull()
+        onApprovalRequest?.invoke(pending)
     }
 
     override fun onTrace(line: String) {

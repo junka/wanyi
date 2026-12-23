@@ -101,7 +101,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 模型返回 `call_tool` 时，核心执行工具，把调用与结果追加到本轮的 `ToolSteps`，再带着它重新提交推理，直到模型给出 `reply` 或 `delegate_remote`。设计要点：
 
 - **有界**：`ToolSteps` 是固定容量数组（`kToolStepCapacity = 4`）。`AgentLimits{max_tool_steps}` 设定上限，超过时本轮以 `"tool step limit reached"` 失败；大于容量的值被截到容量，`0` 禁止模型调用工具。单步等待超时仍由 `AgentTimeouts` 负责，二者合起来限制一轮的总耗时。
-- **失败交给模型**：模型发起的工具失败或超时不会直接结束本轮，而是作为 `failed = true` 的步骤（结果固定为 `"tool failed"` / `"tool timed out"`）交回模型，由模型决定换个办法或向用户说明。这与实时 bridge 的工具超时语义一致。规则引擎发起的工具调用不经过模型，仍是"结果即回复、失败即报错"。
+- **失败交给模型**：模型发起的工具失败、超时或提交被拒（`submit` 失败）不会直接结束本轮，而是作为 `failed = true` 的步骤（结果固定为 `"tool failed"` / `"tool timed out"` / `"tool submission failed"`）交回模型，由模型决定换个办法或向用户说明。实时 bridge 的工具超时和失败同样以 `"tool timed out"` / `"tool failed"` 作为该 `call_id` 的结果回传。规则引擎发起的工具调用不经过模型，仍是"结果即回复、失败即报错"。
 - **请求只追加**：同一轮的每次推理都带着相同的事件、任务快照和记忆，只是 `steps` 变长。这让后端可以把历史构造成只追加的对话（Claude 的 thinking 块校验与提示缓存都依赖这一点）。
 - **续接句柄**：`AgentDecision::continuation` 是后端自定义的不透明句柄，核心原样放回对应 `ToolStep`。Claude 适配器用它找回自己记录的 assistant 原始内容（含 thinking 块），下一步原样回放并附上 `tool_result`；记录已被淘汰时 `submit` 失败，不会回放被改动过的历史。
 - **步骤不入记忆**：工具步骤是本轮的临时状态，结束后丢弃；任务记忆只写用户输入和最终回复。
@@ -161,7 +161,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 每次工具调用执行前，核心先问可选的 `IToolPolicy::check(request, origin)`，得到 `allow`、`deny` 或 `ask`（未注入策略时全部允许）。策略必须同步且有界，例如本地规则表，不能是网络往返。Linux 的 `StaticToolPolicy` 按工具名查表，未列出的工具默认拒绝。
 
 - `deny`：工具不执行。模型发起的调用以失败步骤 `"tool denied by policy"` 交回模型；规则引擎发起的调用直接让本轮失败。
-- `ask`：核心发布 `kind = ResponseKind::approval_request` 的响应（文本为 `"<工具名>: <参数>"`，放不下时只放工具名；完整请求可通过 `pending_approval()` 读取），然后进入 `waiting_approval`，此时没有后端在途。平台拿到用户的回答后调用 `resolve_approval(true/false)`：批准就执行工具；拒绝就记为 `"tool denied by user"`，处理方式与 `deny` 相同。
+- `ask`：核心发布 `kind = ResponseKind::approval_request` 的响应（文本为 `"<工具名>: <参数>"`，放不下时只放工具名；带 `event_id` 与 `task_id`，完整请求可通过 `pending_approval()` 读取），然后进入 `waiting_approval`，此时没有后端在途。平台拿到用户的回答后调用 `resolve_approval(true/false)`（第一个待审批 turn）或 `resolve_approval(event_id, true/false)`（指定事件，多个 turn 可同时待审批）；`pending_approvals()` 列出所有待审批的事件 id 和工具。批准就执行工具；拒绝就记为 `"tool denied by user"`，处理方式与 `deny` 相同。
 - 审批超时：`AgentTimeouts::approval_timeout_ms` 使用 `tick(now_ms)` 的时钟计时，到期按拒绝处理（`"tool approval timed out"`）；`0` 表示一直等。人工确认通常比后端等待长得多，所以它与 `wait_timeout_ms` 分开设置。
 - `cancel_turn()` 会放弃待审批的调用，工具不执行。
 - 掉电或重启：待审批状态和 turn 的其余状态一样只在内存中，重启后整轮丢失，工具不会执行。这是安全的默认行为；需要"重启后继续等审批"时，再把在途 turn 持久化。
@@ -181,7 +181,7 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 可重试的阶段（路由、压缩、推理、网络、规则/模型工具、子 agent）失败或超时后不再立刻结束本轮，而是走统一的 `handle_failure`：
 
 1. **提示用户**：每次安排重试前发布一条 `ResponseKind::retry_notice` 响应（`is_error = false`，文本为 `"retrying after error: <原因>"`），让 UI 显示“出了点问题，正在重试”。平台用 `isRetryNotice`（iOS）/ `is_retry_notice`（Android）区分它与普通回复。
-2. **有界自动重试**：`AgentLimits::max_retries` 是同一阶段在一个轮次内自动重试的上限（默认 `0` 关闭，保持旧行为）。每次重试按 `retry_backoff_ms * 2^(n-1)` 指数退避，上限 `retry_backoff_max_ms`；退避在 `tick(now_ms)` 的时钟上计时，无时钟的 `tick()` 在下一个 tick 立即重试。阶段成功后计数清零（`reset_retry_stage`），同一轮里后续阶段重新计数。
+2. **有界自动重试**：`AgentLimits::max_retries` 是同一阶段在一个轮次内自动重试的上限（默认 `0` 关闭，保持旧行为；大于 254 的值会被钳到 254，避免饱和计数器导致无限重试）。每次重试按 `retry_backoff_ms * 2^(n-1)` 指数退避，上限 `retry_backoff_max_ms`，并钳在 `uint32_t` 范围内（不会回绕成很短的等待）；退避在 `tick(now_ms)` 的时钟上计时，无时钟的 `tick()` 在下一个 tick 立即重试。阶段成功后计数清零（`reset_retry_stage`），同一轮里后续阶段重新计数。
 3. **用尽后交给优化器**：自动重试耗尽时，若注入了 `IRetryAdvisor` 且本轮已获得的额外轮数小于 `max_advisor_rounds`（默认 `1`），核心调用 `advise(RetryContext{stage, error, attempts, max_auto_retries, extra_rounds_used}, guidance)`：
    - 返回 `RetryAction::retry`：允许再跑一整轮自动重试（`extra_rounds_used` 加一，计数归零），`max_advisor_rounds` 封顶；
    - 返回 `RetryAction::stop`：本轮结束并发布错误；`guidance` 非空时用它作为给用户的提示（替换原始错误文本），否则用原始错误。
@@ -196,8 +196,8 @@ Linux 验证适配器里的 `StubSubAgentRunner` 等桩可用于演示端到端�
 
 `AgentCore` 内部没有线程、锁或原子量，但它现在同时推进**多个 turn**：`turns_` 是一个固定容量（`kMaxConcurrentTurns`，默认 4）的 turn 槽数组。`tick()` 每一轮先推进所有在途 turn 各一步（每个 turn 只 poll 一次自己的后端），再用空闲槽从事件队列取新事件启动新 turn。因此多个查询可以真正并行——例如"同时检索不同内容"。
 
-- **turn 与任务绑定**。每个 turn 在路由后绑定一个 `TaskId`，并持有自己的 `current_event_`/`MemoryContext`/后端请求对象，互不共享。`TaskStack` 维护一个有界的活跃任务集合（`kMaxActiveTasks`），不再只有一个活跃任务。
-- **切任务不打断在途 turn**。`new_task`/`resume_task` 只 suspend **没有在途 turn 的**活跃任务；有 turn 正在用的任务保持 active。核心把在途 turn 的任务 id 传给 `TaskStack::apply_route` 表达这一点。
+- **turn 与任务绑定**。每个 turn 在路由后绑定一个 `TaskId`，并持有自己的事件与 `MemoryContext`/工具步骤，互不共享；后端请求对象在各自的 `submit_*` 里构造（后端契约要求 `submit` 返回前复制请求数据），turn 槽里只保留提交与轮询之间真正需要复用的状态（压缩复核用的任务快照等）。`Turn` 约 8 KB、`AgentCore` 约 37 KB（之前约 24 KB / 100 KB）。
+- **切任务不打断在途 turn**。`new_task`/`resume_task` 只 suspend **没有在途 turn 的**活跃任务；有 turn 正在用的任务保持 active。`AgentCore` 在 turn 绑定任务时把它注册进 `TaskStack::register_live_task()`，释放时注销；任务栈的切换（包括通过共享同一 `TaskStack` 的 `RealtimeAgentBridge` 发起的切换）依据 live 集合保护这些任务，不再需要每个调用方传 live 数组。
 - **有界**。turn 槽固定容量；当所有槽都忙时，新事件留在队列里（不启动第 5 个 turn），队列满则 `try_push` 失败。后端请求也应各自有界（Linux 验证适配器为每后端 `kMaxInFlightRequests` 个）。
 - **线程边界仍在 `IEventQueue` 和 `IAgentOutput`**；`AgentCore` 本身仍是单消费者，必须由**一个**执行上下文调用 `tick()`，不承诺多线程并发调用。
 - **共享任务的并发写入需上层串行化**。两个 turn 落在同一任务上时，`update_summary`/`record_turn` 会互相覆盖对方的快照字段；核心不提供跨 turn 事务。要"不同任务并行"没问题，要"同一任务并行"请由应用层避免。
@@ -206,7 +206,7 @@ Linux 验证适配器里的 `StubSubAgentRunner` 等桩可用于演示端到端�
 - **可取消**。`cancel_turn()` 放弃**所有**在途 turn：对每个正在等待的后端调用 `cancel(id)`，为各自事件发布 `is_error` 的 `"turn cancelled"` 响应并释放槽位；被放弃的 turn 不写入任务记忆（任务路由若已生效，任务栈变更保留）。没有在途 turn 时返回 `false`。它与 `tick()` 一样只能由单一消费者线程调用。
 - **单步等待超时**。构造时传入 `AgentTimeouts{wait_timeout_ms}` 并使用 `tick(now_ms)`（单调毫秒时钟，`uint32_t` 回绕安全）。每个 turn 的后端等待持续 `pending` 达到上限时，核心取消**该 turn** 的请求并发布 `"<阶段> timed out"` 错误，其他 turn 不受影响。上限按每个 turn 的单个等待计时，不是整轮总时长；`0` 关闭超时。无参 `tick()` 没有时钟，永不超时；在 `tick()` 下开始的等待从第一次 `tick(now_ms)` 起计时。由 `test_wait_timeout_cancels_backend`、`test_cancel_turn_releases_backend` 固定。
 
-实时多模态通道（`IRealtimeSession` + `RealtimeAgentBridge`）与上述模型并列且互不阻塞：实时 session 由自己的 owner 驱动 `pump()`，bridge 借用 `TaskStack`/`ITaskMemory` 但不进入 `tick()` 的状态机。bridge 有自己的等待上限（`set_wait_timeout_ms`）和 `reset()`，语义见 [realtime-api.md](realtime-api.md) 第 6 点。若同一任务既有实时 turn 又有文本 turn，二者对任务快照/记忆的写入需要应用层串行化——核心不提供跨两者的事务。
+实时多模态通道（`IRealtimeSession` + `RealtimeAgentBridge`）与上述模型并列且互不阻塞：实时 session 由自己的 owner 驱动 `pump()`，bridge 借用 `TaskStack`/`ITaskMemory` 但不进入 `tick()` 的状态机。bridge 有自己的等待上限（`set_wait_timeout_ms`）和 `reset()`，语义见 [realtime-api.md](realtime-api.md) 第 6 点。两者共享同一个 `TaskStack` 时（`AgentCore::tasks()` 可传给 bridge），任务栈的 live 注册表保护 core 在途 turn 绑定的任务不被 bridge 的切换挂起；但两个驱动仍需由应用层安排在同一线程（或串行化），核心不提供跨两者的事务。
 
 `TickResult` 的聚合：任一 turn 出错返回 `error`；否则有推进返回 `progress`；否则有在途返回 `waiting`；都没有则 `idle`。`tick()` 每轮对每个在途 turn 只走一步，保持"submit 与 poll 分属不同 tick"的原有契约。`state()` 返回代表状态（第一个在途 turn 的状态，全空闲时为 `idle`），具体槽位用 `turn_state(i)` 查看。
 
@@ -292,7 +292,7 @@ Linux 验证适配器里的 `StubSubAgentRunner` 等桩可用于演示端到端�
 
 ### 分级压缩与压缩日志
 
-- `ChainedCompressor`（`include/agent/compressor_chain.hpp`，属于零依赖的 `agent_core`）按顺序串起至多 3 个压缩器，便宜的放前面：前一级失败，或者结果用同一个 `ITokenCounter` 计数后仍超过 `target_tokens`，就交给下一级。每一级拿到的都是**原始请求**，后面的 LLM 级不会受前面有损输出的拖累；最后一级的结果即使超标也照样返回，由核心照常报"未达标"。参考 OpenHands 的 pipeline condenser：确定性的截取往往已经够用，省掉一次模型调用。
+- `ChainedCompressor`（`include/agent/compressor_chain.hpp`，属于零依赖的 `agent_core`）按顺序串起至多 3 个压缩器，便宜的放前面：前一级失败，或者结果用同一个 `ITokenCounter` 计数后仍超过 `target_tokens`，就交给下一级。每一级拿到的都是**原始请求**，后面的 LLM 级不会受前面有损输出的拖累；最后一级的结果即使超标也照样返回，由核心照常报"未达标"。它同时容纳最多 `kMaxConcurrentRequests = 4` 个请求（与 `AgentCore::kMaxConcurrentTurns` 一致），多个并发 turn 可以各自压缩；单个 stage 只支持单请求时，第二个 `submit` 会被拒并使该请求失败，不影响其他请求。参考 OpenHands 的 pipeline condenser：确定性的截取往往已经够用，省掉一次模型调用。
 - 压缩不再悄悄改写历史：SQLite 把每次压缩记进 `compactions` 日志，包括覆盖到的记录 `through_seq`、压缩产出和时间，参考 OpenHands 的 Condensation 事件。原文默认仍在压缩后删除（`history_per_task = 0`，最保护隐私）；调大这个上限后，最近的若干条原文会在压缩后保留，用于审计，或以后用更好的压缩器重新压缩。
 
 生产 tokenizer 必须使用目标模型真实的 tokenizer，并对实际发送的 prompt 计数。Linux `ApproxTokenCounter` 使用约 4 字节估算 1 token，仅用于演示和确定性测试。

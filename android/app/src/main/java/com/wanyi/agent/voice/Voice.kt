@@ -321,7 +321,7 @@ class VoiceCall(private val context: Context, private val hub: VoiceHub) {
         this.session = session
         hub.beginVoice()
         session.onResponse = { response(it) }
-        session.onApprovalRequest = { name, _ -> if (active) speak("需要你确认：执行 $name。请说允许或拒绝。") }
+        session.onApprovalRequest = { call -> if (active) speak("需要你确认：执行 ${call.toolName}。请说允许或拒绝。") }
         phase = Phase.Connecting
         if (!listen()) {
             hangUp("系统没有可用的语音识别服务")

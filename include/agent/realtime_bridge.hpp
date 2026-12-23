@@ -136,7 +136,6 @@ private:
     bool submit_tool_call(const RealtimeEvent& event, std::uint32_t now_ms) noexcept;
     bool poll_tool_result(std::uint32_t now_ms) noexcept;
     bool return_tool_result(const Text& result) noexcept;
-    bool effective_task(TaskId& task_id) noexcept;
 
     IRealtimeSession& session_;
     TaskStack& tasks_;

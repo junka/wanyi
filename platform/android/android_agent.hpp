@@ -90,6 +90,10 @@ struct Response {
 };
 
 struct ToolCall {
+    // The event this approval belongs to (the same id the approval_request
+    // response carried); pass it back to resolve_approval_for_event so
+    // concurrent turns can be answered independently.
+    std::uint32_t event_id = 0;
     std::string name;
     std::string arguments;
 };
@@ -255,8 +259,11 @@ public:
 
     // Replaces the sensor rules; applies from the next sensor event.
     void update_sensor_rules(const SensorRules& rules);
-    // Answers the pending approval request.
+    // Answers the pending approval request (the first turn awaiting one).
     void resolve_approval(bool approved);
+    // Answers the approval of one event (ToolCall::event_id). False when that
+    // event is not awaiting approval.
+    void resolve_approval_for_event(std::uint32_t event_id, bool approved);
     // Abandons the in-flight turns (answered with error responses).
     void cancel_turn();
 

@@ -92,10 +92,6 @@ struct AgentTimeouts {
     std::uint32_t approval_timeout_ms = 0;
 };
 
-// Bound the model-driven tool loop. After each tool result the core asks the
-// model again; a turn that wants more than max_tool_steps tool calls fails.
-// Values above kToolStepCapacity are clamped; 0 forbids model tool calls
-// (rule-engine tool calls are unaffected).
 // Name of the built-in memory tool (see AgentCore::set_memory_tools). It is
 // reserved: an executor tool with the same name is shadowed while enabled.
 constexpr const char* kRememberFactTool = "remember_fact";
@@ -105,11 +101,17 @@ constexpr const char* kInvalidateFactTool = "invalidate_fact";
 constexpr const char* kDelegateAgentTool = "delegate_agent";
 
 struct AgentLimits {
+    // Bound the model-driven tool loop. After each tool result the core asks
+    // the model again; a turn that wants more than max_tool_steps tool calls
+    // fails. Values above kToolStepCapacity are clamped; 0 forbids model tool
+    // calls (rule-engine tool calls are unaffected).
     std::uint8_t max_tool_steps = kToolStepCapacity;
     // Automatic retries of a failed/timed-out backend stage within one turn,
     // before the turn gives up (0 disables automatic retry). After this many
     // failed attempts the optional IRetryAdvisor decides whether to grant
-    // another bounded round or stop with a user-facing message.
+    // another bounded round or stop with a user-facing message. Values above
+    // 254 are clamped to 254 so the uint8_t attempt counter can never saturate
+    // into an unbounded retry loop.
     std::uint8_t max_retries = 0;
     // Extra retry rounds one turn may receive from IRetryAdvisor.
     std::uint8_t max_advisor_rounds = 1;
@@ -195,6 +197,20 @@ public:
     // (or fails a rule-engine turn). Returns false when no approval is pending.
     // Same thread as tick().
     bool resolve_approval(bool approved) noexcept;
+    // Answer the approval request of one specific event (event_id, as given in
+    // the approval_request response). Returns false when that event is not
+    // awaiting approval. Lets concurrent turns be approved independently.
+    bool resolve_approval(std::uint32_t event_id, bool approved) noexcept;
+    // Every turn currently awaiting approval, oldest turn slot first: its
+    // event id and tool call. Returns false when none is pending. Count is
+    // capped at capacity; the core has at most kMaxConcurrentTurns.
+    struct PendingApproval {
+        std::uint32_t event_id = 0;
+        TaskId task_id = 0;
+        ToolRequest request;
+    };
+    bool pending_approvals(PendingApproval* out, std::size_t capacity,
+                           std::size_t& count) const noexcept;
     // Offer the model the built-in memory tools (no turn in flight). remember_fact
     // stores its argument as a protected fact of the turn's task, with the
     // event's retention and sync scope; invalidate_fact marks a protected
@@ -255,6 +271,11 @@ public:
         return index < turns_.size() && turns_[index].in_use ? turns_[index].task_id : 0;
     }
     const TaskStack& tasks() const noexcept { return tasks_; }
+    // Mutable access for drivers that share this stack (RealtimeAgentBridge
+    // takes TaskStack&). Sharing the core's stack lets the stack's live-task
+    // registry protect tasks with in-flight turns from a switch applied by
+    // another driver.
+    TaskStack& tasks() noexcept { return tasks_; }
 
 private:
     struct Turn {
@@ -292,13 +313,17 @@ private:
         std::uint32_t retry_delay_ms = 0;
         bool exhausted = false;                      // advisor already consulted
 
-        // Per-turn backend request objects, kept with the turn so concurrent
-        // turns never share scratch state.
-        InferenceRequest inference_request;
-        RemoteRequest remote_request;
-        ContextCompressionRequest compression_request;
-        SubAgentRequest sub_agent_request;
+        // Snapshot the compression result is re-counted against; the only
+        // state that must survive between submit and poll (backend requests
+        // are built on the stack in their submit calls -- backends copy
+        // request data before returning).
+        TaskSnapshot task_snapshot;
     };
+    // The turn being routed has no task yet, so at most kMaxConcurrentTurns - 1
+    // other turns are live when it binds a task; the active set must therefore
+    // hold at least one active task per concurrent turn.
+    static_assert(TaskStack::kMaxActiveTasks >= kMaxConcurrentTurns,
+                  "every live turn plus a newly bound task must fit in the active set");
 
     std::size_t allocate_turn() noexcept;
     void release_turn(std::size_t index) noexcept;
@@ -308,7 +333,7 @@ private:
     void trace(std::size_t index, TraceKind kind,
                TraceOutcome outcome = TraceOutcome::none,
                const char* detail = nullptr, const ToolName* tool = nullptr,
-               bool flag = false) noexcept;
+               bool failed = false, bool approved = false) noexcept;
     RequestId current_request_id(const Turn& turn) const noexcept;
     bool wait_expired(Turn& turn, std::uint32_t limit_ms) noexcept;
     bool ensure_tool_catalog() noexcept;
@@ -345,9 +370,6 @@ private:
     TickResult submit_remote(std::size_t index) noexcept;
     TickResult submit_sub_agent(std::size_t index) noexcept;
     void reset_retry_stage(Turn& turn) noexcept;
-    // Task ids with a turn still awaiting a backend result, so a task switch
-    // does not suspend them.
-    std::size_t collect_live_tasks(TaskId* out, std::size_t capacity) const noexcept;
 
     IEventQueue& events_;
     ITaskRouter& task_router_;

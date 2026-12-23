@@ -167,7 +167,7 @@ bool cache_listener_methods(JNIEnv* env, Listener& l) {
     }
     l.onResponse = method(env, cls, "onResponse", "(IJZZLjava/lang/String;Z)V");
     l.onState = method(env, cls, "onState", "(I)V");
-    l.onApproval = method(env, cls, "onApproval", "(Ljava/lang/String;Ljava/lang/String;)V");
+    l.onApproval = method(env, cls, "onApproval", "(ILjava/lang/String;Ljava/lang/String;)V");
     l.onTrace = method(env, cls, "onTrace", "(Ljava/lang/String;)V");
     l.onLink = method(env, cls, "onLink", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     l.onGlasses = method(env, cls, "onGlasses", "(ILjava/lang/String;ZILjava/lang/String;)V");
@@ -886,7 +886,8 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetListener(
         if (env2 == nullptr || h->listener.ref == nullptr) return;
         jstring name = to_java(env2, call.name);
         jstring args = to_java(env2, call.arguments);
-        env2->CallVoidMethod(h->listener.ref, h->listener.onApproval, name, args);
+        env2->CallVoidMethod(h->listener.ref, h->listener.onApproval,
+                             static_cast<jint>(call.event_id), name, args);
         if (name != nullptr) env2->DeleteLocalRef(name);
         if (args != nullptr) env2->DeleteLocalRef(args);
         if (env2->ExceptionCheck()) env2->ExceptionClear();
@@ -1038,6 +1039,14 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeResolveApproval(
     JNIEnv*, jclass, jlong handle, jboolean approved) {
     if (Handle* h = from(handle)) {
         h->agent->resolve_approval(approved == JNI_TRUE);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeResolveApprovalForEvent(
+    JNIEnv*, jclass, jlong handle, jint event_id, jboolean approved) {
+    if (Handle* h = from(handle)) {
+        h->agent->resolve_approval_for_event(static_cast<std::uint32_t>(event_id),
+                                             approved == JNI_TRUE);
     }
 }
 

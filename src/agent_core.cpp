@@ -107,6 +107,27 @@ bool append_archive_hit(MemoryText& archive, const ArchiveHit& hit) noexcept {
     return archive.append(line.c_str(), line.size());
 }
 
+// Insert a built-in tool into the model catalog, shadowing an executor entry
+// of the same name. False when the catalog is full of other tools.
+bool upsert_builtin(ToolCatalog& catalog, const char* name, const char* description,
+                    const char* arg_hint) noexcept {
+    ToolDescriptor* slot = nullptr;
+    for (std::size_t i = 0; i < catalog.count; ++i) {
+        if (catalog.items[i].name.equals(name)) {
+            slot = &catalog.items[i];
+        }
+    }
+    if (slot == nullptr) {
+        if (catalog.count == catalog.items.size()) {
+            return false;
+        }
+        slot = &catalog.items[catalog.count++];
+    }
+    *slot = ToolDescriptor{};
+    return slot->name.assign(name) && slot->description.assign(description) &&
+           slot->arg_hint.assign(arg_hint);
+}
+
 bool valid_budget(const ContextBudget& budget) noexcept {
     return budget.max_tokens != 0 && budget.trigger_percent != 0 &&
            budget.trigger_percent <= 100 && budget.target_percent != 0 &&
@@ -202,6 +223,10 @@ AgentCore::AgentCore(IEventQueue& events,
     if (limits_.max_tool_steps > kToolStepCapacity) {
         limits_.max_tool_steps = static_cast<std::uint8_t>(kToolStepCapacity);
     }
+    // attempts is a uint8_t saturating counter; 255 would never exhaust.
+    if (limits_.max_retries > 254) {
+        limits_.max_retries = 254;
+    }
 }
 
 bool AgentCore::restore_task(TaskId id) noexcept {
@@ -235,29 +260,12 @@ std::size_t AgentCore::allocate_turn() noexcept {
 
 void AgentCore::release_turn(std::size_t index) noexcept {
     if (turns_[index].in_use) {
+        if (turns_[index].task_id != 0) {
+            tasks_.unregister_live_task(turns_[index].task_id);
+        }
         turns_[index] = Turn{};
         --turn_count_;
     }
-}
-
-std::size_t AgentCore::collect_live_tasks(TaskId* out, std::size_t capacity) const noexcept {
-    std::size_t count = 0;
-    for (std::size_t i = 0; i < turns_.size() && count < capacity; ++i) {
-        if (!turns_[i].in_use || turns_[i].task_id == 0) {
-            continue;
-        }
-        bool seen = false;
-        for (std::size_t j = 0; j < count; ++j) {
-            if (out[j] == turns_[i].task_id) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            out[count++] = turns_[i].task_id;
-        }
-    }
-    return count;
 }
 
 AgentState AgentCore::state() const noexcept {
@@ -464,7 +472,8 @@ RequestId AgentCore::current_request_id(const Turn& turn) const noexcept {
 }
 
 void AgentCore::trace(std::size_t index, TraceKind kind, TraceOutcome outcome,
-                      const char* detail, const ToolName* tool, bool flag) noexcept {
+                      const char* detail, const ToolName* tool, bool failed,
+                      bool approved) noexcept {
     if (tracer_ == nullptr) {
         return;
     }
@@ -478,8 +487,8 @@ void AgentCore::trace(std::size_t index, TraceKind kind, TraceOutcome outcome,
     event.request_id = current_request_id(turn);
     event.now_ms = now_ms_;
     event.clock_valid = clock_valid_;
-    event.failed = kind == TraceKind::tool_step && flag;
-    event.approved = kind == TraceKind::approval_resolved && flag;
+    event.failed = kind == TraceKind::tool_step && failed;
+    event.approved = kind == TraceKind::approval_resolved && approved;
     event.tool = tool;
     event.detail = detail;
     tracer_->on_trace(event);
@@ -541,11 +550,19 @@ TickResult AgentCore::schedule_retry(std::size_t index, const char* message,
     turn.failed_stage = resume_state;
     if (limits_.retry_backoff_ms != 0) {
         std::uint64_t delay = limits_.retry_backoff_ms;
-        for (std::uint8_t i = 1; i < turn.attempts && i < 31; ++i) {
+        for (std::uint8_t i = 1; i < turn.attempts && i < 32; ++i) {
+            if (delay > 0xFFFFFFFFULL / 2) {
+                delay = 0xFFFFFFFFULL;
+                break;
+            }
             delay *= 2;
         }
         if (limits_.retry_backoff_max_ms != 0 && delay > limits_.retry_backoff_max_ms) {
             delay = limits_.retry_backoff_max_ms;
+        }
+        // The delay is a uint32_t; never let a huge backoff wrap to a tiny one.
+        if (delay > 0xFFFFFFFFULL) {
+            delay = 0xFFFFFFFFULL;
         }
         turn.retry_delay_ms = static_cast<std::uint32_t>(delay);
         turn.retry_start_ms = now_ms_;
@@ -734,7 +751,7 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             compressed.recent = result.recent;
 
             std::uint32_t tokens = 0;
-            if (!token_counter_.count(turn.compression_request.task, turn.event,
+            if (!token_counter_.count(turn.task_snapshot, turn.event,
                                       compressed, tokens)) {
                 return fail(index, kTokenCountFailed);
             }
@@ -750,6 +767,7 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
             }
             reset_retry_stage(turn);
             turn.memory = compressed;
+            turn.task_snapshot.summary = compressed.summary;
             turn.state = AgentState::idle;
             return submit_inference(index);
         }
@@ -777,7 +795,7 @@ TickResult AgentCore::step_turn(std::size_t index) noexcept {
                 return TickResult::waiting;
             }
             trace(index, TraceKind::approval_resolved, TraceOutcome::timed_out,
-                  kApprovalTimedOut, &turn.pending_tool.name, false);
+                  kApprovalTimedOut, &turn.pending_tool.name);
             turn.state = AgentState::idle;
             return reject_tool(index, kApprovalTimedOut);
         }
@@ -960,14 +978,16 @@ TickResult AgentCore::apply_task_route(std::size_t index,
         return published ? TickResult::progress : TickResult::error;
     }
 
-    // A task switch must not suspend tasks that still have a live turn.
-    TaskId live[kMaxConcurrentTurns];
-    const std::size_t live_count = collect_live_tasks(live, kMaxConcurrentTurns);
+    // A task switch must not suspend tasks that still have a live turn: every
+    // bound turn is registered with the stack for its lifetime.
     TaskId bound = 0;
-    if (!tasks_.apply_route(decision, turn.event, live, live_count, bound)) {
+    if (!tasks_.apply_route(decision, turn.event, nullptr, 0, bound)) {
         return handle_failure(index, kTaskSnapshotFailed, true, AgentState::waiting_task_route);
     }
     reset_retry_stage(turn);
+    if (bound != 0 && !tasks_.register_live_task(bound)) {
+        return fail(index, kTaskSnapshotFailed);
+    }
     turn.task_id = bound;
     if (session_policy_.compact_after_turns != 0 && compressor_ != nullptr &&
         (decision.action == TaskRouteAction::continue_active ||
@@ -991,15 +1011,14 @@ TickResult AgentCore::apply_task_route(std::size_t index,
 
 TickResult AgentCore::prepare_task_context(std::size_t index) noexcept {
     Turn& turn = turns_[index];
-    TaskSnapshot task;
-    if (!tasks_.load(turn.task_id, task)) {
+    if (!tasks_.load(turn.task_id, turn.task_snapshot)) {
         return fail(index, kTaskSnapshotFailed);
     }
     turn.memory = MemoryContext{};
     if (!memory_.recall(turn.task_id, turn.event.text, turn.memory)) {
         return fail(index, kMemoryUnavailable);
     }
-    turn.memory.summary = task.summary;
+    turn.memory.summary = turn.task_snapshot.summary;
     // Cross-session user memory: durable facts about the user, independent of
     // this task. A store that does not support it reports empty.
     if (!memory_.recall_user_facts(turn.memory.user_facts,
@@ -1026,7 +1045,7 @@ TickResult AgentCore::prepare_task_context(std::size_t index) noexcept {
         return fail(index, kInvalidContextBudget);
     }
     std::uint32_t tokens = 0;
-    if (!token_counter_.count(task, turn.event, turn.memory, tokens)) {
+    if (!token_counter_.count(turn.task_snapshot, turn.event, turn.memory, tokens)) {
         return fail(index, kTokenCountFailed);
     }
     const std::uint32_t trigger =
@@ -1050,15 +1069,20 @@ TickResult AgentCore::begin_compression(std::size_t index) noexcept {
         return handle_failure(index, kArchiveFailed, true, AgentState::waiting_compression);
     }
     // Re-read the task so a concurrent turn on the same task sees the latest
-    // summary rather than a stale snapshot.
-    if (!tasks_.load(turn.task_id, turn.compression_request.task)) {
+    // summary rather than a stale snapshot. Kept on the turn because the
+    // completed result is re-counted against it before it is applied.
+    if (!tasks_.load(turn.task_id, turn.task_snapshot)) {
         return fail(index, kTaskSnapshotFailed);
     }
-    turn.compression_request.event = turn.event;
-    turn.compression_request.memory = turn.memory;
-    turn.compression_request.target_tokens =
+    // The request is built on the stack: backends copy request data before
+    // submit returns, so the turn does not need to retain it.
+    ContextCompressionRequest request;
+    request.task = turn.task_snapshot;
+    request.event = turn.event;
+    request.memory = turn.memory;
+    request.target_tokens =
         percent_of(context_budget_.max_tokens, context_budget_.target_percent);
-    if (!compressor_->submit(turn.compression_request, turn.compression_id)) {
+    if (!compressor_->submit(request, turn.compression_id)) {
         return handle_failure(index, kCompressionSubmitFailed, true,
                               AgentState::waiting_compression);
     }
@@ -1070,18 +1094,21 @@ TickResult AgentCore::submit_inference(std::size_t index) noexcept {
     if (inference_ == nullptr) {
         return fail(index, kInferenceUnavailable);
     }
-    if (!tasks_.load(turn.task_id, turn.inference_request.task)) {
-        return fail(index, kTaskSnapshotFailed);
-    }
-    turn.inference_request.task_id = turn.task_id;
-    turn.inference_request.event = turn.event;
-    turn.inference_request.memory = turn.memory;
-    turn.inference_request.steps = turn.steps;
     if (turn.steps.count == 0 && !choose_offered_tools(turn)) {
         return fail(index, kToolCatalogFailed);
     }
-    turn.inference_request.tools = turn.offered;
-    if (!inference_->submit(turn.inference_request, turn.request_id)) {
+    // Built on the stack: the engine copies what it needs before submit
+    // returns, so keeping a second copy on every turn slot only wastes RAM.
+    // The task snapshot was loaded once in prepare_task_context (and refreshed
+    // by compression), so the tool loop does not re-query the store each round.
+    InferenceRequest request;
+    request.task = turn.task_snapshot;
+    request.task_id = turn.task_id;
+    request.event = turn.event;
+    request.memory = turn.memory;
+    request.steps = turn.steps;
+    request.tools = turn.offered;
+    if (!inference_->submit(request, turn.request_id)) {
         return handle_failure(index, kInferenceSubmitFailed, true,
                               AgentState::waiting_inference);
     }
@@ -1187,28 +1214,38 @@ bool AgentCore::set_tool_selector(IToolSelector* selector) noexcept {
 
 bool AgentCore::choose_offered_tools(Turn& turn) noexcept {
     turn.offered = ToolCatalog{};
-    ToolCatalog all;
-    if (!model_tool_catalog(all)) {
+    ToolCatalog available;
+    if (!model_tool_catalog(available)) {
         return false;
     }
-    ToolCatalog available;
-    for (std::size_t i = 0; i < all.count; ++i) {
-        if (!all.items[i].user_only) {
-            available.items[available.count++] = all.items[i];
+    std::size_t callable = 0;
+    for (std::size_t i = 0; i < available.count; ++i) {
+        if (!available.items[i].user_only) {
+            if (callable != i) {
+                available.items[callable] = available.items[i];
+            }
+            ++callable;
         }
     }
-    ToolCatalog chosen;
-    if (tool_selector_ != nullptr && tool_selector_->select(turn.event, available, chosen) &&
-        chosen.count <= chosen.items.size()) {
-        // Keep only real, model-callable tools, whatever the selector returned.
-        for (std::size_t i = 0; i < chosen.count; ++i) {
-            const ToolDescriptor* tool = available.find(chosen.items[i].name);
-            if (tool != nullptr && turn.offered.find(tool->name) == nullptr) {
-                turn.offered.items[turn.offered.count++] = *tool;
-            }
-        }
-    } else {
+    available.count = callable;
+    if (tool_selector_ == nullptr) {
         turn.offered = available;
+        return true;
+    }
+    ToolCatalog chosen;
+    if (!tool_selector_->select(turn.event, available, chosen) ||
+        chosen.count > chosen.items.size()) {
+        turn.offered = available;
+        return true;
+    }
+    // Keep only real, model-callable, unique tools, whatever the selector
+    // returned. Descriptors are copied once from `available`, never re-read
+    // from the selector's buffers.
+    for (std::size_t i = 0; i < chosen.count; ++i) {
+        const ToolDescriptor* tool = available.find(chosen.items[i].name);
+        if (tool != nullptr && turn.offered.find(tool->name) == nullptr) {
+            turn.offered.items[turn.offered.count++] = *tool;
+        }
     }
     return true;
 }
@@ -1242,11 +1279,12 @@ TickResult AgentCore::submit_remote(std::size_t index) noexcept {
     if (network_ == nullptr) {
         return fail(index, kNetworkUnavailable);
     }
-    turn.remote_request.task_id = turn.task_id;
-    turn.remote_request.event = turn.event;
-    turn.remote_request.memory = turn.memory;
-    turn.remote_request.steps = turn.steps;
-    if (!network_->submit(turn.remote_request, turn.request_id)) {
+    RemoteRequest request;
+    request.task_id = turn.task_id;
+    request.event = turn.event;
+    request.memory = turn.memory;
+    request.steps = turn.steps;
+    if (!network_->submit(request, turn.request_id)) {
         return handle_failure(index, kNetworkSubmitFailed, true, AgentState::waiting_network);
     }
     return enter_wait(index, AgentState::waiting_network);
@@ -1254,12 +1292,49 @@ TickResult AgentCore::submit_remote(std::size_t index) noexcept {
 
 TickResult AgentCore::submit_sub_agent(std::size_t index) noexcept {
     Turn& turn = turns_[index];
-    if (sub_agents_ == nullptr || turn.sub_agent_request.prompt.empty()) {
+    if (sub_agents_ == nullptr || turn.pending_tool.args.empty()) {
         Text result;
         result.assign(kSubAgentUnavailable);
         return on_tool_result(index, PollStatus::failed, result);
     }
-    if (!sub_agents_->submit(turn.sub_agent_request, turn.sub_agent_id)) {
+    // Rebuilt on every submit so a retry resends the same bounded handoff
+    // without the turn having to retain a copy between polls.
+    SubAgentRequest request;
+    request.parent_task_id = turn.task_id;
+    request.event_id = turn.event.id;
+    if (!request.prompt.assign(turn.pending_tool.args.c_str(),
+                               turn.pending_tool.args.size())) {
+        Text result;
+        result.assign(kSubAgentEmpty);
+        return on_tool_result(index, PollStatus::failed, result);
+    }
+    // Bounded handoff: parent task title/summary plus durable user facts;
+    // the sub-agent gets no access to the parent transcript.
+    TaskSnapshot task;
+    if (tasks_.load(turn.task_id, task)) {
+        if (!task.title.empty()) {
+            if (!request.context.append("task: ") ||
+                !request.context.append(task.title.c_str(), task.title.size()) ||
+                !request.context.append("\n")) {
+                request.context.clear();
+            }
+        }
+        if (!task.summary.empty()) {
+            if (!request.context.append("summary: ") ||
+                !request.context.append(task.summary.c_str(), task.summary.size()) ||
+                !request.context.append("\n")) {
+                // Title + part of the summary is still a useful handoff.
+            }
+        }
+    }
+    if (!turn.memory.user_facts.empty()) {
+        if (!request.context.append("user: ") ||
+            !request.context.append(turn.memory.user_facts.c_str(),
+                                    turn.memory.user_facts.size())) {
+            // User facts are best-effort in the bounded handoff.
+        }
+    }
+    if (!sub_agents_->submit(request, turn.sub_agent_id)) {
         return handle_failure(index, kSubAgentSubmitFailed, true,
                               AgentState::waiting_sub_agent, true);
     }
@@ -1272,43 +1347,6 @@ TickResult AgentCore::run_delegate_tool(std::size_t index) noexcept {
         Text result;
         result.assign(kSubAgentEmpty);
         return on_tool_result(index, PollStatus::failed, result);
-    }
-    turn.sub_agent_request = SubAgentRequest{};
-    turn.sub_agent_request.parent_task_id = turn.task_id;
-    turn.sub_agent_request.event_id = turn.event.id;
-    if (!turn.sub_agent_request.prompt.assign(turn.pending_tool.args.c_str(),
-                                              turn.pending_tool.args.size())) {
-        Text result;
-        result.assign(kSubAgentEmpty);
-        return on_tool_result(index, PollStatus::failed, result);
-    }
-    // Bounded handoff: parent task title/summary plus durable user facts;
-    // the sub-agent gets no access to the parent transcript.
-    TaskSnapshot task;
-    if (tasks_.load(turn.task_id, task)) {
-        if (!task.title.empty()) {
-            if (!turn.sub_agent_request.context.append("task: ") ||
-                !turn.sub_agent_request.context.append(task.title.c_str(),
-                                                       task.title.size()) ||
-                !turn.sub_agent_request.context.append("\n")) {
-                turn.sub_agent_request.context.clear();
-            }
-        }
-        if (!task.summary.empty()) {
-            if (!turn.sub_agent_request.context.append("summary: ") ||
-                !turn.sub_agent_request.context.append(task.summary.c_str(),
-                                                       task.summary.size()) ||
-                !turn.sub_agent_request.context.append("\n")) {
-                // Title + part of the summary is still a useful handoff.
-            }
-        }
-    }
-    if (!turn.memory.user_facts.empty()) {
-        if (!turn.sub_agent_request.context.append("user: ") ||
-            !turn.sub_agent_request.context.append(turn.memory.user_facts.c_str(),
-                                                   turn.memory.user_facts.size())) {
-            // User facts are best-effort in the bounded handoff.
-        }
     }
     turn.attempts = 0;
     turn.exhausted = false;
@@ -1352,7 +1390,10 @@ bool AgentCore::model_tool_catalog(ToolCatalog& catalog) noexcept {
     if (tools_ != nullptr && !ensure_tool_catalog()) {
         return false;
     }
-    ToolCatalog result = tools_ != nullptr ? tool_catalog_ : ToolCatalog{};
+    // Fill the caller's catalog in place: no intermediate ToolCatalog copy.
+    if (tools_ != nullptr && tool_catalog_.count <= catalog.items.size()) {
+        catalog = tool_catalog_;
+    }
     if (memory_tools_) {
         struct Builtin {
             const char* name;
@@ -1370,45 +1411,23 @@ bool AgentCore::model_tool_catalog(ToolCatalog& catalog) noexcept {
              "The old fact, quoted exactly as listed under protected facts."},
         };
         for (const Builtin& builtin : kBuiltins) {
-            ToolDescriptor* slot = nullptr;
-            for (std::size_t i = 0; i < result.count; ++i) {
-                if (result.items[i].name.equals(builtin.name)) {
-                    slot = &result.items[i];  // the built-in shadows it
-                }
+            if (!upsert_builtin(catalog, builtin.name, builtin.description,
+                                builtin.arg_hint)) {
+                catalog = ToolCatalog{};
+                return false;
             }
-            if (slot == nullptr) {
-                if (result.count == result.items.size()) {
-                    return false;
-                }
-                slot = &result.items[result.count++];
-            }
-            *slot = ToolDescriptor{};
-            slot->name.assign(builtin.name);
-            slot->description.assign(builtin.description);
-            slot->arg_hint.assign(builtin.arg_hint);
         }
     }
     if (delegation_tools_) {
-        ToolDescriptor* slot = nullptr;
-        for (std::size_t i = 0; i < result.count; ++i) {
-            if (result.items[i].name.equals(kDelegateAgentTool)) {
-                slot = &result.items[i];
-            }
+        if (!upsert_builtin(
+                catalog, kDelegateAgentTool,
+                "Delegate a self-contained sub-task to a specialist agent and return "
+                "its result.",
+                "The sub-task, as one short self-contained instruction.")) {
+            catalog = ToolCatalog{};
+            return false;
         }
-        if (slot == nullptr) {
-            if (result.count == result.items.size()) {
-                return false;
-            }
-            slot = &result.items[result.count++];
-        }
-        *slot = ToolDescriptor{};
-        slot->name.assign(kDelegateAgentTool);
-        slot->description.assign(
-            "Delegate a self-contained sub-task to a specialist agent and return "
-            "its result.");
-        slot->arg_hint.assign("The sub-task, as one short self-contained instruction.");
     }
-    catalog = result;
     return true;
 }
 
@@ -1483,7 +1502,11 @@ TickResult AgentCore::submit_tool(std::size_t index) noexcept {
         return run_delegate_tool(index);
     }
     if (!tools_->submit(turn.pending_tool, turn.request_id)) {
-        return handle_failure(index, kToolSubmitFailed, true, AgentState::waiting_tool);
+        // A model-issued tool that cannot even be submitted is reported back
+        // as a failed step (like a poll failure or timeout) so the model can
+        // try something else; a rule-engine tool fails the turn.
+        return handle_failure(index, kToolSubmitFailed, true, AgentState::waiting_tool,
+                              turn.tool_from_model);
     }
     return enter_wait(index, AgentState::waiting_tool);
 }
@@ -1526,7 +1549,7 @@ bool AgentCore::resolve_approval(bool approved) noexcept {
             continue;
         }
         trace(i, TraceKind::approval_resolved, TraceOutcome::none, nullptr,
-              &turn.pending_tool.name, approved);
+              &turn.pending_tool.name, false, approved);
         turn.state = AgentState::idle;
         if (approved) {
             submit_tool(i);
@@ -1536,6 +1559,43 @@ bool AgentCore::resolve_approval(bool approved) noexcept {
         return true;
     }
     return false;
+}
+
+bool AgentCore::resolve_approval(std::uint32_t event_id, bool approved) noexcept {
+    for (std::size_t i = 0; i < turns_.size(); ++i) {
+        Turn& turn = turns_[i];
+        if (!turn.in_use || turn.state != AgentState::waiting_approval ||
+            turn.event.id != event_id) {
+            continue;
+        }
+        trace(i, TraceKind::approval_resolved, TraceOutcome::none, nullptr,
+              &turn.pending_tool.name, false, approved);
+        turn.state = AgentState::idle;
+        if (approved) {
+            submit_tool(i);
+        } else {
+            reject_tool(i, kToolDeniedByUser);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool AgentCore::pending_approvals(PendingApproval* out, std::size_t capacity,
+                                  std::size_t& count) const noexcept {
+    count = 0;
+    for (const Turn& turn : turns_) {
+        if (!turn.in_use || turn.state != AgentState::waiting_approval) {
+            continue;
+        }
+        if (out != nullptr && count < capacity) {
+            out[count].event_id = turn.event.id;
+            out[count].task_id = turn.task_id;
+            out[count].request = turn.pending_tool;
+        }
+        ++count;
+    }
+    return count != 0;
 }
 
 TickResult AgentCore::finish(std::size_t index, const Text& text, bool is_error) noexcept {

@@ -156,6 +156,8 @@ NS_SWIFT_NAME(AgentTask)
 
 NS_SWIFT_NAME(AgentToolCall)
 @interface AGTToolCall : NSObject
+// The event this approval belongs to (the approval_request response's eventId).
+@property (nonatomic, readonly) uint32_t eventId;
 @property (nonatomic, readonly, copy) NSString *name;
 @property (nonatomic, readonly, copy) NSString *arguments;
 @end
@@ -257,7 +259,8 @@ NS_SWIFT_NAME(AgentDelegate)
     NS_SWIFT_NAME(agent(_:didPublish:));
 - (void)agent:(AGTAgent *)agent didChangeState:(AGTAgentState)state
     NS_SWIFT_NAME(agent(_:didChange:));
-// The turn is paused until resolveApproval: is called.
+// The turn is paused until resolveApproval is called (use the call's eventId
+// with resolveApprovalForEvent:approved: to answer concurrent turns).
 - (void)agent:(AGTAgent *)agent didRequestApproval:(AGTToolCall *)call
     NS_SWIFT_NAME(agent(_:didRequestApproval:));
 @optional
@@ -326,6 +329,9 @@ NS_SWIFT_NAME(Agent)
 - (void)updateSensorRules:(AGTSensorRules *)rules NS_SWIFT_NAME(update(sensorRules:));
 
 - (void)resolveApproval:(BOOL)approved;
+// Answer the approval of one event (AGTToolCall.eventId).
+- (void)resolveApprovalForEvent:(uint32_t)eventId approved:(BOOL)approved
+    NS_SWIFT_NAME(resolveApproval(eventId:approved:));
 
 // Glasses link (configuration.linkEnabled). Text and sensor input for the
 // glasses' own agent, as if spoken to them. NO when not connected.

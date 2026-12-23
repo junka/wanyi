@@ -457,7 +457,10 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
     std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
 
     AgentState last_state = AgentState::idle;
-    bool approval_notified = false;
+    // Events already announced through on_approval, so a turn that starts
+    // waiting while an earlier approval is still pending is announced too.
+    std::array<std::uint32_t, AgentCore::kMaxConcurrentTurns> announced_approvals{};
+    std::size_t announced_count = 0;
 
     // Stand-in sensor source when the app injects none, so PhoneContextEngine
     // (which needs a reference) can still be built; reads report nothing.
@@ -554,14 +557,48 @@ struct AndroidAgent::Impl : IAgentOutput, IAgentTracer {
                 }
             });
         }
-        const ToolRequest* pending = core->pending_approval();
-        if (pending == nullptr) {
-            approval_notified = false;
-        } else if (!approval_notified) {
-            approval_notified = true;
+        // Announce every pending approval not announced before (a turn may
+        // start waiting while another approval is still pending).
+        AgentCore::PendingApproval approvals[AgentCore::kMaxConcurrentTurns];
+        std::size_t approval_count = 0;
+        core->pending_approvals(approvals, AgentCore::kMaxConcurrentTurns, approval_count);
+        // Drop announcements for events that no longer wait (resolved, denied,
+        // timed out or cancelled).
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < announced_count; ++i) {
+            bool still_pending = false;
+            for (std::size_t j = 0; j < approval_count; ++j) {
+                if (approvals[j].event_id == announced_approvals[i]) {
+                    still_pending = true;
+                    break;
+                }
+            }
+            if (still_pending) {
+                announced_approvals[kept++] = announced_approvals[i];
+            }
+        }
+        announced_count = kept;
+        for (std::size_t j = 0; j < approval_count; ++j) {
+            bool announced = false;
+            for (std::size_t i = 0; i < announced_count; ++i) {
+                if (announced_approvals[i] == approvals[j].event_id) {
+                    announced = true;
+                    break;
+                }
+            }
+            if (announced) {
+                continue;
+            }
+            if (announced_count == announced_approvals.size()) {
+                break;
+            }
+            announced_approvals[announced_count++] = approvals[j].event_id;
             ToolCall call;
-            call.name = std::string(pending->name.c_str(), pending->name.size());
-            call.arguments = std::string(pending->args.c_str(), pending->args.size());
+            call.event_id = approvals[j].event_id;
+            call.name = std::string(approvals[j].request.name.c_str(),
+                                    approvals[j].request.name.size());
+            call.arguments = std::string(approvals[j].request.args.c_str(),
+                                         approvals[j].request.args.size());
             deliver([this, call] {
                 if (callbacks->on_approval) {
                     callbacks->on_approval(call);
@@ -1207,6 +1244,15 @@ void AndroidAgent::resolve_approval(bool approved) {
     }
     AgentCore* core = impl.core.get();
     impl.post([core, approved] { core->resolve_approval(approved); });
+}
+
+void AndroidAgent::resolve_approval_for_event(std::uint32_t event_id, bool approved) {
+    Impl& impl = *impl_;
+    if (!impl.thread.joinable()) {
+        return;
+    }
+    AgentCore* core = impl.core.get();
+    impl.post([core, event_id, approved] { core->resolve_approval(event_id, approved); });
 }
 
 void AndroidAgent::cancel_turn() {

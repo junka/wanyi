@@ -1325,10 +1325,29 @@ bool test_remote_dispatch_failures_and_timeout() {
 bool test_tool_dispatch_failures() {
     FixedHarness h;
     h.inference.push_tool("echo", "hi");
+    h.inference.push_reply("could not run");
     h.tools.fail_submit = true;
     bool ok = expect(h.events.try_push(text_event(1, "echo")), "queue accepts");
     drain(h);
-    ok = expect(last_error_is(h, "tool submission failed"), "tool submit failure reported") && ok;
+    ok = expect(h.inference.request_count == 2 &&
+                    h.inference.request(1).steps.count == 1 &&
+                    h.inference.request(1).steps.items[0].failed &&
+                    h.inference.request(1).steps.items[0].result.equals("tool submission failed"),
+                "a model tool that fails to submit becomes a failed step for the model") && ok;
+    ok = expect(h.output.count == 1 && !h.output.last()->is_error &&
+                    h.output.last()->text.equals("could not run"),
+                "the model still answers after a tool submission failure") && ok;
+
+    // A rule-engine tool call cannot be handed back to the model: it fails the turn.
+    FixedHarness rule_submit(ContextBudget{}, AgentTimeouts{}, AgentLimits{}, nullptr, true,
+                             true, true, true);
+    rule_submit.rules.match = true;
+    rule_submit.rules.decision = tool_decision("sensor_alert", "x");
+    rule_submit.tools.fail_submit = true;
+    ok = expect(rule_submit.events.try_push(threshold_event(2, "x")), "queue accepts") && ok;
+    drain(rule_submit);
+    ok = expect(last_error_is(rule_submit, "tool submission failed"),
+                "rule tool submit failure fails the turn") && ok;
 
     FixedHarness no_tools(ContextBudget{}, AgentTimeouts{}, AgentLimits{}, nullptr, true, true,
                           true, false);
@@ -1625,6 +1644,54 @@ bool test_task_stack_resume_validation_and_active_limit() {
     return ok;
 }
 
+bool test_task_stack_live_registry_protects_turns() {
+    // Tasks registered as having live turns survive a switch even when the
+    // caller passes no live list (how a realtime bridge sharing the stack
+    // applies a route).
+    FaultStore store;
+    bool ok = expect(store.save(make_snapshot(1, TaskStatus::active)) &&
+                         store.save(make_snapshot(2, TaskStatus::suspended)),
+                     "tasks seeded");
+    TaskStack stack(store);
+    ok = expect(stack.restore_active() && stack.active_task().id == 1,
+                "task 1 active") && ok;
+    ok = expect(stack.register_live_task(1) && stack.is_live_task(1) &&
+                    !stack.is_live_task(2) && !stack.register_live_task(0),
+                "live task registered; id zero refused") && ok;
+
+    TaskRouteDecision resume;
+    resume.action = TaskRouteAction::resume_task;
+    resume.task_id = 2;
+    TaskId bound = 0;
+    ok = expect(stack.apply_route(resume, text_event(1, "b"), nullptr, 0, bound) &&
+                    bound == 2 && stack.is_active(1) && stack.is_active(2),
+                "a switch without a live list keeps the registered task active") && ok;
+    ok = expect(stack.unregister_live_task(1) && !stack.is_live_task(1),
+                "unregister clears the task") && ok;
+
+    // With the live task no longer registered, a switch suspends it.
+    TaskRouteDecision fresh;
+    fresh.action = TaskRouteAction::new_task;
+    ok = expect(stack.apply_route(fresh, text_event(2, "c"), nullptr, 0, bound) &&
+                    bound == 3 && !stack.is_active(1) && stack.is_active(3),
+                "without registration a switch suspends the other tasks") && ok;
+
+    // The deduplication is only a remove-one contract: two turns on one task
+    // need two unregisters before the task is no longer live.
+    ok = expect(stack.register_live_task(3) && stack.register_live_task(3) &&
+                    stack.unregister_live_task(3) && stack.is_live_task(3) &&
+                    stack.unregister_live_task(3) && !stack.is_live_task(3),
+                "duplicate registrations are tracked per registration") && ok;
+
+    // The registry is bounded; overflow refuses rather than evicting.
+    TaskStack small(store);
+    for (TaskId id = 1; id <= 8; ++id) {
+        ok = expect(small.register_live_task(id), "live task registered") && ok;
+    }
+    ok = expect(!small.register_live_task(9), "a full live registry refuses") && ok;
+    return ok;
+}
+
 bool test_memory_tool_without_executor() {
     FixedHarness h(ContextBudget{}, AgentTimeouts{}, AgentLimits{}, nullptr, true, true, true,
                    false);
@@ -1684,6 +1751,62 @@ bool test_memory_tool_with_approval() {
     ok = expect(h.store.inner.recall(1, Text{}, context) &&
                     contains_text(context.protected_facts, "prefers aisle seats"),
                 "the approved fact is stored") && ok;
+    return ok;
+}
+
+bool test_concurrent_approvals_can_be_answered_by_event() {
+    // Two rule-engine turns (sensor threshold -> sensor_alert, policy ask) can
+    // await approval at the same time.
+    FixedPolicy policy;
+    policy.verdict = ToolVerdict::ask;
+    FixedHarness with(ContextBudget{}, AgentTimeouts{}, AgentLimits{}, &policy);
+    with.rules.match = true;
+    with.rules.decision = tool_decision("sensor_alert", "42");
+    bool ok = expect(with.events.try_push(threshold_event(1, "101")) &&
+                         with.events.try_push(threshold_event(2, "102")),
+                     "two sensor events queued");
+    for (int i = 0; i < 8 && with.output.count < 2; ++i) {
+        with.core.tick(0);
+    }
+    ok = expect(with.core.active_turns() == 2 &&
+                    with.output.responses[0].kind == ResponseKind::approval_request &&
+                    with.output.responses[1].kind == ResponseKind::approval_request,
+                "both turns publish an approval request") && ok;
+    AgentCore::PendingApproval pending[AgentCore::kMaxConcurrentTurns];
+    std::size_t count = 0;
+    ok = expect(with.core.pending_approvals(pending, AgentCore::kMaxConcurrentTurns, count) &&
+                    count == 2 && pending[0].event_id == 1 && pending[1].event_id == 2 &&
+                    pending[0].request.name.equals("sensor_alert") &&
+                    pending[1].request.name.equals("sensor_alert"),
+                "both pending approvals are listed with their event ids and tool") && ok;
+    ok = expect(with.core.resolve_approval(2, true) &&
+                    !with.core.resolve_approval(2, true),
+                "the second turn is answered by its event id") && ok;
+    ok = expect(with.core.pending_approvals(pending, AgentCore::kMaxConcurrentTurns, count) &&
+                    count == 1 && pending[0].event_id == 1,
+                "only the other turn stays pending") && ok;
+    ok = expect(!with.core.resolve_approval(99, true),
+                "an unknown event id is not resolved") && ok;
+    ok = expect(with.core.resolve_approval(false),
+                "the event-less form still resolves the first pending approval") && ok;
+    ok = expect(!with.core.pending_approvals(pending, AgentCore::kMaxConcurrentTurns, count) &&
+                    count == 0 && with.tools.submits == 1,
+                "an approved rule tool runs and a denied one does not") && ok;
+    // The denied rule-engine turn ends in an error; the approved one finished.
+    for (int i = 0; i < 8 && with.core.active_turns() != 0; ++i) {
+        with.core.tick(0);
+    }
+    bool saw_denied = false;
+    for (std::size_t i = 0; i < with.output.count; ++i) {
+        if (with.output.responses[i].is_error &&
+            with.output.responses[i].text.equals("tool denied by user")) {
+            saw_denied = true;
+        }
+    }
+    ok = expect(with.core.active_turns() == 0 && with.tools.submits == 1 && saw_denied &&
+                    !with.output.last()->is_error,
+                "both turns finish; the denied rule-engine tool is an error, the approved one replies") &&
+         ok;
     return ok;
 }
 
@@ -2096,6 +2219,48 @@ bool test_retry_advisor_grants_round_once() {
     ok = expect(two.events.try_push(text_event(1, "hello")), "queue accepts") && ok;
     ok = expect(drive(two) && two.advisor.calls == 2 && two.inference.fail_results == 6,
                 "each allowed extra round is requested from the advisor") && ok;
+    return ok;
+}
+
+bool test_retry_limits_are_bounded() {
+    // max_retries = 255 would saturate the uint8 attempt counter and retry
+    // forever; it is clamped so the turn stops after a bounded number.
+    AgentLimits limits;
+    limits.max_retries = 255;
+    FixedHarness h(ContextBudget{}, AgentTimeouts{}, limits);
+    h.inference.fail_polls_remaining = 1000;
+    bool ok = expect(h.events.try_push(text_event(1, "hello")), "queue accepts");
+    ok = expect(drive(h, 0, 2000) && h.core.active_turns() == 0 &&
+                    h.inference.submits == 255 && h.inference.fail_results == 255 &&
+                    h.output.count == 255,
+                "max_retries = 255 is clamped to a bounded retry count") && ok;
+
+    // A huge backoff without a cap must not wrap a uint32 to ~0 and retry
+    // immediately on the second attempt.
+    AgentLimits huge;
+    huge.max_retries = 2;
+    huge.retry_backoff_ms = 0x80000000U;
+    FixedHarness backoff(ContextBudget{}, AgentTimeouts{}, huge);
+    backoff.inference.fail_polls_remaining = 100;
+    ok = expect(backoff.events.try_push(text_event(2, "hello")), "queue accepts") && ok;
+    backoff.core.tick(0);  // admit + route submit
+    backoff.core.tick(0);  // route ready -> inference submit
+    backoff.core.tick(0);  // first failure arms the 0x80000000 ms backoff at t=0
+    ok = expect(backoff.inference.fail_results == 1 && backoff.inference.submits == 1,
+                "first backoff armed") && ok;
+    ok = expect(backoff.core.tick(1) == TickResult::waiting &&
+                    backoff.inference.submits == 1,
+                "the huge backoff keeps waiting") && ok;
+    ok = expect(backoff.core.tick(0x80000000U) == TickResult::progress &&
+                    backoff.inference.submits == 2,
+                "retry runs once the huge backoff expires") && ok;
+    // No clock advance: the second failure doubles the delay, which would
+    // overflow uint32. It must clamp to the maximum, not wrap to zero.
+    backoff.core.tick(0x80000000U);  // poll fails again, retry armed at t=0x80000000
+    ok = expect(backoff.inference.fail_results == 2 &&
+                    backoff.core.tick(0x80000000U) == TickResult::waiting &&
+                    backoff.inference.submits == 2,
+                "a doubled backoff that would overflow is clamped, not wrapped to zero") && ok;
     return ok;
 }
 
@@ -2740,7 +2905,9 @@ int main() {
     ok = test_task_stack_continue_and_new_task_rollback() && ok;
     ok = test_task_stack_resume_validation_and_active_limit() && ok;
     ok = test_memory_tool_without_executor() && ok;
+    ok = test_task_stack_live_registry_protects_turns() && ok;
     ok = test_memory_tool_with_approval() && ok;
+    ok = test_concurrent_approvals_can_be_answered_by_event() && ok;
     ok = test_task_stack_failed_route_leaves_no_orphan() && ok;
     ok = test_task_stack_continue_active_and_restore_rollback() && ok;
     ok = test_agent_core_idle_only_operations_and_erase_failures() && ok;
@@ -2750,6 +2917,7 @@ int main() {
     ok = test_retry_exhausted_calls_advisor() && ok;
     ok = test_retry_advisor_grants_round_once() && ok;
     ok = test_retry_advisor_stop_without_guidance() && ok;
+    ok = test_retry_limits_are_bounded() && ok;
     ok = test_retry_backoff_waits_for_clock() && ok;
     ok = test_retry_timeout_and_backend_stages() && ok;
     ok = test_retry_cancel_and_disabled() && ok;

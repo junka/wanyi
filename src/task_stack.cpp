@@ -28,6 +28,42 @@ bool TaskStack::is_live(TaskId id,
             return true;
         }
     }
+    return is_live_task(id);
+}
+
+bool TaskStack::register_live_task(TaskId id) noexcept {
+    if (id == 0) {
+        return false;
+    }
+    if (live_count_ == live_ids_.size()) {
+        return false;
+    }
+    live_ids_[live_count_++] = id;
+    return true;
+}
+
+bool TaskStack::unregister_live_task(TaskId id) noexcept {
+    for (std::size_t i = 0; i < live_count_; ++i) {
+        if (live_ids_[i] == id) {
+            for (std::size_t j = i + 1; j < live_count_; ++j) {
+                live_ids_[j - 1] = live_ids_[j];
+            }
+            --live_count_;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TaskStack::is_live_task(TaskId id) const noexcept {
+    if (id == 0) {
+        return false;
+    }
+    for (std::size_t i = 0; i < live_count_; ++i) {
+        if (live_ids_[i] == id) {
+            return true;
+        }
+    }
     return false;
 }
 

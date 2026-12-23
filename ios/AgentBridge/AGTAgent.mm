@@ -259,8 +259,9 @@ static std::uint64_t AGTWallClockMs() {
 @end
 
 @implementation AGTToolCall
-- (instancetype)initWithRequest:(const agent::ToolRequest&)request {
+- (instancetype)initWithRequest:(const agent::ToolRequest&)request eventId:(uint32_t)eventId {
     if ((self = [super init])) {
+        _eventId = eventId;
         _name = AGTString(request.name.c_str());
         _arguments = AGTString(request.args.c_str());
     }
@@ -632,7 +633,9 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
     std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
 
     AgentState last_state = AgentState::idle;
-    bool approval_notified = false;
+    static constexpr std::size_t kApprovalNotifiedCapacity = AgentCore::kMaxConcurrentTurns;
+    std::array<std::uint32_t, kApprovalNotifiedCapacity> approval_notified_ids{};
+    std::size_t approval_notified_count = 0;
 
     void signal() {
         {
@@ -718,12 +721,43 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
                 [agent.delegate agent:agent didChangeState:mapped];
             });
         }
-        const ToolRequest* pending = core->pending_approval();
-        if (pending == nullptr) {
-            approval_notified = false;
-        } else if (!approval_notified) {
-            approval_notified = true;
-            AGTToolCall* call = [[AGTToolCall alloc] initWithRequest:*pending];
+        // Announce every pending approval not announced before (a turn may
+        // start waiting while another approval is still pending).
+        AgentCore::PendingApproval approvals[AgentCore::kMaxConcurrentTurns];
+        std::size_t approval_count = 0;
+        core->pending_approvals(approvals, AgentCore::kMaxConcurrentTurns, approval_count);
+        // Drop announcements for events that no longer wait.
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < approval_notified_count; ++i) {
+            bool still_pending = false;
+            for (std::size_t j = 0; j < approval_count; ++j) {
+                if (approvals[j].event_id == approval_notified_ids[i]) {
+                    still_pending = true;
+                    break;
+                }
+            }
+            if (still_pending) {
+                approval_notified_ids[kept++] = approval_notified_ids[i];
+            }
+        }
+        approval_notified_count = kept;
+        for (std::size_t j = 0; j < approval_count; ++j) {
+            bool announced = false;
+            for (std::size_t i = 0; i < approval_notified_count; ++i) {
+                if (approval_notified_ids[i] == approvals[j].event_id) {
+                    announced = true;
+                    break;
+                }
+            }
+            if (announced) {
+                continue;
+            }
+            if (approval_notified_count == kApprovalNotifiedCapacity) {
+                break;
+            }
+            approval_notified_ids[approval_notified_count++] = approvals[j].event_id;
+            AGTToolCall* call = [[AGTToolCall alloc] initWithRequest:approvals[j].request
+                                                             eventId:approvals[j].event_id];
             deliver(^(AGTAgent* agent) {
                 [agent.delegate agent:agent didRequestApproval:call];
             });
@@ -1436,6 +1470,14 @@ static const char* AGTImageMediaType(NSData* data) {
     if (!_running) return;
     AGTEngine* engine = _engine.get();
     engine->post([engine, approved] { engine->core->resolve_approval(approved); });
+}
+
+- (void)resolveApprovalForEvent:(uint32_t)eventId approved:(BOOL)approved {
+    if (!_running) return;
+    AGTEngine* engine = _engine.get();
+    engine->post([engine, eventId, approved] {
+        engine->core->resolve_approval(eventId, approved);
+    });
 }
 
 - (BOOL)sendNotifyRulesToGlasses:(NSString*)rulesJSON {

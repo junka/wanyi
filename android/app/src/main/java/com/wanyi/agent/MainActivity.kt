@@ -496,10 +496,10 @@ private fun ChatScreen(
                 enter = slideInVertically { it } + fadeIn(),
                 exit = slideOutVertically { it } + fadeOut(),
             ) {
-                approval?.let { (name, arguments) ->
+                approval?.let { pending ->
                     ApprovalCard(
-                        toolName = name,
-                        arguments = arguments,
+                        toolName = pending.toolName,
+                        arguments = pending.arguments,
                         onApprove = { session.resolveApproval(true) },
                         onDeny = { session.resolveApproval(false) },
                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),

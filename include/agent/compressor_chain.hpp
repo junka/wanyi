@@ -18,10 +18,16 @@ namespace agent {
 // After the pipeline condenser of OpenHands: deterministic truncation or
 // extraction often suffices and avoids a model call.
 //
-// One request in flight at a time, like AgentCore. Stages must outlive it.
+// Holds up to kMaxConcurrentRequests requests at once, matching
+// AgentCore::kMaxConcurrentTurns, so concurrent turns can compress in
+// parallel. One stage instance may be asked to run several requests at once;
+// a stage that supports only one should refuse the second submit, and the
+// chain reports that request as failed (the core then retries/fails that
+// turn) without disturbing the others. Stages must outlive the chain.
 class ChainedCompressor final : public IContextCompressor {
 public:
     static constexpr std::size_t kMaxStages = 3;
+    static constexpr std::size_t kMaxConcurrentRequests = 4;
 
     explicit ChainedCompressor(ITokenCounter& counter) noexcept : counter_(counter) {}
 
@@ -36,18 +42,25 @@ public:
     std::size_t last_stage() const noexcept { return last_stage_; }
 
 private:
-    bool start_stage(std::size_t stage) noexcept;
-    bool fits(const ContextCompressionResult& result, bool& ok) noexcept;
+    struct Slot {
+        bool active = false;
+        RequestId id = 0;
+        ContextCompressionRequest request;
+        std::size_t stage = 0;
+        RequestId inner_id = 0;
+    };
+
+    Slot* find(RequestId id) noexcept;
+    bool start_stage(Slot& slot, std::size_t stage) noexcept;
+    bool fits(const ContextCompressionRequest& request,
+              const ContextCompressionResult& result, bool& ok) noexcept;
 
     ITokenCounter& counter_;
     std::array<IContextCompressor*, kMaxStages> stages_{};
     std::size_t stage_count_ = 0;
 
-    ContextCompressionRequest request_;
-    bool active_ = false;
-    RequestId id_ = 0;
-    std::size_t stage_ = 0;
-    RequestId inner_id_ = 0;
+    std::array<Slot, kMaxConcurrentRequests> slots_{};
+    RequestId next_id_ = 0;
     std::size_t last_stage_ = 0;
 };
 

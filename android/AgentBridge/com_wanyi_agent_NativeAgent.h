@@ -121,6 +121,14 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeResolveApproval
 
 /*
  * Class:     com_wanyi_agent_NativeAgent
+ * Method:    nativeResolveApprovalForEvent
+ * Signature: (JIZ)V
+ */
+JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeResolveApprovalForEvent
+  (JNIEnv *, jclass, jlong, jint, jboolean);
+
+/*
+ * Class:     com_wanyi_agent_NativeAgent
  * Method:    nativeCancelTurn
  * Signature: (J)V
  */

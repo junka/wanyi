@@ -283,7 +283,7 @@ private fun VoiceBubble(message: ChatMessage, clip: VoiceClip, outgoing: Boolean
 fun VoiceCallScreen(
     call: VoiceCall,
     backend: String,
-    approval: Pair<String, String>?,
+    approval: com.wanyi.agent.PendingApproval?,
     onResolveApproval: (Boolean) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -314,7 +314,7 @@ fun VoiceCallScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("请求执行 ${approval.first}，可以说“允许”或“拒绝”", style = MaterialTheme.typography.bodyMedium)
+                    Text("请求执行 ${approval.toolName}，可以说“允许”或“拒绝”", style = MaterialTheme.typography.bodyMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         OutlinedButton(onClick = { onResolveApproval(false) },
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = DestructiveRed)) { Text("拒绝") }

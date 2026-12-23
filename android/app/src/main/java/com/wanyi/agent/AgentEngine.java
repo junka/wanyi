@@ -45,7 +45,11 @@ public final class AgentEngine implements AutoCloseable {
 
         void onState(int state);
 
-        void onApproval(String toolName, String arguments);
+        /**
+         * @param eventId the event this approval belongs to; answer it with
+         *                {@link AgentEngine#resolveApprovalForEvent}.
+         */
+        void onApproval(int eventId, String toolName, String arguments);
 
         void onTrace(String line);
 
@@ -133,10 +137,10 @@ public final class AgentEngine implements AutoCloseable {
         }
 
         @Override
-        public void onApproval(String toolName, String arguments) {
+        public void onApproval(int eventId, String toolName, String arguments) {
             Listener target = target();
             if (target == null) return;
-            post(() -> target.onApproval(toolName, arguments));
+            post(() -> target.onApproval(eventId, toolName, arguments));
         }
 
         @Override
@@ -251,6 +255,11 @@ public final class AgentEngine implements AutoCloseable {
 
     public void resolveApproval(boolean approved) {
         NativeAgent.nativeResolveApproval(handle, approved);
+    }
+
+    /** Answers the approval of one event id (from {@link Listener#onApproval}). */
+    public void resolveApprovalForEvent(int eventId, boolean approved) {
+        NativeAgent.nativeResolveApprovalForEvent(handle, eventId, approved);
     }
 
     public void cancelTurn() {

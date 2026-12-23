@@ -28,13 +28,23 @@ public:
 
     // Bind an event to a task per the decision and return its id through
     // bound_task. `live_tasks` lists tasks that have another turn in flight and
-    // must not be suspended by a switch. Returns false when no active slot is
-    // free (which the core reports as a routing failure).
+    // must not be suspended by a switch; tasks registered with
+    // register_live_task() are protected the same way. Returns false when no
+    // active slot is free (which the core reports as a routing failure).
     bool apply_route(const TaskRouteDecision& decision,
                      const AgentEvent& event,
                      const TaskId* live_tasks,
                      std::size_t live_count,
                      TaskId& bound_task) noexcept;
+
+    // Track a task that has an in-flight turn (AgentCore registers each turn's
+    // task here for its lifetime). The registry lets a switch applied through
+    // any driver sharing this stack (for example RealtimeAgentBridge) keep
+    // tasks with live turns active without threading a live list through every
+    // call. Duplicates are allowed; remove one per registration.
+    bool register_live_task(TaskId id) noexcept;
+    bool unregister_live_task(TaskId id) noexcept;
+    bool is_live_task(TaskId id) const noexcept;
 
     // Make one persisted task the sole active focus (startup use).
     bool restore(TaskId id) noexcept;
@@ -78,6 +88,9 @@ private:
     ITaskSnapshotStore& store_;
     std::array<Active, kMaxActiveTasks> active_{};
     std::size_t active_count_ = 0;
+    static constexpr std::size_t kMaxRegisteredLiveTasks = 8;
+    std::array<TaskId, kMaxRegisteredLiveTasks> live_ids_{};
+    std::size_t live_count_ = 0;
 };
 
 }  // namespace agent

@@ -303,8 +303,11 @@ bool RealtimeAgentBridge::commit_route(TaskRouteDecision decision) noexcept {
                               : TaskRouteAction::new_task;
     }
     // The bridge drives realtime turns; it does not know about the core's text
-    // turns. If an application shares one TaskStack between the two, it must
-    // serialize task mutations - the core exposes no cross-driver transaction.
+    // turns. When the two share a TaskStack, tasks with live turns are
+    // protected by the stack's live-task registry (AgentCore registers each
+    // bound turn's task), so a realtime switch never suspends them. The two
+    // drivers must still be ticked on the same thread (or serialized by the
+    // application), since TaskStack has no cross-driver transaction.
     TaskId bound = 0;
     if (!tasks_.apply_route(decision, pending_event_, nullptr, 0, bound)) {
         last_error_ = true;
@@ -487,8 +490,14 @@ bool RealtimeAgentBridge::submit_tool_call(const RealtimeEvent& event,
                                                                    : "tool denied by policy");
     }
     if (!tools_->submit(request, tool_request_)) {
-        last_error_ = true;
-        return false;
+        // Tell the realtime turn the tool failed instead of tearing down the
+        // session; only an unrecoverable transport/backend failure should.
+        tool_session_ = event.session_id;
+        tool_turn_ = event.turn_id;
+        tool_call_ = event.call_id;
+        Text failed;
+        failed.assign("tool failed");
+        return return_tool_result(failed);
     }
     tool_pending_ = true;
     tool_started_ms_ = now_ms;
@@ -528,9 +537,12 @@ bool RealtimeAgentBridge::poll_tool_result(std::uint32_t now_ms) noexcept {
         return return_tool_result(timed_out);
     }
     if (status == PollStatus::failed) {
+        // The executor reported a tool failure: answer the call (the realtime
+        // response can then finish) instead of failing the whole bridge.
         tool_pending_ = false;
-        last_error_ = true;
-        return false;
+        Text failed;
+        failed.assign("tool failed");
+        return return_tool_result(failed);
     }
     tool_pending_ = false;
     return return_tool_result(result);

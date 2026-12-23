@@ -37,6 +37,7 @@ final class NativeAgent {
     static native long nativeSendSensor(long handle, int sensor, String value, int[] errorOut);
     static native void nativeUpdateSensorRules(long handle, SensorRules rules);
     static native void nativeResolveApproval(long handle, boolean approved);
+    static native void nativeResolveApprovalForEvent(long handle, int eventId, boolean approved);
     static native void nativeCancelTurn(long handle);
 
     static native void nativeFetchTasks(long handle);

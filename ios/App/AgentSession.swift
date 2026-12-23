@@ -36,6 +36,8 @@ final class AgentSession: NSObject, ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
     @Published private(set) var state: AgentState = .idle
     @Published private(set) var pendingApproval: AgentToolCall?
+    /// Pending approvals beyond the first (concurrent turns).
+    private var pendingApprovals: [AgentToolCall] = []
     @Published private(set) var tasks: [AgentTask] = []
     @Published private(set) var traceLines: [String] = []
     @Published private(set) var backend = ""
@@ -91,6 +93,7 @@ final class AgentSession: NSObject, ObservableObject {
         agent?.stop()
         agent = nil
         link = nil
+        pendingApprovals.removeAll()
         pendingApproval = nil
         state = .idle
 
@@ -274,8 +277,13 @@ final class AgentSession: NSObject, ObservableObject {
     }
 
     func resolveApproval(_ approved: Bool) {
-        pendingApproval = nil
-        agent?.resolveApproval(approved)
+        guard !pendingApprovals.isEmpty else {
+            pendingApproval = nil
+            return
+        }
+        let call = pendingApprovals.removeFirst()
+        pendingApproval = pendingApprovals.first
+        agent?.resolveApproval(eventId: call.eventId, approved: approved)
     }
 
     func cancelTurn() {
@@ -446,13 +454,17 @@ extension AgentSession: AgentDelegate {
     nonisolated func agent(_ agent: Agent, didChange state: AgentState) {
         MainActor.assumeIsolated {
             self.state = state
-            if state != .awaitingApproval { pendingApproval = nil }
+            if state != .awaitingApproval {
+                pendingApprovals.removeAll()
+                pendingApproval = nil
+            }
         }
     }
 
     nonisolated func agent(_ agent: Agent, didRequestApproval call: AgentToolCall) {
         MainActor.assumeIsolated {
-            pendingApproval = call
+            pendingApprovals.append(call)
+            pendingApproval = pendingApprovals.first
             onApprovalRequest?(call)
         }
     }
