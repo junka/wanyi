@@ -28,6 +28,7 @@ set(WANYI_PORT_CORE_SOURCES
     ${WANYI_ROOT}/src/realtime_bridge.cpp
     ${WANYI_ROOT}/src/task_stack.cpp
     ${WANYI_ROOT}/src/tool_selector.cpp
+    ${WANYI_ROOT}/platform/prompt/boundary_prompt.cpp
     ${WANYI_ROOT}/platform/linux/linux_adapters.cpp
     ${WANYI_ROOT}/platform/claude/claude_messages.cpp
     ${WANYI_ROOT}/platform/claude/claude_router.cpp
@@ -86,6 +87,7 @@ function(wanyi_add_port_library target)
     set(include_dirs
         ${WANYI_ROOT}/include
         ${WANYI_ROOT}/platform/linux
+        ${WANYI_ROOT}/platform/prompt
         ${WANYI_ROOT}/platform/claude
         ${WANYI_ROOT}/platform/openai
     )

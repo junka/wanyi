@@ -11,6 +11,7 @@ iOS, SoC Linux, and RTOS ports implement the interfaces in
 - [Agent capability boundary: act / confirm / hand off / refuse, one list per surface](docs/agent-boundaries.md)
 - [Bounded elements vs. no dynamic containers: the core / UI boundary](docs/ui-boundaries.md)
 - [Development, build, and test guide](docs/development.md)
+- [Host agent: run the core on a Linux desktop for personal workflows](docs/host-agent.md)
 - [Test command handbook (host, device, glasses link)](docs/testing.md)
 - [Realtime multimodal API and wire protocol](docs/realtime-api.md)
 - [Platform porting guide](docs/porting.md)

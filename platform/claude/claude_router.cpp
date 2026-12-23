@@ -26,6 +26,14 @@ constexpr const char* kRouterSystemPrompt =
     "user's language.\n"
     "Use task_id 0 and empty strings for fields the action does not use.";
 
+// Extra instruction appended for providers whose structured-output support is
+// limited: some Anthropic-compatible endpoints ignore output_config.format and
+// then answer in prose ("resume task_id 2") unless asked for JSON explicitly.
+constexpr const char* kRouteJsonHint =
+    "\nRespond with only a JSON object (no prose, no code fences) with exactly "
+    "these keys: action (one of \"continue\", \"resume\", \"new_task\", "
+    "\"clarify\"), task_id (integer), title (string) and clarification (string).";
+
 // The schema the response must follow (structured output).
 constexpr const char* kRouteSchema =
     "{\"type\":\"object\",\"properties\":{"
@@ -143,7 +151,7 @@ std::string build_route_request_body(const RouterConfig& config, const TaskRoute
     body += ",\"format\":{\"type\":\"json_schema\",\"schema\":";
     body += kRouteSchema;
     body += "}},\"system\":";
-    json::append_string(body, kRouterSystemPrompt);
+    json::append_string(body, std::string(kRouterSystemPrompt) + kRouteJsonHint);
     // Tasks and the message are volatile, so they go in the user turn and the
     // system prompt and schema stay a stable prefix.
     body += ",\"messages\":[{\"role\":\"user\",\"content\":";
@@ -194,8 +202,18 @@ bool decision_from_route_text(const std::string& text, const TaskRouteRequest& r
                               TaskRouteDecision& decision, std::string& error) {
     json::Value out;
     std::string parse_error;
-    if (text.empty() || !json::parse(text, out, parse_error) ||
-        out.kind != json::Value::Kind::object) {
+    bool parsed = !text.empty() && json::parse(text, out, parse_error) &&
+                  out.kind == json::Value::Kind::object;
+    if (!parsed) {
+        // Tolerate a code fence or a sentence around the JSON object.
+        const std::size_t begin = text.find('{');
+        const std::size_t end = text.rfind('}');
+        if (begin != std::string::npos && end != std::string::npos && end > begin) {
+            parsed = json::parse(text.substr(begin, end - begin + 1), out, parse_error) &&
+                     out.kind == json::Value::Kind::object;
+        }
+    }
+    if (!parsed) {
         error = "router output is not a JSON object";
         return false;
     }

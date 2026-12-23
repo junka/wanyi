@@ -118,6 +118,9 @@ std::string build_request_body(const ClaudeConfig& config,
     std::string body = "{\"model\":";
     json::append_string(body, config.model);
     body += ",\"max_tokens\":" + std::to_string(config.max_tokens);
+    if (config.stream) {
+        body += ",\"stream\":true";
+    }
     body += ",\"output_config\":{\"effort\":";
     json::append_string(body, config.effort);
     body += "}";
@@ -196,7 +199,8 @@ bool parse_response(long http_status,
                     const std::string& body,
                     AgentDecision& decision,
                     std::string& error,
-                    RecordedToolTurn* turn) {
+                    RecordedToolTurn* turn,
+                    std::string* reasoning) {
     json::Value root;
     std::string parse_error;
     const bool parsed = json::parse(body, root, parse_error);
@@ -243,6 +247,19 @@ bool parse_response(long http_status,
     for (const json::Value& block : content->array) {
         const std::string& type =
             block.get("type") != nullptr ? block.get("type")->str() : std::string();
+        if (type == "thinking") {
+            // Chain of thought: surfaced to the caller when asked, never part
+            // of the reply. (Some endpoints return a thinking block whose
+            // text is empty or missing; skip it.)
+            if (reasoning != nullptr) {
+                const json::Value* thinking = block.get("thinking");
+                if (thinking != nullptr && !thinking->str().empty()) {
+                    if (!reasoning->empty()) *reasoning += "\n";
+                    *reasoning += thinking->str();
+                }
+            }
+            continue;
+        }
         if (type == "tool_use" && stop_reason == "tool_use") {
             const json::Value* name = block.get("name");
             const json::Value* input = block.get("input");

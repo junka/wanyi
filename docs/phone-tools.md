@@ -11,7 +11,7 @@
 
 ## 1. 为什么只用一个工具
 
-工具目录最多 12 个工具（`kToolCatalogCapacity`，原为 9；新增 3 个槽位留给内置的 `delegate_agent` 等扩展），手机 App 原来的 8 个已用满：
+工具目录最多 16 个工具（`kToolCatalogCapacity`，原为 9，后经 12 提到 16 以给本机桌面 Agent 留余量），手机 App 原来的 8 个已用满：
 
 - 7 个设备工具：current_time、phone_lookup、copy_to_clipboard、echo、sensor_alert、phone_sensors、phone_maps；
 - 2 个记忆工具：remember_fact、invalidate_fact。
@@ -120,7 +120,7 @@ iPhone 14（iOS 18.6.2）实测：
 
 ## 7. 权限与场景价值的取舍
 
-手机能做的事受系统权限限制，所以按“权限门槛 × 眼镜场景的价值”筛选，而不是把能读的都塞进去。工具目录上限是 12 个（`kToolCatalogCapacity`，原 9 个；多出的槽位供 `delegate_agent` 等内置工具使用），地图（`phone_maps`，见 [hud-ui.md](hud-ui.md) 的导航一节）用掉了一个槽位；再多出来的能力仍优先做成 `phone_lookup` 的来源，不轻易新增工具。
+手机能做的事受系统权限限制，所以按“权限门槛 × 眼镜场景的价值”筛选，而不是把能读的都塞进去。工具目录上限是 16 个（`kToolCatalogCapacity`，原 9 个，后到 12、16；多出的槽位供 `delegate_agent` 等内置工具使用），地图（`phone_maps`，见 [hud-ui.md](hud-ui.md) 的导航一节）用掉了一个槽位；再多出来的能力仍优先做成 `phone_lookup` 的来源，不轻易新增工具。
 
 | 能力 | iOS 权限 | 眼镜价值 | 结论 |
 | --- | --- | --- | --- |

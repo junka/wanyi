@@ -240,6 +240,12 @@ bool test_route_decisions() {
                     200, route_reply(R"({"action":"resume","task_id":99,"title":"","clarification":""})"),
                     request, d, error),
                 "resuming an unknown task is rejected") && ok;
+    ok = expect(claude::parse_route_response(
+                    200, route_reply("```json\n{\"action\":\"resume\",\"task_id\":3,"
+                                     "\"title\":\"\",\"clarification\":\"\"}\n```"),
+                    request, d, error) &&
+                    d.action == agent::TaskRouteAction::resume_task && d.task_id == 3,
+                "a fenced JSON decision is accepted") && ok;
     ok = expect(!claude::parse_route_response(
                     200, route_reply(R"({"action":"clarify","task_id":0,"title":"","clarification":""})"),
                     request, d, error),
@@ -280,6 +286,14 @@ bool test_parse_response() {
                          d, error) &&
                          d.kind == DecisionKind::reply && d.text.equals("Avoid peanuts."),
                      "text blocks become a reply; thinking blocks are skipped");
+    std::string reasoning;
+    ok = expect(claude::parse_response(200,
+                    R"({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"first"},)"
+                    R"({"type":"thinking","thinking":"second"},{"type":"text","text":"answer"}]})",
+                    d, error, nullptr, &reasoning) &&
+                    d.kind == DecisionKind::reply && d.text.equals("answer") &&
+                    reasoning == "first\nsecond",
+                "thinking text is surfaced to the caller when asked, never in the reply") && ok;
     ok = expect(claude::parse_response(200,
                     R"({"stop_reason":"tool_use","content":[{"type":"text","text":"ok"},)"
                     R"({"type":"tool_use","id":"t1","name":"echo","input":{"text":"hi"}}]})",

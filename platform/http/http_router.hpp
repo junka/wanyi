@@ -39,6 +39,7 @@ public:
     void cancel(RequestId id) noexcept override;
 
     const std::string& last_error() const noexcept { return last_error_; }
+    void clear_error() noexcept { last_error_.clear(); }
     // Decisions that came from fallback_route() after a failed request.
     std::uint32_t fallbacks() const noexcept { return fallbacks_; }
 

@@ -48,6 +48,16 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
     endif()
 endif()
 
+# Capability-boundary prompt text for host adapters (std::string, not a core
+# value type). Built from the same Capability lists as the catalog and policy.
+add_library(agent_prompt platform/prompt/boundary_prompt.cpp)
+target_include_directories(agent_prompt PUBLIC platform/prompt)
+target_link_libraries(agent_prompt PUBLIC agent_core)
+target_compile_features(agent_prompt PUBLIC cxx_std_17)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(agent_prompt PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # The minimal JSON reader/writer (mini_json): a standalone, dependency-free
 # translation unit. It used to live inside agent_llm, which drags in agent_core;
 # the glasses UI library and the app SDK need only this, so it is its own
@@ -103,7 +113,7 @@ set_source_files_properties(platform/link/third_party/monocypher/monocypher.c
     PROPERTIES LANGUAGE CXX)
 target_include_directories(agent_link PUBLIC platform/link)
 target_include_directories(agent_link PRIVATE platform/link/third_party/monocypher)
-target_link_libraries(agent_link PUBLIC agent_llm Threads::Threads)
+target_link_libraries(agent_link PUBLIC agent_llm agent_prompt Threads::Threads)
 target_compile_features(agent_link PUBLIC cxx_std_17)
 if(NOT APPLE)
     find_path(AGENT_DNSSD_INCLUDE dns_sd.h PATH_SUFFIXES avahi-compat-libdns_sd)
@@ -200,6 +210,44 @@ if(AGENT_BUILD_LINUX_DEMO)
     if(TARGET agent_sqlite)
         target_link_libraries(agent_linux_demo PRIVATE agent_sqlite)
         target_compile_definitions(agent_linux_demo PRIVATE AGENT_HAVE_SQLITE=1)
+    endif()
+
+    # Host agent platform pieces (platform/host): the desktop capability list,
+    # its tool executor and settings parser. Shared by wanyi_host_agent and
+    # host_agent_tests.
+    add_library(agent_host_platform
+        platform/host/host_capabilities.cpp
+        platform/host/host_tools.cpp
+        platform/host/memory_file.cpp
+        platform/host/claude_settings.cpp
+    )
+    target_include_directories(agent_host_platform PUBLIC platform/host)
+    target_link_libraries(agent_host_platform PUBLIC agent_core agent_prompt agent_json)
+    target_compile_features(agent_host_platform PUBLIC cxx_std_17)
+    if(TARGET agent_http)
+        target_link_libraries(agent_host_platform PRIVATE CURL::libcurl)
+        target_compile_definitions(agent_host_platform PRIVATE AGENT_HOST_HAVE_CURL=1)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(agent_host_platform PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    # The host agent (app/host_agent.cpp): the SoC-style core run on the Linux
+    # desktop, with a larger capability list, Claude/OpenAI-compatible model
+    # backends configured from the user's settings, and SQLite persistence.
+    add_executable(wanyi_host_agent app/host_agent.cpp)
+    target_link_libraries(wanyi_host_agent PRIVATE agent_host_platform agent_linux)
+    if(TARGET agent_claude)
+        target_link_libraries(wanyi_host_agent PRIVATE agent_claude)
+        target_compile_definitions(wanyi_host_agent PRIVATE AGENT_HAVE_CLAUDE=1)
+    endif()
+    if(TARGET agent_http)
+        target_link_libraries(wanyi_host_agent PRIVATE agent_http)
+        target_compile_definitions(wanyi_host_agent PRIVATE AGENT_HAVE_HTTP=1)
+    endif()
+    if(TARGET agent_sqlite)
+        target_link_libraries(wanyi_host_agent PRIVATE agent_sqlite)
+        target_compile_definitions(wanyi_host_agent PRIVATE AGENT_HAVE_SQLITE=1)
     endif()
 
     # The glasses side of the link, for self-tests against the phone app.
@@ -599,6 +647,12 @@ if(AGENT_BUILD_TESTS)
         target_link_libraries(sqlite_store_tests PRIVATE
             agent_sqlite agent_linux ${AGENT_SQLITE_TARGET})
         add_test(NAME sqlite_store_tests COMMAND sqlite_store_tests)
+    endif()
+
+    if(TARGET agent_host_platform)
+        add_executable(host_agent_tests tests/host_agent_tests.cpp)
+        target_link_libraries(host_agent_tests PRIVATE agent_host_platform)
+        add_test(NAME host_agent_tests COMMAND host_agent_tests)
     endif()
 
     if(TARGET agent_claude AND (APPLE OR UNIX))

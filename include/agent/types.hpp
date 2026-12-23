@@ -18,11 +18,14 @@ constexpr std::size_t kTaskCatalogCapacity = 8;
 constexpr std::size_t kArchiveResultsCapacity = 4;
 // Tool calls the model may chain within one turn before it must reply.
 constexpr std::size_t kToolStepCapacity = 4;
-// Tools in one surface's catalog. 12 so the phone's executor can carry seven
-// (current_time, phone_lookup, copy_to_clipboard, echo, sensor_alert,
-// phone_sensors, phone_maps) next to the builtin tools that share the budget
-// (remember_fact, invalidate_fact, delegate_agent; docs/agent-boundaries.md).
-constexpr std::size_t kToolCatalogCapacity = 12;
+// Tools in one surface's catalog. Raised from 12 to 16: the phone's executor
+// carries seven (current_time, phone_lookup, copy_to_clipboard, echo,
+// sensor_alert, phone_sensors, phone_maps) next to the builtin tools that
+// share the budget (remember_fact, invalidate_fact, delegate_agent), and the
+// Linux host agent already fills 12 with its desktop tools. The extra slots
+// keep small additions from forcing tools to be merged into one
+// (docs/agent-boundaries.md). Applies to every surface.
+constexpr std::size_t kToolCatalogCapacity = 16;
 constexpr std::size_t kToolDescriptionCapacity = 128;
 constexpr std::size_t kToolArgHintCapacity = 64;
 

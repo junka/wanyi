@@ -42,6 +42,10 @@ struct ClaudeConfig {
     // (link::boundary_prompt, docs/agent-boundaries.md). Fixed per config, so
     // the prompt cache holds.
     std::string boundaries;
+    // Request server-sent events (stream: true) so thinking and reply deltas
+    // arrive while the model is generating. The engine still returns the same
+    // complete AgentDecision from poll(); deltas go to its sink.
+    bool stream = false;
 };
 
 // One assistant turn that ended in a tool call, kept so the next request of
@@ -93,11 +97,15 @@ std::string build_request_body(const ClaudeConfig& config,
 // JSON, empty output or tool arguments that do not fit ToolArgs.
 // When turn is not null and the decision is call_tool, it receives the
 // assistant content and tool_use id to replay on the next step.
+// When reasoning is non-null, the text of any "thinking" blocks is appended to
+// it (chain-of-thought display; never persisted and never required for a
+// successful parse).
 bool parse_response(long http_status,
                     const std::string& body,
                     AgentDecision& decision,
                     std::string& error,
-                    RecordedToolTurn* turn = nullptr);
+                    RecordedToolTurn* turn = nullptr,
+                    std::string* reasoning = nullptr);
 
 // Bounded store of recorded assistant turns, keyed by the continuation
 // handle a call_tool decision carries. The oldest record is overwritten;

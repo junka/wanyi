@@ -1,0 +1,571 @@
+#include "host_tools.hpp"
+
+#include "agent/capability.hpp"
+#include "host_capabilities.hpp"
+#include "memory_file.hpp"
+
+#include <sys/wait.h>
+
+#if defined(AGENT_HOST_HAVE_CURL)
+#include <curl/curl.h>
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+namespace agent::host {
+namespace {
+
+// Copy as many bytes as fit in Text on a UTF-8 character boundary.
+void assign_truncated(Text& out, const std::string& text) noexcept {
+    std::size_t cut = std::min(text.size(), out.capacity());
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    out.assign(text.c_str(), cut);
+}
+
+std::string trim(const std::string& s) {
+    std::size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\n' || s[b] == '\r')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n' || s[e - 1] == '\r')) --e;
+    return s.substr(b, e - b);
+}
+
+#if defined(AGENT_HOST_HAVE_CURL)
+std::size_t on_write(char* data, std::size_t size, std::size_t count, void* user) {
+    static_cast<std::string*>(user)->append(data, size * count);
+    return size * count;
+}
+
+// One blocking HTTP GET with a timeout and a byte cap. Returns false on
+// transport error.
+bool http_get(const std::string& url, std::string& body, long& status, std::string& error) {
+    static const bool initialized = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+    if (!initialized) {
+        error = "libcurl unavailable";
+        return false;
+    }
+    CURL* curl = curl_easy_init();
+    if (curl == nullptr) {
+        error = "curl_easy_init failed";
+        return false;
+    }
+    char errbuf[CURL_ERROR_SIZE] = {};
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 10000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (X11; Linux x86_64)");
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, on_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    const CURLcode code = curl_easy_perform(curl);
+    if (code != CURLE_OK) {
+        error = errbuf[0] != '\0' ? errbuf : curl_easy_strerror(code);
+        curl_easy_cleanup(curl);
+        return false;
+    }
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(curl);
+    return true;
+}
+
+std::string url_encode(const std::string& text) {
+    std::string out;
+    for (unsigned char c : text) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else if (c == ' ') {
+            out += '+';
+        } else {
+            char hex[4];
+            std::snprintf(hex, sizeof(hex), "%%%02X", c);
+            out += hex;
+        }
+    }
+    return out;
+}
+
+std::string html_unescape(const std::string& in) {
+    std::string out;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        if (in[i] != '&') {
+            out += in[i];
+            continue;
+        }
+        const std::size_t semi = in.find(';', i);
+        if (semi == std::string::npos || semi - i > 8) {
+            out += in[i];
+            continue;
+        }
+        const std::string entity = in.substr(i + 1, semi - i - 1);
+        if (entity == "amp") out += '&';
+        else if (entity == "lt") out += '<';
+        else if (entity == "gt") out += '>';
+        else if (entity == "quot") out += '"';
+        else if (entity == "nbsp") out += ' ';
+        else if (entity == "ensp" || entity == "emsp") out += ' ';
+        else if (entity == "#39" || entity == "apos") out += '\'';
+        else if (!entity.empty() && entity[0] == '#') {
+            const unsigned long code = std::strtoul(
+                entity.c_str() + (entity.size() > 1 && (entity[1] == 'x' || entity[1] == 'X') ? 2 : 1),
+                nullptr, (entity.size() > 1 && (entity[1] == 'x' || entity[1] == 'X')) ? 16 : 10);
+            if (code > 0 && code < 0x80) out += static_cast<char>(code);
+            else if (code >= 0x80 && code <= 0x7FF) {
+                out += static_cast<char>(0xC0 | (code >> 6));
+                out += static_cast<char>(0x80 | (code & 0x3F));
+            } else if (code >= 0x800 && code <= 0xFFFF) {
+                out += static_cast<char>(0xE0 | (code >> 12));
+                out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+                out += static_cast<char>(0x80 | (code & 0x3F));
+            }
+        } else {
+            out += in.substr(i, semi - i + 1);
+        }
+        i = semi;
+    }
+    return out;
+}
+
+std::string strip_tags(const std::string& html) {
+    std::string out;
+    bool in_tag = false;
+    for (char c : html) {
+        if (c == '<') in_tag = true;
+        else if (c == '>') in_tag = false;
+        else if (!in_tag) out += c;
+    }
+    std::string collapsed;
+    bool space = false;
+    for (char c : out) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u == ' ' || u == '\n' || u == '\r' || u == '\t') {
+            if (!space) collapsed += ' ';
+            space = true;
+        } else {
+            collapsed += c;
+            space = false;
+        }
+    }
+    return trim(collapsed);
+}
+
+std::string extract_attr(const std::string& tag, const char* name) {
+    const std::string needle = std::string(name) + "=\"";
+    const std::size_t start = tag.find(needle);
+    if (start == std::string::npos) return {};
+    const std::size_t value_start = start + needle.size();
+    const std::size_t end = tag.find('"', value_start);
+    if (end == std::string::npos) return {};
+    return tag.substr(value_start, end - value_start);
+}
+
+// Bing's HTML result list: <h2><a href="...">title</a></h2> followed by a
+// snippet <p>. Returns "N. title\nurl\nsnippet" lines bounded to cap bytes.
+std::string parse_bing(const std::string& html, int limit) {
+    std::string out;
+    std::size_t pos = 0;
+    int count = 0;
+    while (count < limit) {
+        const std::size_t h2 = html.find("<h2", pos);
+        if (h2 == std::string::npos) break;
+        const std::size_t a = html.find("<a", h2);
+        const std::size_t a_end = a == std::string::npos ? std::string::npos : html.find('>', a);
+        if (a == std::string::npos || a_end == std::string::npos) break;
+        const std::string tag = html.substr(a, a_end - a + 1);
+        const std::string url = extract_attr(tag, "href");
+        const std::size_t title_end = html.find("</a>", a_end);
+        if (url.empty() || title_end == std::string::npos) {
+            pos = h2 + 3;
+            continue;
+        }
+        const std::string title = html_unescape(strip_tags(html.substr(a_end + 1, title_end - a_end - 1)));
+        std::string snippet;
+        const std::size_t p = html.find("<p", title_end);
+        if (p != std::string::npos && p - title_end < 600) {
+            const std::size_t p_end = html.find("</p>", p);
+            const std::size_t p_open = html.find('>', p);
+            if (p_end != std::string::npos && p_open != std::string::npos) {
+                snippet = html_unescape(strip_tags(html.substr(p_open + 1, p_end - p_open - 1)));
+            }
+        }
+        if (!title.empty() && url.rfind("http", 0) == 0) {
+            ++count;
+            out += std::to_string(count) + ". " + title + "\n" + url + "\n";
+            if (!snippet.empty()) out += snippet + "\n";
+        }
+        pos = title_end + 4;
+    }
+    return out;
+}
+#endif
+
+}  // namespace
+
+bool HostToolExecutor::describe(ToolCatalog& catalog) noexcept {
+    return build_tool_catalog(host_capabilities(), catalog);
+}
+
+std::string HostToolExecutor::resolve(const std::string& path) const {
+    namespace fs = std::filesystem;
+    fs::path p(path);
+    fs::path root = fs::weakly_canonical(workspace_);
+    fs::path full = p.is_absolute() ? p : root / p;
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(full, ec);
+    if (ec) {
+        return {};
+    }
+    const std::string root_s = root.string();
+    const std::string canon_s = canon.string();
+    if (canon_s.compare(0, root_s.size(), root_s) != 0 ||
+        (canon_s.size() > root_s.size() && canon_s[root_s.size()] != '/')) {
+        return {};
+    }
+    return canon_s;
+}
+
+bool HostToolExecutor::submit(const ToolRequest& request, RequestId& id) noexcept {
+    Slot* slot = nullptr;
+    for (Slot& candidate : slots_) {
+        if (candidate.id == 0) {
+            slot = &candidate;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        return false;
+    }
+    const std::string result = run(request);
+    next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
+    slot->id = next_id_;
+    assign_truncated(slot->result, result);
+    id = slot->id;
+    return true;
+}
+
+PollStatus HostToolExecutor::poll(RequestId id, Text& result) noexcept {
+    for (Slot& slot : slots_) {
+        if (id != 0 && slot.id == id) {
+            result = slot.result;
+            slot = Slot{};
+            return PollStatus::ready;
+        }
+    }
+    return PollStatus::failed;
+}
+
+void HostToolExecutor::cancel(RequestId id) noexcept {
+    for (Slot& slot : slots_) {
+        if (id != 0 && slot.id == id) {
+            slot = Slot{};
+        }
+    }
+}
+
+std::string HostToolExecutor::run(const ToolRequest& request) const {
+    const std::string args(request.args.c_str(), request.args.size());
+    if (request.name.equals(kEchoTool)) {
+        return "tool: " + args;
+    }
+    if (request.name.equals(kSensorAlertTool)) {
+        return "alert: " + args;
+    }
+    if (request.name.equals(kCurrentTimeTool)) {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        char text[64];
+        std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S %Z", &local);
+        return text;
+    }
+    if (request.name.equals(kReadFileTool) || request.name.equals(kCatTool)) {
+        std::string path = args;
+        int lines = 40;
+        const std::size_t colon = args.rfind(':');
+        if (colon != std::string::npos && colon + 1 < args.size()) {
+            const std::string tail = args.substr(colon + 1);
+            if (std::all_of(tail.begin(), tail.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+                lines = std::max(1, std::min(200, std::atoi(tail.c_str())));
+                path = args.substr(0, colon);
+            }
+        }
+        const std::string full = resolve(trim(path));
+        if (full.empty()) {
+            return "path is outside the workspace or invalid";
+        }
+        std::ifstream in(full);
+        if (!in) {
+            return "cannot read file: " + trim(path);
+        }
+        std::string out, line;
+        int read = 0;
+        while (read < lines && std::getline(in, line) && out.size() < Text{}.capacity()) {
+            out += line;
+            out += '\n';
+            ++read;
+        }
+        if (out.empty()) {
+            return "(empty file)";
+        }
+        return out;
+    }
+    if (request.name.equals(kListDirTool)) {
+        namespace fs = std::filesystem;
+        const std::string full = resolve(trim(args.empty() ? "." : args));
+        if (full.empty()) {
+            return "path is outside the workspace or invalid";
+        }
+        std::error_code ec;
+        std::vector<std::string> names;
+        for (const fs::directory_entry& entry : fs::directory_iterator(full, ec)) {
+            names.push_back(entry.path().filename().string() + (entry.is_directory() ? "/" : ""));
+        }
+        if (ec) {
+            return "cannot list directory";
+        }
+        std::sort(names.begin(), names.end());
+        std::string out;
+        for (const std::string& name : names) {
+            if (out.size() + name.size() + 2 > Text{}.capacity()) break;
+            out += name;
+            out += "  ";
+        }
+        return out.empty() ? "(empty directory)" : out;
+    }
+    if (request.name.equals(kFindFilesTool)) {
+        namespace fs = std::filesystem;
+        std::string dir = ".";
+        std::string pattern = trim(args);
+        const std::size_t space = pattern.find(' ');
+        if (space != std::string::npos) {
+            dir = pattern.substr(0, space);
+            pattern = trim(pattern.substr(space + 1));
+        }
+        const std::string full = resolve(dir);
+        if (full.empty() || pattern.empty()) {
+            return "usage: <dir> <pattern>";
+        }
+        std::error_code ec;
+        std::string out;
+        for (fs::recursive_directory_iterator it(full, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end && out.size() < Text{}.capacity(); it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (name.find(pattern) == std::string::npos) continue;
+            std::string rel = fs::relative(it->path(), fs::weakly_canonical(workspace_)).string();
+            if (out.size() + rel.size() + 1 > Text{}.capacity()) break;
+            out += rel;
+            out += '\n';
+        }
+        return out.empty() ? "(no matches)" : out;
+    }
+    if (request.name.equals(kWriteFileTool)) {
+        const std::size_t nl = args.find('\n');
+        const std::string path = trim(args.substr(0, nl == std::string::npos ? args.size() : nl));
+        const std::string body = nl == std::string::npos ? std::string() : args.substr(nl + 1);
+        const std::string full = resolve(path);
+        if (full.empty()) {
+            return "path is outside the workspace or invalid";
+        }
+        std::ofstream out(full, std::ios::trunc);
+        if (!out) {
+            return "cannot write file: " + path;
+        }
+        out << body;
+        return "wrote " + std::to_string(body.size()) + " bytes to " + path;
+    }
+    if (request.name.equals(kMemoryTool)) {
+        namespace fs = std::filesystem;
+        const std::string path = (fs::path(workspace_) / kMemoryFileName).string();
+        const std::string arg = trim(args);
+        MemoryFile file(path);
+        file.load();
+        const auto summary = [&file]() {
+            std::string text = std::to_string(file.core().size()) + " core, " +
+                               std::to_string(file.notes().size()) + " notes, " +
+                               std::to_string(file.archive().size()) + " archive";
+            return text;
+        };
+        const auto joined = [](const std::vector<std::string>& lines) {
+            std::string out;
+            for (const std::string& line : lines) {
+                out += "- " + line + "\n";
+            }
+            return trim(out);
+        };
+        if (arg.empty() || arg == "read" || arg.rfind("read ", 0) == 0) {
+            const bool want_archive = arg.find("archive") != std::string::npos;
+            if (file.core().empty() && file.notes().empty() && file.archive().empty()) {
+                return "(memory.md is empty)";
+            }
+            if (want_archive) {
+                if (file.archive().empty()) return "(archive is empty)";
+                return trim("## Archive\n" + joined(file.archive()));
+            }
+            std::string out = "## Core\n" + joined(file.core()) + "\n## Notes\n" +
+                              joined(file.notes());
+            if (!file.archive().empty()) {
+                out += "\n## Archive (search only): " +
+                       std::to_string(file.archive().size()) + " lines";
+            }
+            return trim(out);
+        }
+        if (arg.rfind("write ", 0) == 0) {
+            const std::string text = trim(arg.substr(6));
+            if (text.empty()) {
+                return "usage: memory write <text>";
+            }
+            bool duplicate = false, overflowed = false;
+            if (!file.add(text, duplicate, overflowed)) {
+                return duplicate ? "already in memory.md"
+                                 : "invalid memory text (empty or longer than 160 bytes)";
+            }
+            if (!file.save()) return "cannot write memory.md";
+            return std::string(overflowed ? "appended; oldest note moved to archive; "
+                                          : "appended to memory.md; ") +
+                   summary();
+        }
+        if (arg.rfind("pin ", 0) == 0) {
+            const std::string text = trim(arg.substr(4));
+            if (!file.pin(text) || !file.save()) {
+                return "usage: memory pin <text> (non-empty, <= 160 bytes)";
+            }
+            return "pinned to core; " + summary();
+        }
+        if (arg.rfind("replace ", 0) == 0) {
+            const std::string rest = trim(arg.substr(8));
+            const std::size_t arrow = rest.find("=>");
+            if (arrow == std::string::npos) {
+                return "usage: memory replace <old> => <new>";
+            }
+            const std::string old_text = trim(rest.substr(0, arrow));
+            const std::string new_text = trim(rest.substr(arrow + 2));
+            if (old_text.empty() || new_text.empty() ||
+                !file.replace(old_text, new_text) || !file.save()) {
+                return "no matching line in memory.md";
+            }
+            return "replaced in memory.md; " + summary();
+        }
+        if (arg.rfind("move ", 0) == 0) {
+            const std::string needle = trim(arg.substr(5));
+            bool found = false;
+            if (needle.empty() || !file.move_to_archive(needle, found) || !found ||
+                !file.save()) {
+                return "no matching note to move";
+            }
+            return "moved to archive; " + summary();
+        }
+        if (arg.rfind("delete ", 0) == 0) {
+            const std::string needle = trim(arg.substr(7));
+            if (needle.empty()) {
+                return "usage: memory delete <text>";
+            }
+            const std::string active = file.remove(needle, true);
+            const bool archived = file.delete_from_archive(needle);
+            if (active.empty() && !archived) {
+                return "no matching line in memory.md";
+            }
+            if (!file.save()) return "cannot write memory.md";
+            return "deleted from memory.md; " + summary();
+        }
+        if (arg.rfind("search ", 0) == 0) {
+            const std::vector<std::string> hits = file.search(arg.substr(7), 8);
+            if (hits.empty()) {
+                return "no matching memory; " + summary();
+            }
+            std::string out;
+            for (const std::string& hit : hits) out += hit + "\n";
+            return trim(out);
+        }
+        return "usage: memory read [archive] | write <text> | pin <text> | "
+               "replace <old> => <new> | move <text> | delete <text> | search <query>";
+    }
+    if (request.name.equals(kBashTool)) {
+        // Bounded: 10 s timeout, output capped to fit the result.
+        const std::string command = "cd '" + workspace_ + "' && timeout 10 bash -c " + "'" +
+                                    std::string(args) + "' 2>&1";
+        FILE* pipe = popen(command.c_str(), "r");
+        if (pipe == nullptr) {
+            return "cannot start command";
+        }
+        std::string out;
+        char buffer[256];
+        while (out.size() < Text{}.capacity() && std::fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+            out += buffer;
+        }
+        const int status = pclose(pipe);
+        out = trim(out);
+        if (out.empty()) {
+            return status == 0 ? "(no output)" : "command exited with status " + std::to_string(WEXITSTATUS(status));
+        }
+        return out;
+    }
+    if (request.name.equals(kWebSearchTool)) {
+#if defined(AGENT_HOST_HAVE_CURL)
+        const std::string query = trim(args);
+        if (query.empty()) {
+            return "usage: web_search <query>";
+        }
+        const std::string url = "https://www.bing.com/search?q=" + url_encode(query);
+        std::string body, error;
+        long status = 0;
+        if (!http_get(url, body, status, error)) {
+            return "web search failed: " + error;
+        }
+        if (status != 200) {
+            return "web search HTTP " + std::to_string(status);
+        }
+        std::string results = parse_bing(body, 4);
+        if (results.empty()) {
+            return "no results";
+        }
+        return results;
+#else
+        return "web_search unavailable (built without libcurl)";
+#endif
+    }
+    if (request.name.equals(kFetchUrlTool)) {
+#if defined(AGENT_HOST_HAVE_CURL)
+        const std::string url = trim(args);
+        if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+            return "usage: fetch_url <http(s) URL>";
+        }
+        std::string body, error;
+        long status = 0;
+        if (!http_get(url, body, status, error)) {
+            return "fetch failed: " + error;
+        }
+        if (status != 200) {
+            return "fetch HTTP " + std::to_string(status);
+        }
+        // Drop scripts/styles, then strip tags and return readable text.
+        std::string cleaned = body;
+        for (const char* tag : {"script", "style"}) {
+            const std::string open = std::string("<") + tag;
+            const std::string close = std::string("</") + tag + ">";
+            std::size_t start = 0;
+            while ((start = cleaned.find(open, start)) != std::string::npos) {
+                const std::size_t end = cleaned.find(close, start);
+                if (end == std::string::npos) break;
+                cleaned.erase(start, end + close.size() - start);
+            }
+        }
+        const std::string text = html_unescape(strip_tags(cleaned));
+        return text.empty() ? "(no readable text)" : text;
+#else
+        return "fetch_url unavailable (built without libcurl)";
+#endif
+    }
+    return "unknown tool";
+}
+
+}  // namespace agent::host
