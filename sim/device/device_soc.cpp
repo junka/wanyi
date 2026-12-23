@@ -93,10 +93,13 @@ SocDevice::SocDevice(DeviceLink& link, SocDeviceConfig config, LineSink log)
     output_ = std::make_unique<Output>(*this);
     inference_ = config_.echo_inference ? std::make_unique<EchoInference>() : nullptr;
     tool_policy_.set("echo", ToolVerdict::allow);
+    ITaskRouter& router = config_.router_link != nullptr ? *config_.router_link : router_;
+    IInferenceEngine* inference =
+        config_.inference_link != nullptr ? config_.inference_link : inference_.get();
     ContextBudget budget;
     budget.max_tokens = 2048;
     core_ = std::make_unique<AgentCore>(
-        events_, store_, router_, store_, tokens_, nullptr, *rules_, *output_, inference_.get(),
+        events_, store_, router, store_, tokens_, nullptr, *rules_, *output_, inference,
         &network_, &tools_, budget,
         AgentTimeouts{config_.wait_timeout_ms, 0}, AgentLimits{}, &tool_policy_);
 }
@@ -170,6 +173,7 @@ void SocDevice::tick(std::uint64_t now_ms) {
     }
     if (!awake_) return;
     ++stats_.awake_ms;
+    if (config_.pump) config_.pump();
     const TickResult result = core_->tick(static_cast<std::uint32_t>(now_ms));
     const bool busy = result != TickResult::idle || core_->state() != AgentState::idle ||
                       core_->active_turns() > 0;

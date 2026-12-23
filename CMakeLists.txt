@@ -525,6 +525,14 @@ if(AGENT_BUILD_LINUX_DEMO OR AGENT_BUILD_TESTS)
         sim/glasses
     )
     target_link_libraries(agent_device_sim PUBLIC agent_core agent_linux)
+    # The phone-side device service and the SoC link client need the real
+    # encrypted link (platform/link); when the link is available they join the
+    # same library so a device build with the phone service links it.
+    if(TARGET agent_link AND (APPLE OR UNIX))
+        target_sources(agent_device_sim PRIVATE sim/device/device_phone.cpp)
+        target_link_libraries(agent_device_sim PUBLIC agent_link)
+        target_compile_definitions(agent_device_sim PUBLIC AGENT_DEVICE_HAVE_LINK=1)
+    endif()
     target_compile_features(agent_device_sim PUBLIC cxx_std_17)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(agent_device_sim PRIVATE -Wall -Wextra -Wpedantic)

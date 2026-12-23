@@ -12,6 +12,9 @@
 #include "device_mcu.hpp"
 #include "device_node.hpp"
 #include "device_soc.hpp"
+#if defined(AGENT_DEVICE_HAVE_LINK)
+#include "device_phone.hpp"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -115,17 +118,84 @@ int run_split(const std::string& path, const std::string& role) {
 int main(int argc, char** argv) {
     std::string split_path;
     std::string role = "mcu";
+    bool with_phone = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--split" && i + 1 < argc) {
             split_path = argv[++i];
         } else if (arg == "--role" && i + 1 < argc) {
             role = argv[++i];
+        } else if (arg == "--with-phone") {
+            with_phone = true;
         } else {
             std::cerr << "usage: " << argv[0]
-                      << " [--split PATH --role mcu|soc]\n";
+                      << " [--split PATH --role mcu|soc] [--with-phone]\n";
             return 2;
         }
+    }
+    if (with_phone && split_path.empty()) {
+#if defined(AGENT_DEVICE_HAVE_LINK)
+        // In-process run with the phone service over the real encrypted link.
+        SocLinkClient client("123456", "device-soc");
+        std::string error;
+        if (!client.start(error)) {
+            std::cerr << error << '\n';
+            return 1;
+        }
+        PhoneDevice phone(client.port(), client.pair_code(), "device-phone",
+                          [](const char* tag, const std::string& text) { log_line(0, tag, text); });
+        if (!phone.start(error)) {
+            std::cerr << error << '\n';
+            return 1;
+        }
+        SocDeviceConfig config;
+        config.router_link = &client.router();
+        config.inference_link = &client.inference();
+        config.pump = [&client] { client.pump(); };
+        DeviceNode node(log_line, config);
+        std::cout << "phone link on loopback port " << client.port() << ", pair code "
+                  << client.pair_code() << std::endl;
+        std::uint64_t now = 0;
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            std::istringstream in(line);
+            std::string command;
+            in >> command;
+            if (command.empty()) continue;
+            if (command == "quit") break;
+            if (command == "wait") {
+                std::uint64_t ms = 100;
+                in >> ms;
+                const std::uint64_t until = now + ms;
+                while (node.now() < until) {
+                    phone.tick();
+                    node.run_until(node.now() + 5);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                now = node.now();
+            } else if (command == "wake") {
+                std::string text;
+                std::getline(in, text);
+                const std::size_t at = text.find_first_not_of(' ');
+                node.wake_word(at == std::string::npos ? nullptr : text.c_str() + at);
+            } else if (command == "tap") {
+                node.tap();
+            } else if (command == "fall") {
+                node.fall();
+            }
+            phone.tick();
+        }
+        const McuDeviceStats& s = node.mcu().stats();
+        std::cout << "stats: triggers=" << s.triggers << " hud=" << s.hud
+                  << " wake_latency_ms=" << s.last_wake_latency_ms
+                  << " ipc_runs=" << s.ipc_task.runs
+                  << " sensor_runs=" << s.sensor_task.runs
+                  << " rule_runs=" << s.rule_task.runs << std::endl;
+        return 0;
+#else
+        std::cerr << "built without the link (agent_link missing)\n";
+        return 2;
+#endif
     }
     if (!split_path.empty()) return run_split(split_path, role);
 

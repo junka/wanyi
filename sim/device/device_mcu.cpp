@@ -41,7 +41,8 @@ private:
     McuDevice& mcu_;
 };
 
-McuDevice::McuDevice(DeviceLink& link, LineSink log) : link_(link), log_(std::move(log)) {
+McuDevice::McuDevice(DeviceLink& link, LineSink log, McuSchedulerConfig scheduler)
+    : link_(link), log_(std::move(log)), scheduler_(scheduler) {
     rules_ = std::make_unique<Rules>();
     output_ = std::make_unique<Output>(*this);
     core_ = std::make_unique<AgentCore>(events_, store_, router_, store_, tokens_, nullptr, *rules_,
@@ -60,6 +61,8 @@ void McuDevice::send_trigger(Trigger trigger, const char* note) {
         return;
     }
     ++stats_.triggers;
+    pending_wake_ = true;
+    wake_sent_at_ = now_;
     if (log_) {
         std::string line = std::string(soc_awake_ ? "通知 SoC：" : "唤醒 SoC：") +
                            reason_name(trigger.reason) + "/" + label_name(trigger.label);
@@ -107,31 +110,59 @@ void McuDevice::fall() {
     events_.try_push(event);
 }
 
+namespace {
+
+void note_task(McuTaskTiming& timing, std::uint64_t cost_ms) noexcept {
+    ++timing.runs;
+    timing.total_ms += cost_ms;
+    if (cost_ms > timing.worst_ms) timing.worst_ms = cost_ms;
+}
+
+}  // namespace
+
 void McuDevice::tick(std::uint64_t now_ms) {
     now_ = now_ms;
-    IpcMessage incoming;
-    while (link_.receive(incoming)) {
-        ++stats_.frames_in;
-        switch (incoming.type) {
-            case IpcType::hud:
-                last_hud_ = incoming.text;
-                ++stats_.hud;
-                if (log_) log_(now_, "MCU", "显示（SoC）：" + last_hud_);
-                break;
-            case IpcType::haptic:
-                ++stats_.haptics;
-                break;
-            case IpcType::awake_notice:
-                soc_awake_ = true;
-                break;
-            case IpcType::sleep_notice:
-                soc_awake_ = false;
-                break;
-            default:
-                break;
+    if (now_ms >= next_ipc_) {
+        next_ipc_ = now_ms + scheduler_.ipc_period_ms;
+        IpcMessage incoming;
+        while (link_.receive(incoming)) {
+            ++stats_.frames_in;
+            if (pending_wake_) {
+                const std::uint64_t latency = now_ms >= wake_sent_at_ ? now_ms - wake_sent_at_ : 0;
+                stats_.last_wake_latency_ms = latency;
+                if (latency > stats_.worst_wake_latency_ms) stats_.worst_wake_latency_ms = latency;
+                pending_wake_ = false;
+            }
+            switch (incoming.type) {
+                case IpcType::hud:
+                    last_hud_ = incoming.text;
+                    ++stats_.hud;
+                    if (log_) log_(now_ms, "MCU", "显示（SoC）：" + last_hud_);
+                    break;
+                case IpcType::haptic:
+                    ++stats_.haptics;
+                    break;
+                case IpcType::awake_notice:
+                    soc_awake_ = true;
+                    break;
+                case IpcType::sleep_notice:
+                    soc_awake_ = false;
+                    break;
+                default:
+                    break;
+            }
         }
+        note_task(stats_.ipc_task, scheduler_.ipc_cost_ms);
     }
-    core_->tick(static_cast<std::uint32_t>(now_ms));
+    if (now_ms >= next_sensor_) {
+        next_sensor_ = now_ms + scheduler_.sensor_period_ms;
+        note_task(stats_.sensor_task, scheduler_.sensor_cost_ms);
+    }
+    if (now_ms >= next_rule_) {
+        next_rule_ = now_ms + scheduler_.rule_period_ms;
+        core_->tick(static_cast<std::uint32_t>(now_ms));
+        note_task(stats_.rule_task, scheduler_.rule_cost_ms);
+    }
 }
 
 }  // namespace agent::device

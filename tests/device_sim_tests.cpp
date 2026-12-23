@@ -4,10 +4,15 @@
 
 #include "device_link.hpp"
 #include "device_node.hpp"
+#if defined(AGENT_DEVICE_HAVE_LINK)
+#include "device_phone.hpp"
+#endif
 
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/socket.h>
@@ -136,6 +141,82 @@ bool test_idle_sleep() {
     return ok;
 }
 
+// The MCU runs three periodic task classes (IPC 1 ms, sensor 10 ms, rules
+// 5 ms); the virtual clock records each task's run count and cost, and the
+// wake-to-first-frame latency is measured in virtual milliseconds.
+bool test_mcu_scheduler_timing() {
+    std::string log;
+    DeviceNode node([&log](std::uint64_t t, const char* tag, const std::string& text) {
+        log += std::to_string(t) + " [" + tag + "] " + text + "\n";
+    });
+    node.run_until(100);
+    const McuDeviceStats& s = node.mcu().stats();
+    bool ok = expect(s.ipc_task.runs == 100 && s.ipc_task.worst_ms == 1,
+                     "the IPC task runs every millisecond");
+    ok = expect(s.sensor_task.runs == 10 && s.rule_task.runs == 20,
+                "sensor (10 ms) and rule (5 ms) tasks follow their periods") && ok;
+    ok = expect(s.rule_task.total_ms == 40, "rule task cost accumulates the modeled WCET") && ok;
+    node.wake_word("你好");
+    node.run_until(300);
+    ok = expect(node.soc().stats().responses == 1 &&
+                    node.mcu().stats().last_wake_latency_ms >= 50 &&
+                    node.mcu().stats().last_wake_latency_ms <= 70,
+                "wake latency is boot (50 ms) plus the IPC/rule tick, measured on the virtual clock") && ok;
+    if (!ok) {
+        std::cerr << "  ipc=" << s.ipc_task.runs << " sensor=" << s.sensor_task.runs
+                  << " rule=" << s.rule_task.runs << " latency=" << s.last_wake_latency_ms << "\n";
+    }
+    return ok;
+}
+
+#if defined(AGENT_DEVICE_HAVE_LINK)
+// The second-layer SoC speaks the real encrypted link protocol to a phone
+// service process: route and infer requests go over loopback TCP and come
+// back answered by the phone's model.
+bool test_device_soc_over_phone_link() {
+    SocLinkClient client("123456", "device-soc");
+    std::string error;
+    bool ok = expect(client.start(error), "the SoC link listener starts");
+    if (!ok) return false;
+    PhoneDevice phone(client.port(), client.pair_code(), "device-phone");
+    ok = expect(phone.start(error), "the phone service connects to the loopback link") && ok;
+    if (!ok) return false;
+    SocDeviceConfig config;
+    config.router_link = &client.router();
+    config.inference_link = &client.inference();
+    config.pump = [&client] { client.pump(); };
+    std::string log;
+    DeviceNode node(
+        [&log](std::uint64_t t, const char* tag, const std::string& text) {
+            log += std::to_string(t) + " [" + tag + "] " + text + "\n";
+        },
+        config);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!(phone.connected() && client.connected()) &&
+           std::chrono::steady_clock::now() < deadline) {
+        phone.tick();
+        client.pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ok = expect(phone.connected() && client.connected(), "the phone and SoC endpoints pair and connect") && ok;
+    node.wake_word("你好");
+    // The link answers on wall-clock threads; advance virtual time in slices
+    // while pumping both endpoints until the HUD comes back.
+    const auto reply_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (node.mcu().stats().hud == 0 && std::chrono::steady_clock::now() < reply_deadline) {
+        client.pump();
+        phone.tick();
+        node.run_until(node.now() + 10);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ok = expect(node.mcu().stats().hud == 1 && node.mcu().last_hud() == "手机: 你好",
+                "the phone's model answer crosses the link and returns as an HUD frame") && ok;
+    ok = expect(phone.stats().inferences == 1, "the phone service handled one inference request") && ok;
+    if (!ok) std::cerr << "  log:\n" << log << "  phone error: " << client.last_error() << "\n";
+    return ok;
+}
+#endif
+
 bool test_disconnected_link() {
     MemoryLink a;
     MemoryLink b;
@@ -159,6 +240,10 @@ int main() {
     ok = test_wake_word_roundtrip() && ok;
     ok = test_fall_is_immediate_on_mcu() && ok;
     ok = test_idle_sleep() && ok;
+    ok = test_mcu_scheduler_timing() && ok;
+#if defined(AGENT_DEVICE_HAVE_LINK)
+    ok = test_device_soc_over_phone_link() && ok;
+#endif
     ok = test_disconnected_link() && ok;
     if (!ok) return 1;
     std::cout << "All device simulation tests passed\n";

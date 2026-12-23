@@ -20,6 +20,14 @@ struct SocDeviceConfig {
     std::uint64_t idle_timeout_ms = 600;
     std::uint32_t wait_timeout_ms = 2000;
     bool echo_inference = true;
+    // Optional external backends (for example the link to a phone service):
+    // when router_link is non-null, every route and inference request goes
+    // there instead of the deterministic local stubs; pump() runs before each
+    // core tick, connected() gates whether the SoC should wait for the link.
+    agent::ITaskRouter* router_link = nullptr;
+    agent::IInferenceEngine* inference_link = nullptr;
+    std::function<void()> pump;
+    std::function<bool()> link_connected;
 };
 
 struct SocDeviceStats {
