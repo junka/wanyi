@@ -19,11 +19,16 @@ constexpr const char* kCatTool = "cat";
 constexpr const char* kListDirTool = "list_dir";
 constexpr const char* kFindFilesTool = "find_files";
 constexpr const char* kWriteFileTool = "write_file";
+constexpr const char* kEditFileTool = "edit_file";
+constexpr const char* kGrepTool = "grep";
+constexpr const char* kGlobTool = "glob";
 constexpr const char* kMemoryTool = "memory";
+constexpr const char* kSkillTool = "skill";
 constexpr const char* kBashTool = "bash";
 constexpr const char* kRunCommandTool = kBashTool;
 constexpr const char* kWebSearchTool = "web_search";
 constexpr const char* kFetchUrlTool = "fetch_url";
+constexpr const char* kNotifyTool = "notify";
 constexpr const char* kEchoTool = "echo";
 constexpr const char* kSensorAlertTool = "sensor_alert";
 

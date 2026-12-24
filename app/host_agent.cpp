@@ -19,9 +19,13 @@
 #include "agent/compressor_chain.hpp"
 #include "boundary_prompt.hpp"
 #include "claude_settings.hpp"
+#include "guard.hpp"
+#include "hooks.hpp"
 #include "host_capabilities.hpp"
 #include "host_tools.hpp"
 #include "memory_file.hpp"
+#include "plugin.hpp"
+#include "skill.hpp"
 #include "linux_adapters.hpp"
 #if defined(AGENT_HAVE_CLAUDE)
 #include "claude_inference.hpp"
@@ -33,6 +37,7 @@
 #include "sqlite_store.hpp"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -47,64 +52,260 @@ namespace {
 
 using namespace agent;
 
-// Live display of streamed model deltas: chain-of-thought (when show_cot is
-// on) and reply text. A newline ends each run; the final AgentResponse is
-// suppressed when it is exactly the text already streamed.
-class StreamPrinter {
+// Terminal presentation for the host agent. Plain text only (no TUI, no ANSI
+// cursor control): the final product will carry this in a GUI, so the
+// terminal just needs clear, readable structure.
+//
+//   reply    │ <streamed reply text, wrapped to kWidth with aligned
+//            │ continuation lines>
+//   thinking │ <chain-of-thought, shown only when /cot is on; each thinking
+//            │ block is wrapped the same way, never mixed into the reply>
+//   tool ok: <name> / tool failed: <name>
+//   agent    │ <a final response that was not streamed verbatim>
+//   approval │ <tool call waiting for y/N>
+//   error    │ <error response>
+class Terminal {
 public:
+    static constexpr std::size_t kWidth = 88;
+    static constexpr const char* kReplyPrefix = "reply    \xE2\x94\x82 ";
+    static constexpr const char* kThinkPrefix = "thinking \xE2\x94\x82 ";
+    static constexpr const char* kAgentPrefix = "agent    \xE2\x94\x82 ";
+    static constexpr const char* kErrorPrefix = "error    \xE2\x94\x82 ";
+
+    void configure(bool show_cot) {
+        if (!show_cot && mode_ == 'c') end_line();
+        show_cot_ = show_cot;
+    }
+    bool show_cot() const noexcept { return show_cot_; }
+
+    // One SSE delta (streaming on) or a whole thinking block (no streaming).
     void on_delta(bool reasoning, const std::string& delta) {
-        if (reasoning && !show_cot) return;
+        if (reasoning && !show_cot_) return;
         const char mode = reasoning ? 'c' : 't';
-        if (mode != mode_) {
-            if (mode_ != 0) std::cout << "\n";
+        if (mode_ != mode) {
+            end_line();
             mode_ = mode;
-            std::cout << (reasoning ? "cot: " : "reply: ") << std::flush;
+            if (!std::cout.good()) return;
+            write_prefix(reasoning ? kThinkPrefix : kReplyPrefix);
         }
         if (!reasoning) streamed_text_ += delta;
-        std::cout << delta << std::flush;
+        write_wrapped(delta);
+        std::cout << std::flush;
     }
-    // Called when a final response is published; true when it was already
-    // streamed verbatim and should not be printed again.
-    bool consumed(const AgentResponse& response) {
-        if (mode_ != 0) {
-            std::cout << "\n";
-            mode_ = 0;
+
+    void on_thinking(const std::string& thinking) {
+        if (!show_cot_ || thinking.empty()) return;
+        on_delta(true, thinking);
+        end_line();
+    }
+
+    // Tool calls and retries from the core tracer stay visible without
+    // --trace.
+    void on_trace(const TraceEvent& event) {
+        if (event.kind == TraceKind::tool_step && event.tool != nullptr) {
+            end_line();
+            std::cout << "  " << (event.failed ? "tool failed: " : "tool ok: ")
+                      << event.tool->c_str() << "\n";
+        } else if (event.kind == TraceKind::retry_scheduled ||
+                   event.kind == TraceKind::retry_stopped) {
+            end_line();
+            std::cout << "  " << (event.kind == TraceKind::retry_scheduled ? "retrying: "
+                                                                          : "stopped: ")
+                      << (event.detail != nullptr ? event.detail : "") << "\n";
         }
+        std::cout << std::flush;
+    }
+
+    // Final AgentResponse from the core. True when the reply was already
+    // streamed verbatim (the caller must not print it again).
+    bool consumed(const AgentResponse& response) {
+        end_line();
         const bool same = response.kind == ResponseKind::reply && !response.is_error &&
                           !streamed_text_.empty() &&
                           streamed_text_ == std::string(response.text.c_str(), response.text.size());
         streamed_text_.clear();
         return same;
     }
-    bool show_cot = false;
+
+    void show_response(const AgentResponse& response) {
+        end_line();
+        const char* prefix = kAgentPrefix;
+        if (response.kind == ResponseKind::approval_request) prefix = "approval \xE2\x94\x82 ";
+        else if (response.kind == ResponseKind::retry_notice) prefix = "retry    \xE2\x94\x82 ";
+        else if (response.is_error) prefix = kErrorPrefix;
+        std::cout << "\n";
+        write_prefix(prefix);
+        write_wrapped(response.text.c_str());
+        std::cout << "\n" << std::flush;
+    }
+
+    void end_line() {
+        if (mode_ != 0) {
+            std::cout << "\n";
+            mode_ = 0;
+        }
+    }
 
 private:
-    char mode_ = 0;
+    void write_prefix(const char* prefix) {
+        std::cout << prefix;
+        const std::size_t len = std::strlen(prefix);
+        col_ = len;
+        indent_ = len;
+        // Continuation: spaces up to the separator, then the separator and a
+        // space so wrapped lines align under the text.
+        continuation_.assign(len, ' ');
+        continuation_ += "\xE2\x94\x82 ";
+    }
+
+    // Display width of one UTF-8 character: CJK ideographs and full-width
+    // punctuation take two terminal columns, everything else one.
+    static std::size_t utf8_len(const std::string& text, std::size_t i) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        std::size_t len = 1;
+        if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        return std::min(len, text.size() - i);
+    }
+
+    static unsigned decode_utf8(const std::string& text, std::size_t i, std::size_t len) {
+        unsigned cp = static_cast<unsigned char>(text[i]);
+        if (len == 2) cp = ((cp & 0x1F) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
+        else if (len == 3) {
+            cp = ((cp & 0x0F) << 12) | ((static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(text[i + 2]) & 0x3F);
+        } else if (len == 4) {
+            cp = ((cp & 0x07) << 18) | ((static_cast<unsigned char>(text[i + 1]) & 0x3F) << 12) |
+                 ((static_cast<unsigned char>(text[i + 2]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(text[i + 3]) & 0x3F);
+        }
+        return cp;
+    }
+
+    static std::size_t display_width(unsigned cp) {
+        if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
+            (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+            (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+            (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1FAFF)) {
+            return 2;
+        }
+        return 1;
+    }
+
+    // Writes text at the current column, wrapping at kWidth with continuation
+    // lines aligned under the text. Explicit newlines continue at the same
+    // alignment. UTF-8 characters are never split; CJK characters use two
+    // display columns. ASCII words are kept whole when a space is nearby.
+    void write_wrapped(const std::string& text) {
+        std::size_t i = 0;
+        while (i < text.size()) {
+            if (text[i] == '\n') {
+                std::cout << "\n" << continuation_;
+                col_ = indent_;
+                ++i;
+                continue;
+            }
+            const std::size_t len = utf8_len(text, i);
+            const unsigned cp = decode_utf8(text, i, len);
+            const std::size_t w = display_width(cp);
+            // ASCII prose: if this byte starts a word, measure the whole word
+            // and wrap before it when it would cross the margin.
+            if (cp <= 0x7F && cp != ' ' && w == 1 &&
+                (i == 0 || text[i - 1] == ' ' || text[i - 1] == '\n')) {
+                std::size_t word_end = i;
+                std::size_t word_w = 0;
+                while (word_end < text.size() && text[word_end] != ' ' &&
+                       text[word_end] != '\n') {
+                    const std::size_t l = utf8_len(text, word_end);
+                    word_w += display_width(decode_utf8(text, word_end, l));
+                    word_end += l;
+                }
+                if (col_ > indent_ && col_ + word_w > kWidth) {
+                    std::cout << "\n" << continuation_;
+                    col_ = indent_;
+                }
+            }
+            if (col_ + w > kWidth) {
+                std::cout << "\n" << continuation_;
+                col_ = indent_;
+            }
+            std::cout.write(text.data() + i, static_cast<std::streamsize>(len));
+            col_ += w;
+            i += len;
+        }
+    }
+
+    bool show_cot_ = false;
+    char mode_ = 0;  // 0 none, 'c' thinking, 't' reply
+    std::size_t col_ = 0;
+    std::size_t indent_ = 0;
+    std::string continuation_;
     std::string streamed_text_;
 };
 
 class HostOutput final : public IAgentOutput {
 public:
-    explicit HostOutput(StreamPrinter& printer) : printer_(printer) {}
+    HostOutput(Terminal& term, host::HookRunner& hooks) : term_(term), hooks_(hooks) {}
     bool publish(const AgentResponse& response) noexcept override {
         last = response;
         ++count;
-        if (printer_.consumed(response)) {
-            return true;
+        if (term_.consumed(response)) {
+            // A streamed reply was already shown; hooks still fire.
+        } else {
+            term_.show_response(response);
         }
-        const char* label = response.kind == ResponseKind::approval_request ? "approval"
-                            : response.kind == ResponseKind::retry_notice    ? "retry"
-                            : response.is_error                              ? "error"
-                                                                             : "agent";
-        std::cout << label << "[task:" << response.task_id << "]: " << response.text.c_str()
-                  << std::endl;
+        host::HookPayload payload;
+        payload.text.assign(response.text.c_str(), response.text.size());
+        payload.task_id = response.task_id;
+        payload.is_error = response.is_error;
+        host::HookEvent event = host::HookEvent::turn_finished;
+        if (response.kind == ResponseKind::approval_request) {
+            event = host::HookEvent::approval_request;
+        } else if (response.kind == ResponseKind::retry_notice) {
+            event = host::HookEvent::retry;
+        } else if (response.is_error) {
+            event = host::HookEvent::error;
+        }
+        hooks_.fire(event, payload);
         return true;
     }
     AgentResponse last;
     std::size_t count = 0;
 
 private:
-    StreamPrinter& printer_;
+    Terminal& term_;
+    host::HookRunner& hooks_;
+};
+
+// Trace adapter that combines the human-readable terminal events (tool calls,
+// retries) with the optional --trace stream.
+class HostTracer final : public IAgentTracer {
+public:
+    HostTracer(Terminal& term, bool verbose, host::HookRunner& hooks)
+        : term_(term), verbose_(verbose), hooks_(hooks) {}
+    void on_trace(const TraceEvent& event) noexcept override {
+        term_.on_trace(event);
+        if (verbose_) stream_.on_trace(event);
+        if (event.kind == TraceKind::tool_step && event.tool != nullptr) {
+            host::HookPayload payload;
+            payload.task_id = event.task_id;
+            payload.tool.assign(event.tool->c_str(), event.tool->size());
+            if (event.detail != nullptr) payload.text = event.detail;
+            payload.is_error = event.failed;
+            hooks_.fire(host::HookEvent::tool_result, payload);
+        } else if (event.kind == TraceKind::turn_started) {
+            host::HookPayload payload;
+            payload.task_id = event.task_id;
+            hooks_.fire(host::HookEvent::turn_started, payload);
+        }
+    }
+
+private:
+    Terminal& term_;
+    bool verbose_;
+    host::HookRunner& hooks_;
+    agent::linux_port::StreamTracer stream_{std::cerr};
 };
 
 struct Options {
@@ -115,6 +316,10 @@ struct Options {
     std::string settings_path;
     std::string db_path;
     std::string workspace = ".";
+    std::string skills_dir;
+    std::string plugins_dir;
+    std::string hooks_dir;
+    bool notify = true;
     std::string router_model;
 };
 
@@ -132,6 +337,14 @@ bool parse_options(int argc, char** argv, Options& options) {
             options.db_path = argv[++i];
         } else if (arg == "--workspace" && has_value) {
             options.workspace = argv[++i];
+        } else if (arg == "--skills" && has_value) {
+            options.skills_dir = argv[++i];
+        } else if (arg == "--plugins" && has_value) {
+            options.plugins_dir = argv[++i];
+        } else if (arg == "--hooks" && has_value) {
+            options.hooks_dir = argv[++i];
+        } else if (arg == "--no-notify") {
+            options.notify = false;
         } else if (arg == "--router-model" && has_value) {
             options.router_model = argv[++i];
         } else if (arg == "--trace") {
@@ -157,13 +370,72 @@ int main(int argc, char** argv) {
     if (!parse_options(argc, argv, options)) {
         std::cerr << "usage: " << argv[0]
                   << " [--backend claude|stub] [--settings PATH] [--db PATH]"
-                     " [--workspace DIR] [--router-model MODEL] [--trace] [--show-cot]"
-                     " [--no-stream]\n";
+                     " [--workspace DIR] [--skills DIR] [--plugins DIR] [--hooks DIR]"
+                     " [--router-model MODEL] [--trace] [--show-cot] [--no-stream] [--no-notify]\n";
         return 2;
     }
 
-    HostToolExecutor tools(std::filesystem::weakly_canonical(options.workspace).string());
-    CapabilityPolicy policy(host_capabilities());
+    const std::filesystem::path workspace_path =
+        std::filesystem::weakly_canonical(options.workspace);
+    HostToolExecutor tools(workspace_path.string());
+
+    // Process plugins: <workspace>/plugins and ~/.wanyi-host/plugins. Each
+    // plugin.json adds one tool through the same capability list as the
+    // built-ins (catalog, policy and boundary prompt stay in step).
+    host::PluginCatalog plugins;
+    const std::string plugins_dir = options.plugins_dir.empty()
+                                        ? (workspace_path / "plugins").string()
+                                        : options.plugins_dir;
+    plugins.load(plugins_dir);
+    {
+        const char* home_env = std::getenv("HOME");
+        if (home_env != nullptr && *home_env != '\0') {
+            plugins.add(std::string(home_env) + "/.wanyi-host/plugins");
+        }
+    }
+    if (!plugins.errors().empty()) {
+        std::cerr << "plugin skipped: " << plugins.last_error() << "\n";
+    }
+    host::CombinedCapabilities combined;
+    std::string plugin_error;
+    if (!combined.add_plugins(plugins, plugin_error)) {
+        std::cerr << "plugins rejected: " << plugin_error << "\n";
+        return 2;
+    }
+    tools.set_plugins(&plugins);
+    tools.set_capabilities(combined.set());
+    host::HostToolPolicy policy(combined.set());
+
+    // Hooks: shell scripts under <workspace>/hooks or ~/.wanyi-host/hooks,
+    // named <event>.sh (turn_finished, tool_call, approval_request, error,
+    // retry, ...), driven from the tracer/output below. The built-in desktop
+    // notification is on unless --no-notify.
+    host::HookRunner hooks(workspace_path.string());
+    {
+        const char* home_env = std::getenv("HOME");
+        if (home_env != nullptr && *home_env != '\0') {
+            hooks.load(std::string(home_env) + "/.wanyi-host/hooks");
+        }
+    }
+    hooks.load(options.hooks_dir.empty() ? (workspace_path / "hooks").string()
+                                         : options.hooks_dir);
+    hooks.set_system_notify(options.notify);
+    tools.set_hooks(&hooks);
+
+    // Workspace skills: <workspace>/skills and ~/.wanyi-host/skills (the
+    // workspace wins on a name clash). Loaded once at startup; the system
+    // prompt carries only a short index, full instructions come through the
+    // `skill` tool on demand.
+    host::SkillCatalog skills;
+    const std::string skills_dir = options.skills_dir.empty()
+                                       ? (workspace_path / "skills").string()
+                                       : options.skills_dir;
+    skills.load(skills_dir);
+    const char* home_env = std::getenv("HOME");
+    if (home_env != nullptr && *home_env != '\0') {
+        skills.add(std::string(home_env) + "/.wanyi-host/skills");
+    }
+    tools.set_skills(&skills);
 
     FixedEventQueue events;
     LinuxAgentStore memory_store;
@@ -203,10 +475,9 @@ int main(int argc, char** argv) {
     BoundedExtractiveCompressor compressor;
     BasicSensorRules rules;
     LoopbackNetworkClient network;
-    StreamTracer tracer(std::cerr);
-    StreamPrinter stream_printer;
-    stream_printer.show_cot = options.show_cot;
-    HostOutput output(stream_printer);
+    Terminal terminal;
+    terminal.configure(options.show_cot);
+    HostOutput output(terminal, hooks);
 
     // Model backends: Claude Messages (Anthropic-compatible) from the user's
     // Claude Code settings, or the deterministic local stubs.
@@ -218,7 +489,6 @@ int main(int argc, char** argv) {
     IInferenceEngine* inference = &stub_inference;
     std::uint32_t wait_timeout_ms = 2000;
     std::string model_description = "stub";
-    bool show_cot = options.show_cot;
 #if defined(AGENT_HAVE_CLAUDE) && defined(AGENT_HAVE_HTTP)
     std::unique_ptr<claude::ClaudeInferenceEngine> claude_engine;
     std::unique_ptr<http::CurlModelTaskRouter> claude_router;
@@ -240,8 +510,8 @@ int main(int argc, char** argv) {
         config.base_url = settings.base_url;
         config.model = settings.model;
         config.effort = "medium";
-        config.boundaries = prompt::boundary_prompt(host_capabilities());
-        config.boundaries +=
+        std::string boundaries = prompt::boundary_prompt(combined.set());
+        boundaries +=
             "\nMemory policy: you maintain the workspace memory.md yourself. It has Core (always-relevant, "
             "pinned), Notes (durable facts; at most 20, oldest overflow into Archive) and Archive (searchable "
             "with memory search). When the user states a durable preference, personal fact or standing "
@@ -250,6 +520,7 @@ int main(int argc, char** argv) {
             "always-relevant ones (memory pin <text>), move unimportant ones to archive (memory move <text>), "
             "delete ones no longer true (memory delete <text>). Keep entries short, one fact per line; do not "
             "record transient task details.";
+        config.system_prompt = prompt::host_system_prompt(boundaries, skills.index_prompt());
         config.stream = options.stream;
         claude_engine = std::make_unique<claude::ClaudeInferenceEngine>(config);
 
@@ -272,13 +543,12 @@ int main(int argc, char** argv) {
         // endpoints (Anthropic-compatible proxies) omit them, in which case
         // nothing is printed. Not saved to task memory.
         if (options.stream) {
-            claude_engine->set_delta_sink([&stream_printer](bool reasoning, const std::string& delta) {
-                stream_printer.on_delta(reasoning, delta);
+            claude_engine->set_delta_sink([&terminal](bool reasoning, const std::string& delta) {
+                terminal.on_delta(reasoning, delta);
             });
         } else {
-            claude_engine->set_reasoning_sink([&show_cot](const std::string& thinking) {
-                if (!show_cot) return;
-                std::cout << "cot: " << thinking << std::endl;
+            claude_engine->set_reasoning_sink([&terminal](const std::string& thinking) {
+                terminal.on_thinking(thinking);
             });
         }
         wait_timeout_ms = 120000;
@@ -305,9 +575,8 @@ int main(int argc, char** argv) {
     AgentCore core(events, *snapshots, *router, *memory, tokens, &compressor, rules, output,
                    inference, &network, &tools, budget, AgentTimeouts{wait_timeout_ms, 300000},
                    limits, &policy, nullptr, nullptr, nullptr, ConsolidationPolicy{}, session);
-    if (options.trace) {
-        core.set_tracer(&tracer);
-    }
+    HostTracer tracer(terminal, options.trace, hooks);
+    core.set_tracer(&tracer);
 #if defined(AGENT_HAVE_CLAUDE) && defined(AGENT_HAVE_HTTP)
     if (claude_engine) {
         ToolCatalog catalog;
@@ -327,7 +596,8 @@ int main(int argc, char** argv) {
                   << core.tasks().active_task().title.c_str() << ")\n";
     }
     std::cout << "Host agent (" << model_description << "), workspace "
-              << std::filesystem::weakly_canonical(options.workspace).string() << "\n"
+              << workspace_path.string() << ", skills " << skills.skills().size()
+              << ", plugins " << plugins.plugins().size() << "\n"
               << "Commands: /new <text>, /resume <id> <text>, /tasks, /context, /cot, /quit\n";
 
     const auto start = std::chrono::steady_clock::now();
@@ -342,9 +612,8 @@ int main(int argc, char** argv) {
     while (std::cout << "> " && std::getline(std::cin, line)) {
         if (line == "/quit") break;
         if (line == "/cot") {
-            show_cot = !show_cot;
-            stream_printer.show_cot = show_cot;
-            std::cout << "cot display " << (show_cot ? "on" : "off") << "\n";
+            terminal.configure(!terminal.show_cot());
+            std::cout << "thinking display " << (terminal.show_cot() ? "on" : "off") << "\n";
             continue;
         }
         if (line == "/context") {
@@ -411,9 +680,12 @@ int main(int argc, char** argv) {
                 std::cout << "no active task (start one with /new <text>)\n";
             }
             if (!options.stub) {
-                std::cout << "system prompt: " << std::strlen(claude::agent_system_prompt())
-                          << "B + boundaries "
-                          << prompt::boundary_prompt(host_capabilities()).size() << "B\n";
+                std::cout << "system prompt: "
+                          << prompt::host_system_prompt(
+                                 prompt::boundary_prompt(combined.set()),
+                                 skills.index_prompt())
+                                 .size()
+                          << "B (" << skills.index_prompt().size() << "B skill index)\n";
                 ToolCatalog model_catalog;
                 if (core.model_tool_catalog(model_catalog)) {
                     std::cout << "model tools offered: " << model_catalog.count << "\n";
@@ -485,7 +757,10 @@ int main(int argc, char** argv) {
                 std::string answer;
                 std::cout << "approve? [y/N] ";
                 if (!std::getline(std::cin, answer)) answer.clear();
-                core.resolve_approval(answer == "y" || answer == "yes");
+                const bool approved = answer == "y" || answer == "yes";
+                std::cout << "  " << (approved ? "approved" : "denied") << ": "
+                          << core.pending_approval()->name.c_str() << "\n";
+                core.resolve_approval(approved);
                 continue;
             }
             if (result == TickResult::waiting) {

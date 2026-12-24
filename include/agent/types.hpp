@@ -8,16 +8,38 @@
 
 namespace agent {
 
-constexpr std::size_t kTextCapacity = 192;
-constexpr std::size_t kMemoryContextCapacity = 512;
-constexpr std::size_t kTaskTitleCapacity = 64;
-constexpr std::size_t kTaskSummaryCapacity = 256;
+// Value-type capacities. The defaults are the glasses/SoC budget. A host
+// build (the Linux desktop agent) compiles its own runtime with larger values
+// through these macros (see platform/host, docs/host-agent.md); the core
+// default and every port that does not set them stay unchanged.
+#ifndef AGENT_TEXT_CAPACITY
+#define AGENT_TEXT_CAPACITY 192
+#endif
+#ifndef AGENT_MEMORY_CONTEXT_CAPACITY
+#define AGENT_MEMORY_CONTEXT_CAPACITY 512
+#endif
+#ifndef AGENT_TASK_TITLE_CAPACITY
+#define AGENT_TASK_TITLE_CAPACITY 64
+#endif
+#ifndef AGENT_TASK_SUMMARY_CAPACITY
+#define AGENT_TASK_SUMMARY_CAPACITY 256
+#endif
+#ifndef AGENT_TOOL_ARGS_CAPACITY
+#define AGENT_TOOL_ARGS_CAPACITY 128
+#endif
+constexpr std::size_t kTextCapacity = AGENT_TEXT_CAPACITY;
+constexpr std::size_t kMemoryContextCapacity = AGENT_MEMORY_CONTEXT_CAPACITY;
+constexpr std::size_t kTaskTitleCapacity = AGENT_TASK_TITLE_CAPACITY;
+constexpr std::size_t kTaskSummaryCapacity = AGENT_TASK_SUMMARY_CAPACITY;
 constexpr std::size_t kToolNameCapacity = 32;
-constexpr std::size_t kToolArgsCapacity = 128;
+constexpr std::size_t kToolArgsCapacity = AGENT_TOOL_ARGS_CAPACITY;
 constexpr std::size_t kTaskCatalogCapacity = 8;
 constexpr std::size_t kArchiveResultsCapacity = 4;
 // Tool calls the model may chain within one turn before it must reply.
-constexpr std::size_t kToolStepCapacity = 4;
+#ifndef AGENT_TOOL_STEP_CAPACITY
+#define AGENT_TOOL_STEP_CAPACITY 4
+#endif
+constexpr std::size_t kToolStepCapacity = AGENT_TOOL_STEP_CAPACITY;
 // Tools in one surface's catalog. Raised from 12 to 16: the phone's executor
 // carries seven (current_time, phone_lookup, copy_to_clipboard, echo,
 // sensor_alert, phone_sensors, phone_maps) next to the builtin tools that
@@ -25,7 +47,10 @@ constexpr std::size_t kToolStepCapacity = 4;
 // Linux host agent already fills 12 with its desktop tools. The extra slots
 // keep small additions from forcing tools to be merged into one
 // (docs/agent-boundaries.md). Applies to every surface.
-constexpr std::size_t kToolCatalogCapacity = 16;
+#ifndef AGENT_TOOL_CATALOG_CAPACITY
+#define AGENT_TOOL_CATALOG_CAPACITY 16
+#endif
+constexpr std::size_t kToolCatalogCapacity = AGENT_TOOL_CATALOG_CAPACITY;
 constexpr std::size_t kToolDescriptionCapacity = 128;
 constexpr std::size_t kToolArgHintCapacity = 64;
 

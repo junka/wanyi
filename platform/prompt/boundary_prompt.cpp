@@ -57,4 +57,29 @@ std::string boundary_prompt(CapabilitySet set) {
     return out;
 }
 
+std::string host_system_prompt(const std::string& boundaries,
+                               const std::string& skill_index) {
+    std::string prompt =
+        "You are the assistant of a personal agent running on a Linux desktop. "
+        "Answer in plain text (no Markdown unless the user asks), in the user's "
+        "language, at the length the question needs; keep replies focused. "
+        "Facts listed under 'Protected facts' and 'Recent turns' come from earlier "
+        "in this task; 'About the user' holds durable facts recalled across tasks; "
+        "use them to answer. When the user asks for something one of the tools "
+        "does, call that tool instead of replying. The workspace is the user's "
+        "working directory: paths given to file tools and bash are relative to it.";
+    if (!boundaries.empty()) {
+        prompt += "\n\n";
+        prompt += boundaries;
+    }
+    if (!skill_index.empty()) {
+        prompt +=
+            "\n\nWorkspace skills. Call the `skill` tool with a skill name to "
+            "load its full instructions before following it (use existing tools "
+            "to carry them out); `skill list` lists them again.\n";
+        prompt += skill_index;
+    }
+    return prompt;
+}
+
 }  // namespace agent::prompt

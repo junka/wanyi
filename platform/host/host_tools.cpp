@@ -2,9 +2,12 @@
 
 #include "agent/capability.hpp"
 #include "host_capabilities.hpp"
+#include "hooks.hpp"
 #include "memory_file.hpp"
 
 #include <sys/wait.h>
+
+#include <regex.h>
 
 #if defined(AGENT_HOST_HAVE_CURL)
 #include <curl/curl.h>
@@ -15,6 +18,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fnmatch.h>
+#include <fstream>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -212,7 +218,8 @@ std::string parse_bing(const std::string& html, int limit) {
 }  // namespace
 
 bool HostToolExecutor::describe(ToolCatalog& catalog) noexcept {
-    return build_tool_catalog(host_capabilities(), catalog);
+    return build_tool_catalog(capabilities_.items != nullptr ? capabilities_ : host_capabilities(),
+                              catalog);
 }
 
 std::string HostToolExecutor::resolve(const std::string& path) const {
@@ -270,6 +277,164 @@ void HostToolExecutor::cancel(RequestId id) noexcept {
             slot = Slot{};
         }
     }
+}
+
+std::string HostToolExecutor::run_grep(const std::string& args) const {
+    // Syntax: <dir> <pattern> [limit] ; pattern is POSIX ERE (case-sensitive).
+    // Simplified grep: files under the dir (skipping .git and binary files),
+    // bounded to `limit` hits (default 20) and to the result capacity.
+    namespace fs = std::filesystem;
+    std::string dir = ".";
+    std::string pattern;
+    std::size_t limit = 20;
+    const std::size_t first = args.find(' ');
+    if (first == std::string::npos) {
+        return "usage: grep <dir> <pattern> [limit]";
+    }
+    dir = trim(args.substr(0, first));
+    const std::string rest = trim(args.substr(first + 1));
+    if (rest.empty()) return "usage: grep <dir> <pattern> [limit]";
+    // Optional trailing numeric limit.
+    const std::size_t sp = rest.rfind(' ');
+    if (sp != std::string::npos) {
+        const std::string tail = rest.substr(sp + 1);
+        bool digits = !tail.empty();
+        for (char c : tail) if (c < '0' || c > '9') { digits = false; break; }
+        if (digits) {
+            limit = static_cast<std::size_t>(std::max(1, std::atoi(tail.c_str())));
+            pattern = trim(rest.substr(0, sp));
+        } else {
+            pattern = rest;
+        }
+    } else {
+        pattern = rest;
+    }
+    if (pattern.empty()) return "usage: grep <dir> <pattern> [limit]";
+    const std::string full = resolve(dir);
+    if (full.empty()) return "path is outside the workspace or invalid";
+    regex_t regex{};
+    if (regcomp(&regex, pattern.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
+        return "invalid regex: " + pattern;
+    }
+    std::string out;
+    std::size_t hits = 0;
+    std::error_code ec;
+    const fs::path root = fs::weakly_canonical(workspace_);
+    for (fs::recursive_directory_iterator it(full, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end && hits < limit; it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            if (it->path().filename() == ".git") it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        std::ifstream in(it->path());
+        if (!in) continue;
+        std::string line;
+        int line_no = 0;
+        const std::string rel = fs::relative(it->path(), root, ec).string();
+        while (std::getline(in, line)) {
+            ++line_no;
+            // Skip binary-ish lines (NUL bytes).
+            if (line.find('\0') != std::string::npos) continue;
+            if (regexec(&regex, line.c_str(), 0, nullptr, 0) != 0) continue;
+            ++hits;
+            out += rel + ":" + std::to_string(line_no) + ": " + trim(line) + "\n";
+            if (hits >= limit || out.size() >= Text{}.capacity()) break;
+        }
+    }
+    regfree(&regex);
+    if (out.empty()) return "(no matches for " + pattern + " under " + dir + ")";
+    if (out.size() > Text{}.capacity()) {
+        std::size_t cut = Text{}.capacity();
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+        out.resize(cut);
+        out += "\n...truncated";
+    }
+    if (hits >= limit) out += "\n...hit limit " + std::to_string(limit) + " reached";
+    return trim(out);
+}
+
+std::string HostToolExecutor::run_glob(const std::string& args) const {
+    namespace fs = std::filesystem;
+    std::string pattern = trim(args);
+    std::string root_arg = ".";
+    const std::size_t sp = pattern.find(' ');
+    if (sp != std::string::npos) {
+        root_arg = pattern.substr(0, sp);
+        pattern = trim(pattern.substr(sp + 1));
+    }
+    if (pattern.empty()) return "usage: glob <pattern> [root]";
+    const std::string full = resolve(root_arg.empty() ? "." : root_arg);
+    if (full.empty()) return "path is outside the workspace or invalid";
+    const fs::path root = fs::weakly_canonical(workspace_);
+    std::string out;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(full, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec) && it->path().filename() == ".git") {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        const std::string rel = fs::relative(it->path(), root, ec).string();
+        // Match the full relative path and the filename; ** is approximated by
+        // matching the suffix after the first "*" part.
+        const std::string name = it->path().filename().string();
+        bool match = fnmatch(pattern.c_str(), rel.c_str(), FNM_PATHNAME) == 0 ||
+                     fnmatch(pattern.c_str(), name.c_str(), 0) == 0;
+        if (!match && pattern.rfind("**/", 0) == 0) {
+            match = fnmatch(pattern.c_str() + 3, name.c_str(), 0) == 0 ||
+                    fnmatch(pattern.c_str() + 3, rel.c_str(), 0) == 0;
+        }
+        if (!match) continue;
+        if (out.size() + rel.size() + 1 > Text{}.capacity()) {
+            out += "...truncated";
+            break;
+        }
+        out += rel;
+        out += '\n';
+    }
+    return out.empty() ? "(no matches)" : trim(out);
+}
+
+std::string HostToolExecutor::run_edit(const std::string& args) const {
+    // Syntax: <path>\n<old text>\n---\n<new text>
+    const std::size_t nl = args.find('\n');
+    if (nl == std::string::npos) return "usage: edit_file <path>\\n<old>\\n---\\n<new>";
+    const std::string path = trim(args.substr(0, nl));
+    const std::string rest = args.substr(nl + 1);
+    const std::size_t sep = rest.find("\n---\n");
+    if (sep == std::string::npos) return "usage: edit_file <path>\\n<old>\\n---\\n<new>";
+    const std::string old_text = rest.substr(0, sep);
+    const std::string new_text = rest.substr(sep + 5);
+    if (old_text.empty()) return "old text is empty";
+    const std::string full = resolve(path);
+    if (full.empty()) return "path is outside the workspace or invalid";
+    std::ifstream in(full);
+    if (!in) return "cannot read file: " + path;
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const std::string content = buffer.str();
+    in.close();
+    const std::size_t first = content.find(old_text);
+    if (first == std::string::npos) return "old text not found in " + path;
+    if (content.find(old_text, first + 1) != std::string::npos) {
+        return "old text matches more than once in " + path + "; provide more context";
+    }
+    const std::string updated = content.substr(0, first) + new_text + content.substr(first + old_text.size());
+    std::ofstream out(full, std::ios::trunc);
+    if (!out) return "cannot write file: " + path;
+    out << updated;
+    return "edited " + path + " (" + std::to_string(old_text.size()) + " -> " +
+           std::to_string(new_text.size()) + " bytes)";
+}
+
+std::string HostToolExecutor::run_notify(const std::string& args) const {
+    const std::string text = trim(args);
+    if (text.empty()) return "usage: notify <text>";
+    if (hooks_ == nullptr) return "notify unavailable (no hook runner)";
+    const std::string how = hooks_->notify(text);
+    return "notified (" + how + "): " + text;
 }
 
 std::string HostToolExecutor::run(const ToolRequest& request) const {
@@ -383,6 +548,18 @@ std::string HostToolExecutor::run(const ToolRequest& request) const {
         out << body;
         return "wrote " + std::to_string(body.size()) + " bytes to " + path;
     }
+    if (request.name.equals(kGrepTool)) {
+        return run_grep(args);
+    }
+    if (request.name.equals(kGlobTool)) {
+        return run_glob(args);
+    }
+    if (request.name.equals(kEditFileTool)) {
+        return run_edit(args);
+    }
+    if (request.name.equals(kNotifyTool)) {
+        return run_notify(args);
+    }
     if (request.name.equals(kMemoryTool)) {
         namespace fs = std::filesystem;
         const std::string path = (fs::path(workspace_) / kMemoryFileName).string();
@@ -488,6 +665,26 @@ std::string HostToolExecutor::run(const ToolRequest& request) const {
         }
         return "usage: memory read [archive] | write <text> | pin <text> | "
                "replace <old> => <new> | move <text> | delete <text> | search <query>";
+    }
+    if (plugins_ != nullptr) {
+        const std::string name(request.name.c_str(), request.name.size());
+        if (const Plugin* plugin = plugins_->find(name)) {
+            return plugins_->run(*plugin, args, workspace_);
+        }
+    }
+    if (request.name.equals(kSkillTool)) {
+        if (skills_ == nullptr || skills_->skills().empty()) {
+            return "no skills installed (put SKILL.md under <workspace>/skills/<name>/)";
+        }
+        const std::string name = trim(args);
+        if (name.empty() || name == "list") {
+            return skills_->index_prompt();
+        }
+        const Skill* skill = skills_->find(name);
+        if (skill == nullptr) {
+            return "unknown skill: " + name + "\navailable:\n" + skills_->index_prompt();
+        }
+        return skills_->view(*skill);
     }
     if (request.name.equals(kBashTool)) {
         // Bounded: 10 s timeout, output capped to fit the result.

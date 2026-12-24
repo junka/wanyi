@@ -128,7 +128,9 @@ std::string build_request_body(const ClaudeConfig& config,
         body += ",\"fallbacks\":\"default\"";
     }
     body += ",\"system\":";
-    json::append_string(body, agent_system_prompt(config.boundaries));
+    json::append_string(body, config.system_prompt.empty()
+                                   ? agent_system_prompt(config.boundaries)
+                                   : config.system_prompt);
 
     const std::vector<ToolSpec> tools =
         config.per_request_tools ? tools_from_catalog(request.tools) : config.tools;

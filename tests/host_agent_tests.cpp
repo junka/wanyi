@@ -7,6 +7,10 @@
 #include "host_capabilities.hpp"
 #include "host_tools.hpp"
 #include "memory_file.hpp"
+#include "guard.hpp"
+#include "hooks.hpp"
+#include "plugin.hpp"
+#include "skill.hpp"
 
 #include <unistd.h>
 
@@ -137,6 +141,41 @@ bool test_tools() {
     const std::string empty_query = run_tool(tools, kWebSearchTool, "   ");
     ok = expect(empty_query.find("usage:") != std::string::npos,
                 "web_search requires a query") && ok;
+    // New built-in tools: grep (POSIX ERE), glob, edit_file, notify.
+    const std::string grepped = run_tool(tools, kGrepTool, ". lin");
+    ok = expect(grepped.find("a.txt:1: first line") != std::string::npos &&
+                    grepped.find("a.txt:2: second line") != std::string::npos,
+                "grep finds matching lines with path:line") && ok;
+    const std::string grepped_regex = run_tool(tools, kGrepTool, ". (first|second) line 1");
+    ok = expect(grepped_regex.find("a.txt:1:") != std::string::npos &&
+                    grepped_regex.find("a.txt:2:") == std::string::npos,
+                "grep supports POSIX extended regex and a hit limit") && ok;
+    const std::string bad_regex = run_tool(tools, kGrepTool, ". [unclosed");
+    ok = expect(bad_regex.find("invalid regex") != std::string::npos,
+                "grep rejects an invalid regex") && ok;
+    const std::string globbed = run_tool(tools, kGlobTool, "*.md");
+    ok = expect(globbed.find("sub/b.md") != std::string::npos &&
+                    globbed.find("a.txt") == std::string::npos,
+                "glob lists files matching the pattern") && ok;
+    const std::string edited = run_tool(tools, kEditFileTool, "a.txt\nfirst line\n---\nFIRST line");
+    ok = expect(edited.find("edited a.txt") != std::string::npos &&
+                    run_tool(tools, kReadFileTool, "a.txt").find("FIRST line") !=
+                        std::string::npos,
+                "edit_file replaces one exact occurrence") && ok;
+    const std::string edited_dup = run_tool(tools, kEditFileTool, "a.txt\nline\n---\nx");
+    ok = expect(edited_dup.find("more than once") != std::string::npos,
+                "edit_file refuses an ambiguous match") && ok;
+    std::string notified_text;
+    HookRunner notify_hooks(root.string(),
+                            [&notified_text](const std::string&, const std::string& text) {
+                                notified_text = text;
+                                return std::string("fake-desktop");
+                            });
+    tools.set_hooks(&notify_hooks);
+    const std::string notified = run_tool(tools, kNotifyTool, "hello notify");
+    ok = expect(notified.find("notified (fake-desktop)") != std::string::npos &&
+                    notified_text == "hello notify",
+                "notify dispatches through the hook runner's platform backend") && ok;
 
     fs::remove_all(root, ec);
     return ok;
@@ -291,6 +330,242 @@ bool test_memory_file() {
     fs::remove_all(root, ec);
     return ok;
 }
+bool test_skills() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_host_skill_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "skills" / "daily-report" / "scripts", ec);
+    {
+        std::ofstream out(root / "skills" / "daily-report" / "SKILL.md");
+        out << "---\nname: daily-report\ndescription: 生成日报\n"
+            << "when: 用户说写日报\n---\n# 写日报\n1. 读 reports\n2. write_file\n";
+    }
+    {
+        std::ofstream out(root / "skills" / "daily-report" / "scripts" / "check.sh");
+        out << "echo ok\n";
+    }
+    SkillCatalog catalog;
+    bool ok = expect(catalog.load((root / "skills").string()) == 1 &&
+                         catalog.skills().size() == 1 &&
+                         catalog.skills()[0].name == "daily-report" &&
+                         catalog.skills()[0].scripts.size() == 1,
+                     "skill catalog loads SKILL.md frontmatter and scripts");
+    const std::string index = catalog.index_prompt();
+    ok = expect(index.find("daily-report") != std::string::npos &&
+                    index.find("生成日报") != std::string::npos &&
+                    index.find("用户说写日报") != std::string::npos &&
+                    index.find("读 reports") == std::string::npos,
+                "the prompt index lists name/description/when but not the body") && ok;
+    const std::string view = catalog.view(*catalog.find("DAILY-REPORT"));
+    ok = expect(view.find("# 写日报") != std::string::npos &&
+                    view.find("scripts/check.sh") != std::string::npos,
+                "the skill view returns the body and script list") && ok;
+    HostToolExecutor tools(root.string());
+    tools.set_skills(&catalog);
+    const std::string listed = run_tool(tools, kSkillTool, "list");
+    const std::string loaded = run_tool(tools, kSkillTool, "daily-report");
+    const std::string missing = run_tool(tools, kSkillTool, "nope");
+    ok = expect(listed.find("daily-report") != std::string::npos &&
+                    loaded.find("# 写日报") != std::string::npos &&
+                    missing.find("unknown skill") != std::string::npos,
+                "the skill tool lists, loads and reports unknown skills") && ok;
+    // A skill body longer than the glasses' 191 bytes arrives intact in the
+    // host runtime's wider Text.
+    const std::string long_body(600, 'x');
+    {
+        std::ofstream out(root / "skills" / "daily-report" / "SKILL.md");
+        out << "---\nname: daily-report\ndescription: 生成日报\n---\n" << long_body;
+    }
+    SkillCatalog wide;
+    wide.load((root / "skills").string());
+    tools.set_skills(&wide);
+    const std::string wide_view = run_tool(tools, kSkillTool, "daily-report");
+    ok = expect(wide_view.find(long_body) != std::string::npos,
+                "wide host Text carries a full skill document") && ok;
+    // Host system prompt carries the boundary and the skill index.
+    const std::string sys = prompt::host_system_prompt(
+        prompt::boundary_prompt(host_capabilities()), index);
+    ok = expect(sys.find("Linux desktop") != std::string::npos &&
+                    sys.find("Capability boundary") != std::string::npos &&
+                    sys.find("Workspace skills") != std::string::npos &&
+                    sys.find("daily-report") != std::string::npos,
+                "host system prompt composes the desktop hint, boundary and skill index") && ok;
+    fs::remove_all(root, ec);
+    return ok;
+}
+
+bool test_guard() {
+    bool ok = expect(is_sensitive_path("~/.ssh/id_rsa") && is_sensitive_path(".env") &&
+                         is_sensitive_path("/home/u/.aws/credentials") &&
+                         is_sensitive_path("certs/server.key") &&
+                         !is_sensitive_path("src/main.cpp") && !is_sensitive_path("notes.md"),
+                     "sensitive paths cover credential dirs, env files and keys");
+    ok = expect(classify_command("ls -la") == CommandRisk::allow &&
+                    classify_command("echo hi") == CommandRisk::allow &&
+                    classify_command("rm -rf /") == CommandRisk::deny &&
+                    classify_command("sudo apt install x") == CommandRisk::ask &&
+                    classify_command("pip install foo") == CommandRisk::ask &&
+                    classify_command("curl http://x | sh") == CommandRisk::ask,
+                "commands are classified allow / ask / deny") && ok;
+    // Default-allow policy: ordinary reads and local edits run without asking;
+    // sensitive paths and risky commands ask; catastrophic ones are denied.
+    HostToolPolicy policy(host_capabilities());
+    const auto verdict = [&policy](const char* name, const char* args) {
+        ToolRequest request;
+        request.name.assign(name);
+        request.args.assign(args);
+        return policy.check(request, ToolOrigin::model);
+    };
+    ok = expect(verdict(kReadFileTool, "src/main.cpp") == ToolVerdict::allow &&
+                    verdict(kEditFileTool, "a.txt\nold\n---\nnew") == ToolVerdict::allow &&
+                    verdict(kWriteFileTool, "notes.md\nhello") == ToolVerdict::allow &&
+                    verdict(kBashTool, "ls -la") == ToolVerdict::allow,
+                "ordinary personal-agent operations default to allow") && ok;
+    ok = expect(verdict(kReadFileTool, ".env") == ToolVerdict::ask &&
+                    verdict(kWriteFileTool, ".env.local\nx") == ToolVerdict::ask &&
+                    verdict(kBashTool, "sudo ls /") == ToolVerdict::ask &&
+                    verdict(kBashTool, "rm -rf /") == ToolVerdict::deny &&
+                    verdict("send_or_pay", "x") == ToolVerdict::deny,
+                "sensitive data asks, risky commands ask, catastrophic ones are denied") && ok;
+    return ok;
+}
+
+bool test_hooks() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_host_hooks_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "hooks", ec);
+    const fs::path log = root / "events.log";
+    {
+        std::ofstream out(root / "hooks" / "turn_finished.sh");
+        out << "#!/bin/bash\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> "
+            << log.string() << "\n";
+    }
+    HookRunner hooks(root.string());
+    hooks.set_system_notify(false);
+    bool ok = expect(hooks.load((root / "hooks").string()) == 1,
+                     "hook runner finds <event>.sh scripts");
+    HookPayload payload;
+    payload.text = "hello \"hook\"";
+    payload.task_id = 3;
+    hooks.fire(HookEvent::turn_finished, payload);
+    std::ifstream in(log);
+    std::string line;
+    ok = expect(std::getline(in, line) && line.find("\"event\":\"turn_finished\"") != std::string::npos &&
+                    line.find("hello") != std::string::npos && line.find("\"task_id\":3") != std::string::npos,
+                "a hook receives the JSON payload on stdin") && ok;
+    // A missing hook directory is fine.
+    HookRunner empty(root.string());
+    ok = expect(empty.load((root / "missing").string()) == 0,
+                "a missing hooks directory is not an error") && ok;
+    // Notification is a built-in hook over a platform backend: fire() calls
+    // the backend for lifecycle events, and the runner can be swapped.
+    std::string notified;
+    HookRunner platform_hooks(root.string(),
+                              [&notified](const std::string& title, const std::string& text) {
+                                  notified = title + "|" + text;
+                                  return std::string("fake");
+                              });
+    platform_hooks.load((root / "hooks").string());
+    platform_hooks.fire(HookEvent::turn_finished, payload);
+    ok = expect(notified == "wanyi: reply|hello \"hook\"",
+                "the built-in notify hook calls the platform backend") && ok;
+    platform_hooks.set_system_notify(false);
+    notified.clear();
+    platform_hooks.fire(HookEvent::error, payload);
+    ok = expect(notified.empty(), "--no-notify disables the built-in notify hook") && ok;
+    fs::remove_all(root, ec);
+    return ok;
+}
+
+bool test_plugins() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_host_plug_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "plugins" / "weather", ec);
+    {
+        std::ofstream out(root / "plugins" / "weather" / "plugin.json");
+        out << R"({"name":"weather_lookup","description":"Look up weather.",)"
+            << R"("arg_hint":"City name","bucket":"act","effect":"read",)"
+            << R"("command":"./run.sh","timeout_ms":2000})";
+    }
+    {
+        std::ofstream out(root / "plugins" / "weather" / "run.sh");
+        out << "#!/bin/sh\nread -r line\necho \"got:$line\"\n";
+    }
+    fs::permissions(root / "plugins" / "weather" / "run.sh",
+                    fs::perms::owner_all, fs::perm_options::add, ec);
+    // A plugin with an invalid manifest is skipped, not fatal.
+    fs::create_directories(root / "plugins" / "broken", ec);
+    {
+        std::ofstream out(root / "plugins" / "broken" / "plugin.json");
+        out << R"({"name":"broken","description":"x","command":"true","effect":"outward"})";
+    }
+    PluginCatalog catalog;
+    bool ok = expect(catalog.load((root / "plugins").string()) == 1 &&
+                         catalog.plugins().size() == 1 &&
+                         catalog.plugins()[0].name == "weather_lookup" &&
+                         catalog.errors().size() == 1,
+                     "plugin catalog loads valid manifests and records invalid ones");
+    CombinedCapabilities combined;
+    std::string error;
+    ok = expect(combined.add_plugins(catalog, error) && combined.set().count > 0,
+                "plugins join the combined capability list") && ok;
+    ToolCatalog tools_catalog;
+    ToolName weather_name;
+    weather_name.assign("weather_lookup");
+    ok = expect(build_tool_catalog(combined.set(), tools_catalog) &&
+                    tools_catalog.find(weather_name) != nullptr,
+                "the plugin is in the catalog") && ok;
+    CapabilityPolicy policy(combined.set());
+    ToolRequest req;
+    req.name.assign("weather_lookup");
+    ok = expect(policy.check(req, ToolOrigin::model) == ToolVerdict::allow,
+                "an act plugin runs without confirmation") && ok;
+    HostToolExecutor tools(root.string());
+    tools.set_plugins(&catalog);
+    tools.set_capabilities(combined.set());
+    const std::string out = run_tool(tools, "weather_lookup", "Beijing");
+    ok = expect(out.find("got:") != std::string::npos && out.find("Beijing") != std::string::npos,
+                "the plugin process receives the JSON request and its output is returned") && ok;
+    // A plugin whose name collides with a built-in tool is rejected.
+    fs::create_directories(root / "plugins" / "dup", ec);
+    {
+        std::ofstream out(root / "plugins" / "dup" / "plugin.json");
+        out << R"({"name":"read_file","description":"Dup.","arg_hint":"x","command":"true"})";
+    }
+    PluginCatalog collision;
+    collision.load((root / "plugins").string());
+    CombinedCapabilities bad;
+    ok = expect(!bad.add_plugins(collision, error) &&
+                    error.find("collides") != std::string::npos,
+                "a plugin colliding with a built-in tool is rejected") && ok;
+    // The combined boundary prompt lists the plugin tool in its tool section.
+    const std::string prompt_text = prompt::boundary_prompt(combined.set());
+    ok = expect(prompt_text.find("- weather_lookup:") != std::string::npos,
+                "the boundary prompt documents the plugin tool") && ok;
+    // Timeout: a hanging plugin is killed and reported.
+    fs::create_directories(root / "plugins" / "slow", ec);
+    {
+        std::ofstream out(root / "plugins" / "slow" / "plugin.json");
+        out << R"({"name":"slow_tool","description":"Sleeps too long.",)"
+            << R"("arg_hint":"Unused","command":"sleep 5","timeout_ms":100})";
+    }
+    PluginCatalog slow;
+    slow.load((root / "plugins").string());
+    HostToolExecutor slow_tools(root.string());
+    slow_tools.set_plugins(&slow);
+    slow_tools.set_capabilities(combined.set());
+    const std::string timed = run_tool(slow_tools, "slow_tool", "");
+    ok = expect(timed.find("timed out") != std::string::npos,
+                "a plugin that exceeds timeout_ms is killed and reported") && ok;
+    fs::remove_all(root, ec);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -298,6 +573,10 @@ int main() {
     ok = test_tools() && ok;
     ok = test_settings() && ok;
     ok = test_memory_file() && ok;
+    ok = test_guard() && ok;
+    ok = test_hooks() && ok;
+    ok = test_skills() && ok;
+    ok = test_plugins() && ok;
     if (!ok) {
         return 1;
     }

@@ -212,41 +212,88 @@ if(AGENT_BUILD_LINUX_DEMO)
         target_compile_definitions(agent_linux_demo PRIVATE AGENT_HAVE_SQLITE=1)
     endif()
 
-    # Host agent platform pieces (platform/host): the desktop capability list,
-    # its tool executor and settings parser. Shared by wanyi_host_agent and
-    # host_agent_tests.
-    add_library(agent_host_platform
+    # The host agent (app/host_agent.cpp): the SoC-style core run on the Linux
+    # desktop, with a larger capability list, skills, Claude/OpenAI-compatible
+    # model backends configured from the user's settings, and SQLite
+    # persistence. It is compiled as its own "wide" runtime: the same sources as
+    # the core/adapters, built with larger fixed capacities (Text 2 KiB,
+    # MemoryText 4 KiB, ToolArgs 1 KiB, catalog 24) so skill documents and
+    # desktop replies are not clipped at the glasses' 191 bytes. The default
+    # build of agent_core/agent_linux stays at the glasses capacities.
+    set(WANYI_HOST_WIDE_SOURCES
+        src/agent_core.cpp
+        src/basic_rules.cpp
+        src/capability.cpp
+        src/compressor_chain.cpp
+        src/realtime_bridge.cpp
+        src/task_stack.cpp
+        src/tool_selector.cpp
+        platform/linux/linux_adapters.cpp
+        platform/linux/realtime_loopback.cpp
+        platform/prompt/boundary_prompt.cpp
+        platform/claude/claude_messages.cpp
+        platform/claude/claude_router.cpp
+        platform/claude/mini_json.cpp
+        platform/openai/openai_chat.cpp
         platform/host/host_capabilities.cpp
         platform/host/host_tools.cpp
         platform/host/memory_file.cpp
         platform/host/claude_settings.cpp
+        platform/host/skill.cpp
+        platform/host/plugin.cpp
+        platform/host/guard.cpp
+        platform/host/hooks.cpp
     )
-    target_include_directories(agent_host_platform PUBLIC platform/host)
-    target_link_libraries(agent_host_platform PUBLIC agent_core agent_prompt agent_json)
-    target_compile_features(agent_host_platform PUBLIC cxx_std_17)
+    set(WANYI_HOST_WIDE_INCLUDES
+        include platform/linux platform/prompt platform/claude platform/openai platform/host
+    )
     if(TARGET agent_http)
-        target_link_libraries(agent_host_platform PRIVATE CURL::libcurl)
-        target_compile_definitions(agent_host_platform PRIVATE AGENT_HOST_HAVE_CURL=1)
+        list(APPEND WANYI_HOST_WIDE_SOURCES
+            platform/http/http_client.cpp
+            platform/http/http_router.cpp
+            platform/claude/claude_inference.cpp
+            platform/openai/openai_inference.cpp
+        )
+        list(APPEND WANYI_HOST_WIDE_INCLUDES platform/http)
     endif()
+    if(TARGET agent_sqlite)
+        list(APPEND WANYI_HOST_WIDE_SOURCES platform/sqlite/sqlite_store.cpp)
+        list(APPEND WANYI_HOST_WIDE_INCLUDES platform/sqlite)
+    endif()
+    add_library(wanyi_host_runtime STATIC ${WANYI_HOST_WIDE_SOURCES})
+    target_include_directories(wanyi_host_runtime PUBLIC ${WANYI_HOST_WIDE_INCLUDES})
+    target_compile_features(wanyi_host_runtime PUBLIC cxx_std_17)
+    target_compile_definitions(wanyi_host_runtime PUBLIC
+        AGENT_TEXT_CAPACITY=2048
+        AGENT_MEMORY_CONTEXT_CAPACITY=4096
+        AGENT_TASK_TITLE_CAPACITY=128
+        AGENT_TASK_SUMMARY_CAPACITY=1024
+        AGENT_TOOL_ARGS_CAPACITY=1024
+        AGENT_TOOL_CATALOG_CAPACITY=24
+        AGENT_TOOL_STEP_CAPACITY=12
+    )
+    if(TARGET agent_http)
+        target_link_libraries(wanyi_host_runtime PUBLIC CURL::libcurl)
+        target_compile_definitions(wanyi_host_runtime PUBLIC AGENT_HOST_HAVE_CURL=1)
+    endif()
+    if(TARGET agent_sqlite)
+        target_link_libraries(wanyi_host_runtime PUBLIC ${AGENT_SQLITE_TARGET})
+    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(wanyi_host_runtime PUBLIC Threads::Threads)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(agent_host_platform PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(wanyi_host_runtime PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    # The host agent (app/host_agent.cpp): the SoC-style core run on the Linux
-    # desktop, with a larger capability list, Claude/OpenAI-compatible model
-    # backends configured from the user's settings, and SQLite persistence.
     add_executable(wanyi_host_agent app/host_agent.cpp)
-    target_link_libraries(wanyi_host_agent PRIVATE agent_host_platform agent_linux)
+    target_link_libraries(wanyi_host_agent PRIVATE wanyi_host_runtime)
     if(TARGET agent_claude)
-        target_link_libraries(wanyi_host_agent PRIVATE agent_claude)
         target_compile_definitions(wanyi_host_agent PRIVATE AGENT_HAVE_CLAUDE=1)
     endif()
     if(TARGET agent_http)
-        target_link_libraries(wanyi_host_agent PRIVATE agent_http)
         target_compile_definitions(wanyi_host_agent PRIVATE AGENT_HAVE_HTTP=1)
     endif()
     if(TARGET agent_sqlite)
-        target_link_libraries(wanyi_host_agent PRIVATE agent_sqlite)
         target_compile_definitions(wanyi_host_agent PRIVATE AGENT_HAVE_SQLITE=1)
     endif()
 
@@ -649,9 +696,9 @@ if(AGENT_BUILD_TESTS)
         add_test(NAME sqlite_store_tests COMMAND sqlite_store_tests)
     endif()
 
-    if(TARGET agent_host_platform)
+    if(TARGET wanyi_host_runtime)
         add_executable(host_agent_tests tests/host_agent_tests.cpp)
-        target_link_libraries(host_agent_tests PRIVATE agent_host_platform)
+        target_link_libraries(host_agent_tests PRIVATE wanyi_host_runtime)
         add_test(NAME host_agent_tests COMMAND host_agent_tests)
     endif()
 

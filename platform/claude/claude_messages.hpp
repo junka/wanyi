@@ -42,6 +42,11 @@ struct ClaudeConfig {
     // (link::boundary_prompt, docs/agent-boundaries.md). Fixed per config, so
     // the prompt cache holds.
     std::string boundaries;
+    // Replaces the shared on-device system prompt when set (a host surface
+    // with a larger screen answers with a different length hint). When set,
+    // boundaries are not appended automatically: the caller composes the full
+    // prompt. Mirrors openai::ChatConfig::system_prompt.
+    std::string system_prompt;
     // Request server-sent events (stream: true) so thinking and reply deltas
     // arrive while the model is generating. The engine still returns the same
     // complete AgentDecision from poll(); deltas go to its sink.
