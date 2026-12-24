@@ -9,6 +9,7 @@
 #include "memory_file.hpp"
 #include "guard.hpp"
 #include "hooks.hpp"
+#include "os_primitives.hpp"
 #include "plugin.hpp"
 #include "skill.hpp"
 
@@ -65,6 +66,20 @@ bool test_capabilities() {
                     prompt_text.find("-> user") != std::string::npos,
                 "boundary prompt lists the tools, the asks, handoffs and no user_only")
         && ok;
+    // The dedicated-tools-first rule is derived from the list: surfaces with
+    // a shell get it, surfaces without one (phone, glasses) do not.
+    ok = expect(prompt_text.find("Dedicated tools come first") != std::string::npos &&
+                    prompt_text.find("bash is the fallback") != std::string::npos,
+                "a list with a shell tool gets the dedicated-tools-first rule") && ok;
+    {
+        static constexpr Capability no_shell[] = {
+            {"clock", CapabilityBucket::act, CapabilityEffect::read, false, false, "Read the time.",
+             "Unused.", "time stated", nullptr},
+        };
+        const std::string other = prompt::boundary_prompt(capability_set(no_shell));
+        ok = expect(other.find("Dedicated tools come first") == std::string::npos,
+                    "a list without a shell tool does not mention one") && ok;
+    }
     return ok;
 }
 
@@ -283,8 +298,9 @@ bool test_memory_file() {
                    std::string::npos &&
                    run_tool(tools, kMemoryTool, "pin 生日是5月1日").find("pinned") !=
                        std::string::npos &&
-                   run_tool(tools, kMemoryTool, "read").find("## Core\n- 生日是5月1日") !=
-                       std::string::npos,
+                   run_tool(tools, kMemoryTool, "read").find("## Core\n- [") !=
+                       std::string::npos &&
+                   run_tool(tools, kMemoryTool, "read").find("生日是5月1日") != std::string::npos,
                "memory pin moves a fact into Core") && t;
     t = expect(run_tool(tools, kMemoryTool, "move 用户偏好").find("moved") != std::string::npos &&
                    run_tool(tools, kMemoryTool, "read archive").find("- 用户偏好：简洁回答") !=
@@ -305,12 +321,29 @@ bool test_memory_file() {
     // `search` gives the exact hit.
     const std::string search_hit = run_tool(tools, kMemoryTool, "search 普通事实0");
     const std::string read_first = run_tool(tools, kMemoryTool, "read");
+    // Lines now carry "[time @place] " metadata; search matches the fact text.
     t = expect(overflow.find("moved to archive") != std::string::npos &&
                    read_first.find("普通事实0") == std::string::npos &&
-                   search_hit.find("archive: 普通事实0") != std::string::npos,
+                   search_hit.find("archive: [") != std::string::npos &&
+                   search_hit.find("普通事实0") != std::string::npos,
                "notes overflow moves the oldest note to the archive") && t;
     (void)read_after;
     ok = ok && t;
+    // Every new line carries "[YYYY-MM-DD HH:MM @place]"; the fact text is
+    // still what search, dedupe and recall compare.
+    {
+        size_t lines = 0;
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("- [", 0) != 0) continue;
+            ++lines;
+            ok = expect(line.find(" @") != std::string::npos &&
+                            line.find("] ") != std::string::npos,
+                        "memory lines carry time and place metadata") && ok;
+        }
+        ok = expect(lines > 0, "metadata lines were written") && ok;
+    }
     // Core and Notes are recalled; Archive is not (it is search-only).
     facts.clear();
     truncated = false;
@@ -386,11 +419,26 @@ bool test_skills() {
     // Host system prompt carries the boundary and the skill index.
     const std::string sys = prompt::host_system_prompt(
         prompt::boundary_prompt(host_capabilities()), index);
+    ok = expect(sys.find("`screenshot` tool") != std::string::npos &&
+                    sys.find("`camera` tool") != std::string::npos,
+                "the system prompt names the screenshot and camera visual triggers") && ok;
     ok = expect(sys.find("Linux desktop") != std::string::npos &&
+                    sys.find("How to work:") != std::string::npos &&
+                    sys.find("Reply style:") != std::string::npos &&
+                    sys.find("Tools and context:") != std::string::npos &&
                     sys.find("Capability boundary") != std::string::npos &&
                     sys.find("Workspace skills") != std::string::npos &&
                     sys.find("daily-report") != std::string::npos,
-                "host system prompt composes the desktop hint, boundary and skill index") && ok;
+                "host system prompt composes the style layers, boundary and skill index") && ok;
+    // The environment block is optional and sits before the boundary.
+    const std::string with_env = prompt::host_system_prompt(
+        prompt::boundary_prompt(host_capabilities()), index,
+        "  date: 2026-12-24\n  workspace: /tmp\n");
+    ok = expect(with_env.find("Environment:\n  date: 2026-12-24") != std::string::npos &&
+                    with_env.find("Environment:") < with_env.find("Capability boundary"),
+                "the environment block appears before the capability boundary") && ok;
+    ok = expect(sys.find("Environment:") == std::string::npos,
+                "no environment block when none is given") && ok;
     fs::remove_all(root, ec);
     return ok;
 }
@@ -476,6 +524,185 @@ bool test_hooks() {
     notified.clear();
     platform_hooks.fire(HookEvent::error, payload);
     ok = expect(notified.empty(), "--no-notify disables the built-in notify hook") && ok;
+    fs::remove_all(root, ec);
+    return ok;
+}
+
+bool test_os_primitives() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_host_os_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / ".local/share/evolution/calendar/default.ics/", ec);
+    fs::create_directories(root / ".local/share/evolution/addressbook/system/", ec);
+    {
+        std::ofstream out(root / ".local/share/evolution/calendar/default.ics" / "cal.ics");
+        out << "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:团队周会\n"
+            << "DTSTART:20261225T100000\nLOCATION:会议室A\nEND:VEVENT\nEND:VCALENDAR\n";
+    }
+    {
+        std::ofstream out(root / ".local/share/evolution/addressbook/system" / "a.vcf");
+        out << "BEGIN:VCARD\nFN:林晓\nORG:设计部\nTEL:13800001234\nEND:VCARD\n";
+    }
+    LinuxOs os(root.string());
+    SystemStatus status;
+    const std::string info = os.system_info(&status);
+    bool ok = expect(!info.empty() && !status.hostname.empty() && status.cpu_count > 0 &&
+                         info.find("uptime") != std::string::npos &&
+                         info.find("memory") != std::string::npos &&
+                         info.find("cpu") != std::string::npos,
+                     "LinuxOs::system_info reports host, uptime, memory and CPU busy");
+    ok = expect(!status.cpu_busy.empty() && status.cpu_busy.find('%') != std::string::npos,
+                "system_info includes the instantaneous CPU busy percentage") && ok;
+    ok = expect(os.calendar_lookup("周会").find("团队周会") != std::string::npos &&
+                    os.calendar_lookup("不存在的关键词").empty(),
+                "LinuxOs::calendar_lookup reads local ICS files and filters by query") && ok;
+    ok = expect(os.contacts_lookup("林晓").find("林晓") != std::string::npos &&
+                    os.contacts_lookup("林晓").find("设计部") != std::string::npos &&
+                    os.contacts_lookup("不存在").empty(),
+                "LinuxOs::contacts_lookup reads local vCard files") && ok;
+    ok = expect(os.location().find("timezone:") != std::string::npos,
+                "LinuxOs::location reports the timezone") && ok;
+    // Location reading: geolocation via the wifi SSID cache (no network when
+    // cached), falling back to the network label.
+    {
+        const fs::path fake_home = root / "home";
+        fs::create_directories(fake_home / ".wanyi-host", ec);
+        // Pre-seed a cached place for the ssid the probing may or may not see;
+        // the real test is cache lookup + fallback shape regardless of network.
+        std::ofstream out(fake_home / ".wanyi-host" / "locations.json");
+        out << R"({"GWM-TECH":{"at_ms":9999999999999,"city":"Shanghai","country":"China","lat":31.23,"lon":121.47}})";
+        out.close();
+        setenv("WANYI_HOST_HOME", fake_home.string().c_str(), 1);
+        LinuxOs with_home(fake_home.string());
+        const LocationReading reading = with_home.location_reading();
+        ok = expect(!reading.place.empty() &&
+                        (reading.source == "wifi-cache" || reading.source == "ip" ||
+                         reading.source == "none"),
+                    "location_reading labels the place and the geolocation source") && ok;
+        if (reading.source == "wifi-cache") {
+            ok = expect(reading.city == "Shanghai" && reading.has_coords &&
+                            reading.place.find("Shanghai") != std::string::npos,
+                        "a cached wifi ssid resolves to its city without a lookup") && ok;
+        }
+        unsetenv("WANYI_HOST_HOME");
+    }
+
+    // Tool dispatch through a recording fake OS backend.
+    struct FakeOs : IOsPrimitives {
+        mutable std::string last_call;
+        mutable std::string clipboard;
+        std::string notify(const std::string&, const std::string&) const override {
+            last_call = "notify";
+            return "fake";
+        }
+        std::string get_clipboard() const override {
+            last_call = "get_clipboard";
+            return clipboard;
+        }
+        std::string set_clipboard(const std::string& text) const override {
+            last_call = "set_clipboard";
+            clipboard = text;
+            return "copied";
+        }
+        std::string open_url(const std::string& url) const override {
+            last_call = "open " + url;
+            return "opened";
+        }
+        std::string system_info(SystemStatus* = nullptr) const override {
+            last_call = "system_info";
+            return "fake system";
+        }
+        std::string calendar_lookup(const std::string& q) const override {
+            last_call = "calendar " + q;
+            return "fake calendar";
+        }
+        std::string contacts_lookup(const std::string& q) const override {
+            last_call = "contacts " + q;
+            return "fake contacts";
+        }
+        std::string location() const override {
+            last_call = "location";
+            return "timezone: UTC";
+        }
+        std::string system_action(const std::string& action) const override {
+            last_call = "action " + action;
+            return "done";
+        }
+    } fake;
+    HostToolExecutor tools(root.string());
+    tools.set_os(&fake);
+    ok = expect(run_tool(tools, kOsLookupTool, "system") == "fake system" &&
+                    run_tool(tools, kOsLookupTool, "calendar 周会") == "fake calendar" &&
+                    run_tool(tools, kOsLookupTool, "contacts 林") == "fake contacts" &&
+                    run_tool(tools, kOsLookupTool, "location").find("UTC") != std::string::npos,
+                "os_lookup dispatches to the platform OS backend") && ok;
+    ok = expect(run_tool(tools, kClipboardTool, "write hello") == "copied" &&
+                    run_tool(tools, kClipboardTool, "") == "hello",
+                "clipboard writes and reads through the OS backend") && ok;
+    ok = expect(run_tool(tools, kOpenUrlTool, "https://example.com") == "opened" &&
+                    fake.last_call == "open https://example.com" &&
+                    run_tool(tools, kSystemActionTool, "lock") == "done" &&
+                    fake.last_call == "action lock",
+                "open_url and system_action dispatch to the OS backend") && ok;
+    // Screen capture: the executor keeps the last shot for the next request's
+    // image block and for coordinate scaling into desktop_control.
+    struct ShotOs final : FakeOs {
+        bool capture_screen(ScreenShot& out) const override {
+            out.width = 1280;
+            out.height = 720;
+            out.screen_width = 2560;
+            out.screen_height = 1440;
+            out.base64 = "AAAA";
+            return true;
+        }
+        std::string desktop_input(const std::string& command) const override {
+            last_call = "input " + command;
+            return "done";
+        }
+        bool capture_camera(CameraFrame& out) const override {
+            out.width = 640;
+            out.height = 480;
+            out.base64 = "BBBB";
+            out.device = "/dev/video0";
+            out.name = "Integrated Camera";
+            return true;
+        }
+    } shot_os;
+    HostToolExecutor vision(root.string());
+    vision.set_os(&shot_os);
+    const std::string shot_result = run_tool(vision, kScreenshotTool, "");
+    ok = expect(shot_result.find("1280x720") != std::string::npos &&
+                    vision.last_screenshot().ok() &&
+                    vision.last_screenshot().base64 == "AAAA" &&
+                    vision.screenshot_seq() == 1,
+                "screenshot captures through the OS backend and is kept for the next request") && ok;
+    // Image coordinates are scaled to screen pixels (2560/1280 = 2x).
+    ok = expect(run_tool(vision, kDesktopControlTool, "click 100 50") == "done" &&
+                    shot_os.last_call == "input click 200 100",
+                "desktop_control scales screenshot coordinates to screen pixels") && ok;
+    ok = expect(run_tool(vision, kDesktopControlTool, "move 10 20") == "done" &&
+                    shot_os.last_call == "input move 20 40",
+                "move is scaled the same way") && ok;
+    const std::string cam_result = run_tool(vision, kCameraTool, "");
+    ok = expect(cam_result.find("640x480") != std::string::npos &&
+                    cam_result.find("Integrated Camera") != std::string::npos &&
+                    vision.last_camera_frame().ok() &&
+                    vision.last_camera_frame().base64 == "BBBB" &&
+                    vision.camera_seq() == 1,
+                "camera captures a frame through the OS backend for the next request") && ok;
+    HostToolPolicy vision_policy(host_capabilities());
+    ToolRequest control;
+    control.name.assign(kDesktopControlTool);
+    control.args.assign("click 1 1");
+    ok = expect(vision_policy.check(control, ToolOrigin::model) == ToolVerdict::ask,
+                "desktop control asks the user first") && ok;
+    HostToolPolicy policy(host_capabilities());
+    ToolRequest action;
+    action.name.assign(kSystemActionTool);
+    action.args.assign("lock");
+    ok = expect(policy.check(action, ToolOrigin::model) == ToolVerdict::ask,
+                "system actions ask the user first") && ok;
     fs::remove_all(root, ec);
     return ok;
 }
@@ -575,6 +802,7 @@ int main() {
     ok = test_memory_file() && ok;
     ok = test_guard() && ok;
     ok = test_hooks() && ok;
+    ok = test_os_primitives() && ok;
     ok = test_skills() && ok;
     ok = test_plugins() && ok;
     if (!ok) {

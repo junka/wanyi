@@ -21,6 +21,7 @@
 #include "claude_settings.hpp"
 #include "guard.hpp"
 #include "hooks.hpp"
+#include "os_primitives.hpp"
 #include "host_capabilities.hpp"
 #include "host_tools.hpp"
 #include "memory_file.hpp"
@@ -41,7 +42,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -421,6 +424,11 @@ int main(int argc, char** argv) {
                                          : options.hooks_dir);
     hooks.set_system_notify(options.notify);
     tools.set_hooks(&hooks);
+    // OS primitives: the Linux desktop backend (notifications, clipboard,
+    // open_url, calendar/contacts/location, system actions). Another platform
+    // plugs its own IOsPrimitives implementation here.
+    host::LinuxOs os_backend;
+    tools.set_os(&os_backend);
 
     // Workspace skills: <workspace>/skills and ~/.wanyi-host/skills (the
     // workspace wins on a name clash). Loaded once at startup; the system
@@ -489,6 +497,7 @@ int main(int argc, char** argv) {
     IInferenceEngine* inference = &stub_inference;
     std::uint32_t wait_timeout_ms = 2000;
     std::string model_description = "stub";
+    std::string settings_model_name = "stub";
 #if defined(AGENT_HAVE_CLAUDE) && defined(AGENT_HAVE_HTTP)
     std::unique_ptr<claude::ClaudeInferenceEngine> claude_engine;
     std::unique_ptr<http::CurlModelTaskRouter> claude_router;
@@ -497,6 +506,10 @@ int main(int argc, char** argv) {
     const bool have_http = false;
 #endif
 
+    // Tracks which screenshot capture has been attached to a request; the
+    // image lookup lambda captures it, so it must outlive the setup block.
+    std::uint64_t attached_shot_seq = 0;
+    std::uint64_t attached_cam_seq = 0;
     if (!options.stub) {
 #if defined(AGENT_HAVE_CLAUDE) && defined(AGENT_HAVE_HTTP)
         const ClaudeSettings settings = load_claude_settings(options.settings_path);
@@ -519,10 +532,55 @@ int main(int argc, char** argv) {
             "write new facts (memory write), replace outdated ones (memory replace <old> => <new>), pin unless-"
             "always-relevant ones (memory pin <text>), move unimportant ones to archive (memory move <text>), "
             "delete ones no longer true (memory delete <text>). Keep entries short, one fact per line; do not "
-            "record transient task details.";
-        config.system_prompt = prompt::host_system_prompt(boundaries, skills.index_prompt());
+            "record transient task details. Memory entries carry a timestamp and location tag, added "
+            "automatically by the memory tool: '[YYYY-MM-DD HH:MM @place]'. When the user changes place "
+            "(a new wifi/network or city), record a sparse location note once, not on every turn; while "
+            "moving, location notes may be updated more often as the place changes.";
+        // Environment block: the few facts that change between runs (the
+        // prompt itself stays stable for caching; only this tail varies).
+        std::string environment;
+        {
+            std::time_t now = std::time(nullptr);
+            std::tm local{};
+            localtime_r(&now, &local);
+            char date[32];
+            std::strftime(date, sizeof(date), "%Y-%m-%d", &local);
+            environment += "  date: ";
+            environment += date;
+            environment += "\n  workspace: ";
+            environment += workspace_path.string();
+            environment += "\n  platform: Linux\n  shell: bash (through the `bash` tool, working "
+                           "directory = workspace)\n";
+            environment += "  model: ";
+            environment += config.model;
+            environment += "\n";
+        }
+        config.system_prompt =
+            prompt::host_system_prompt(boundaries, skills.index_prompt(), environment);
         config.stream = options.stream;
+        settings_model_name = config.model;
         claude_engine = std::make_unique<claude::ClaudeInferenceEngine>(config);
+        // Vision: when the model called `screenshot` in this turn, the capture
+        // is attached to the next inference request(s) of the turn as an image
+        // block so it can read the screen and pick coordinates. Each capture
+        // is attached once (until the next capture or the turn's end).
+        claude_engine->set_image_lookup([&tools, &attached_shot_seq, &attached_cam_seq](
+                                            std::uint32_t) {
+            std::vector<claude::ImageInput> out;
+            const ScreenShot& shot = tools.last_screenshot();
+            if (shot.ok() && tools.screenshot_seq() != attached_shot_seq) {
+                attached_shot_seq = tools.screenshot_seq();
+                out.push_back({shot.media_type, shot.base64});
+            }
+            // A camera frame attaches the same way when the model asked to
+            // look through the camera (a fixed camera for "看看周围环境").
+            const CameraFrame& cam = tools.last_camera_frame();
+            if (cam.ok() && tools.camera_seq() != attached_cam_seq) {
+                attached_cam_seq = tools.camera_seq();
+                out.push_back({cam.media_type, cam.base64});
+            }
+            return out;
+        });
 
         claude::RouterConfig router_config;
         router_config.api_key = settings.api_key;
@@ -607,6 +665,58 @@ int main(int argc, char** argv) {
                 std::chrono::steady_clock::now() - start)
                 .count());
     };
+    // Sparse location memory: record a location note when the place changes
+    // (wifi/network change) rather than on every turn; while moving (cellular
+    // link up), update the note at most every kMovingNoteMs. Notes go through
+    // the same memory.md tiers with the automatic time/place metadata.
+    const std::string memory_path = (workspace_path / host::kMemoryFileName).string();
+    std::string last_place;
+    std::chrono::steady_clock::time_point last_move_note{};
+    bool has_move_note = false;
+    const auto record_location_if_changed = [&]() {
+        const host::LocationReading loc = os_backend.location_reading();
+        if (loc.place.empty()) return;
+        host::MemoryFile mem(memory_path);
+        mem.load();
+        bool dirty = false;
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        char when[32];
+        std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
+        const std::string meta = std::string("[") + when + " @" + loc.place + "]";
+        if (loc.moving) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (!has_move_note || now_tp - last_move_note >= std::chrono::minutes(5)) {
+                bool dup = false, over = false;
+                if (mem.add("移动中：" + (loc.detail.empty() ? loc.place : loc.detail), dup, over,
+                            meta)) {
+                    dirty = true;
+                }
+                last_move_note = now_tp;
+                has_move_note = true;
+            }
+        } else if (loc.place != last_place) {
+            last_place = loc.place;
+            has_move_note = false;
+            bool dup = false, over = false;
+            // The place label is "City, Country / wifi:SSID"; detail carries
+            // coordinates and source when geolocated.
+            std::string note = "位置：" + loc.place;
+            if (loc.has_coords) {
+                char coords[64];
+                std::snprintf(coords, sizeof(coords), " (%.4f,%.4f)",
+                              loc.latitude, loc.longitude);
+                note += coords;
+            }
+            if (mem.add(note, dup, over, meta)) {
+                dirty = true;
+            }
+        }
+        if (dirty) mem.save();
+    };
+    if (!options.stub) record_location_if_changed();
+
     std::string line;
     std::uint32_t event_id = 1;
     while (std::cout << "> " && std::getline(std::cin, line)) {
@@ -680,10 +790,21 @@ int main(int argc, char** argv) {
                 std::cout << "no active task (start one with /new <text>)\n";
             }
             if (!options.stub) {
+                // Rebuild with the same environment block the model sees.
+                std::time_t now = std::time(nullptr);
+                std::tm local{};
+                localtime_r(&now, &local);
+                char date[32];
+                std::strftime(date, sizeof(date), "%Y-%m-%d", &local);
+                std::string environment = std::string("  date: ") + date + "\n  workspace: " +
+                                          workspace_path.string() +
+                                          "\n  platform: Linux\n  shell: bash (through the `bash` "
+                                          "tool, working directory = workspace)\n  model: " +
+                                          (options.stub ? "stub" : settings_model_name) + "\n";
                 std::cout << "system prompt: "
                           << prompt::host_system_prompt(
                                  prompt::boundary_prompt(combined.set()),
-                                 skills.index_prompt())
+                                 skills.index_prompt(), environment)
                                  .size()
                           << "B (" << skills.index_prompt().size() << "B skill index)\n";
                 ToolCatalog model_catalog;
@@ -778,6 +899,7 @@ int main(int argc, char** argv) {
             std::cerr << "model: " << claude_engine->last_error() << "\n";
         }
 #endif
+        if (!options.stub) record_location_if_changed();
     }
     return 0;
 }

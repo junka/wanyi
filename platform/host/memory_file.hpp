@@ -56,14 +56,24 @@ public:
     const std::vector<std::string>& archive() const noexcept { return archive_; }
 
     // Appends to Notes. False when text is empty, too long or a duplicate.
-    bool add(const std::string& text, bool& duplicate, bool& overflowed);
-    // Adds to Core (front) if not already there.
-    bool pin(const std::string& text);
+    // `meta` (e.g. "[2026-12-24 15:30 @wifi:GWM-TECH]") is prepended inside
+    // the line; duplicates compare the fact text without the metadata.
+    bool add(const std::string& text, bool& duplicate, bool& overflowed,
+             const std::string& meta = {});
+    // Adds to Core (front) if not already there; optional metadata is kept
+    // when the line is created.
+    bool pin(const std::string& text, const std::string& meta = {});
     // Removes the first line containing `match` from Notes (or Core, when
     // allow_core) and returns its text; empty if not found.
     std::string remove(const std::string& match, bool allow_core);
-    // Replaces the first line containing `match` in place. Empty on no match.
-    bool replace(const std::string& match, const std::string& replacement);
+    // Replaces the first line containing `match` in place; keeps the line's
+    // metadata unless a new `meta` is given. False on no match.
+    bool replace(const std::string& match, const std::string& replacement,
+                 const std::string& meta = {});
+    // Replaces the fact text of the first line whose fact equals `exact`,
+    // keeping its metadata; false when no line has that exact fact.
+    bool update_fact(const std::string& exact, const std::string& replacement,
+                     const std::string& meta = {});
     // Moves a matching note (or core line) into Archive, preserving the text.
     bool move_to_archive(const std::string& match, bool& found);
     // Removes a matching line from Archive.
@@ -75,6 +85,10 @@ public:
     // The always-recalled view: Core then Notes, "- fact" lines, bounded to
     // `capacity` bytes (UTF-8 safe); sets truncated when something did not fit.
     std::string recall_text(std::size_t capacity, bool& truncated) const;
+
+    // Splits "[meta] fact" into (meta, fact); lines without metadata have an
+    // empty meta.
+    static void split_meta(const std::string& line, std::string& meta, std::string& fact);
 
 private:
     std::string path_;

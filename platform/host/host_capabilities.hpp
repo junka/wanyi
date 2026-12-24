@@ -29,6 +29,13 @@ constexpr const char* kRunCommandTool = kBashTool;
 constexpr const char* kWebSearchTool = "web_search";
 constexpr const char* kFetchUrlTool = "fetch_url";
 constexpr const char* kNotifyTool = "notify";
+constexpr const char* kOsLookupTool = "os_lookup";
+constexpr const char* kClipboardTool = "clipboard";
+constexpr const char* kOpenUrlTool = "open_url";
+constexpr const char* kSystemActionTool = "system_action";
+constexpr const char* kScreenshotTool = "screenshot";
+constexpr const char* kCameraTool = "camera";
+constexpr const char* kDesktopControlTool = "desktop_control";
 constexpr const char* kEchoTool = "echo";
 constexpr const char* kSensorAlertTool = "sensor_alert";
 

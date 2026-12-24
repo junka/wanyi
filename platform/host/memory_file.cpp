@@ -32,6 +32,22 @@ std::string trim_text(std::string text) {
 
 std::string MemoryFile::trim(std::string text) { return trim_text(std::move(text)); }
 
+void MemoryFile::split_meta(const std::string& line, std::string& meta, std::string& fact) {
+    // Stored lines are "[2026-12-24 15:30 @wifi:GWM-TECH] fact text" or a bare
+    // fact. Metadata is a leading "[...]" block; the fact is what follows.
+    const std::string cleaned = trim_text(line);
+    if (!cleaned.empty() && cleaned.front() == '[') {
+        const std::size_t close = cleaned.find(']');
+        if (close != std::string::npos && close > 1) {
+            meta = cleaned.substr(0, close + 1);
+            fact = trim_text(cleaned.substr(close + 1));
+            return;
+        }
+    }
+    meta.clear();
+    fact = cleaned;
+}
+
 void MemoryFile::load() {
     core_.clear();
     notes_.clear();
@@ -83,40 +99,57 @@ void MemoryFile::enforce_limits() {
     }
 }
 
-bool MemoryFile::add(const std::string& text, bool& duplicate, bool& overflowed) {
+bool MemoryFile::add(const std::string& text, bool& duplicate, bool& overflowed,
+                     const std::string& meta) {
     duplicate = false;
     overflowed = false;
     const std::string fact = trim(text);
     if (fact.empty() || fact.size() > kMemoryMaxLineBytes) return false;
-    if (std::find(core_.begin(), core_.end(), fact) != core_.end() ||
-        std::find(notes_.begin(), notes_.end(), fact) != notes_.end()) {
-        duplicate = true;
-        return false;
+    const std::string line = meta.empty() ? fact : meta + " " + fact;
+    const auto fact_of = [](const std::string& stored) {
+        std::string m, f;
+        split_meta(stored, m, f);
+        return f;
+    };
+    for (const std::vector<std::string>* section : {&core_, &notes_}) {
+        for (const std::string& existing : *section) {
+            if (fact_of(existing) == fact) {
+                duplicate = true;
+                return false;
+            }
+        }
     }
-    for (const std::string& line : archive_) {
-        if (line == fact) {
-            // Already archived: bring it back instead of duplicating.
-            archive_.erase(std::find(archive_.begin(), archive_.end(), fact));
-            notes_.push_back(fact);
+    for (auto it = archive_.begin(); it != archive_.end(); ++it) {
+        if (fact_of(*it) == fact) {
+            // Already archived: bring it back with fresh metadata.
+            archive_.erase(it);
+            notes_.push_back(line);
             overflowed = notes_.size() > kMemoryMaxNotes;
             enforce_limits();
             return true;
         }
     }
-    notes_.push_back(fact);
+    notes_.push_back(line);
     overflowed = notes_.size() > kMemoryMaxNotes;
     enforce_limits();
     return true;
 }
 
-bool MemoryFile::pin(const std::string& text) {
+bool MemoryFile::pin(const std::string& text, const std::string& meta) {
     const std::string fact = trim(text);
     if (fact.empty() || fact.size() > kMemoryMaxLineBytes) return false;
-    if (std::find(core_.begin(), core_.end(), fact) != core_.end()) return true;
-    const auto note = std::find(notes_.begin(), notes_.end(), fact);
+    const auto match_fact = [&fact](const std::string& line) {
+        std::string m, f;
+        split_meta(line, m, f);
+        return f == fact;
+    };
+    if (std::any_of(core_.begin(), core_.end(), match_fact)) return true;
+    auto note = std::find_if(notes_.begin(), notes_.end(), match_fact);
+    std::string moved = note != notes_.end() ? *note
+                                             : (meta.empty() ? fact : meta + " " + fact);
     if (note != notes_.end()) notes_.erase(note);
-    archive_.erase(std::remove(archive_.begin(), archive_.end(), fact), archive_.end());
-    core_.insert(core_.begin(), fact);
+    archive_.erase(std::remove_if(archive_.begin(), archive_.end(), match_fact), archive_.end());
+    core_.insert(core_.begin(), moved);
     return true;
 }
 
@@ -125,7 +158,10 @@ std::string MemoryFile::remove(const std::string& match, bool allow_core) {
     if (needle.empty()) return {};
     const auto take = [&needle](std::vector<std::string>& lines) -> std::string {
         for (auto it = lines.begin(); it != lines.end(); ++it) {
-            if (*it == needle || it->find(needle) != std::string::npos) {
+            std::string m, f;
+            MemoryFile::split_meta(*it, m, f);
+            if (f == needle || f.find(needle) != std::string::npos ||
+                it->find(needle) != std::string::npos) {
                 const std::string removed = *it;
                 lines.erase(it);
                 return removed;
@@ -138,16 +174,39 @@ std::string MemoryFile::remove(const std::string& match, bool allow_core) {
     return removed;
 }
 
-bool MemoryFile::replace(const std::string& match, const std::string& replacement) {
+bool MemoryFile::replace(const std::string& match, const std::string& replacement,
+                         const std::string& meta) {
     const std::string needle = trim(match);
     const std::string fact = trim(replacement);
     if (needle.empty() || fact.empty() || fact.size() > kMemoryMaxLineBytes) return false;
     for (std::vector<std::string>* section : {&core_, &notes_}) {
         for (std::string& line : *section) {
-            if (line == needle || line.find(needle) != std::string::npos) {
-                line = fact;
+            std::string old_meta, old_fact;
+            split_meta(line, old_meta, old_fact);
+            if (old_fact == needle || old_fact.find(needle) != std::string::npos ||
+                line.find(needle) != std::string::npos) {
+                const std::string use_meta = meta.empty() ? old_meta : meta;
+                line = use_meta.empty() ? fact : use_meta + " " + fact;
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+bool MemoryFile::update_fact(const std::string& exact, const std::string& replacement,
+                             const std::string& meta) {
+    const std::string needle = trim(exact);
+    const std::string fact = trim(replacement);
+    if (needle.empty() || fact.empty() || fact.size() > kMemoryMaxLineBytes) return false;
+    for (std::vector<std::string>* section : {&core_, &notes_}) {
+        for (std::string& line : *section) {
+            std::string old_meta, old_fact;
+            split_meta(line, old_meta, old_fact);
+            if (old_fact != needle) continue;
+            const std::string use_meta = meta.empty() ? old_meta : meta;
+            line = use_meta.empty() ? fact : use_meta + " " + fact;
+            return true;
         }
     }
     return false;
@@ -167,7 +226,10 @@ bool MemoryFile::delete_from_archive(const std::string& match) {
     const std::string needle = trim(match);
     if (needle.empty()) return false;
     for (auto it = archive_.begin(); it != archive_.end(); ++it) {
-        if (*it == needle || it->find(needle) != std::string::npos) {
+        std::string m, f;
+        split_meta(*it, m, f);
+        if (f == needle || f.find(needle) != std::string::npos ||
+            it->find(needle) != std::string::npos) {
             archive_.erase(it);
             return true;
         }
@@ -224,7 +286,9 @@ bool MemoryFileStore::recall_user_facts(MemoryText& user_facts, bool& truncated)
     const std::string inner(user_facts.c_str(), user_facts.size());
     for (const std::vector<std::string>* section : {&file_.core(), &file_.notes()}) {
         for (const std::string& line : *section) {
-            if (inner.find(line) != std::string::npos) continue;
+            std::string meta, fact;
+            MemoryFile::split_meta(line, meta, fact);
+            if (inner.find(fact) != std::string::npos) continue;
             const std::string rendered_line = "- " + line + "\n";
             if (user_facts.size() + rendered_line.size() > user_facts.capacity()) {
                 truncated = true;

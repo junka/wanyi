@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <fnmatch.h>
@@ -437,7 +438,108 @@ std::string HostToolExecutor::run_notify(const std::string& args) const {
     return "notified (" + how + "): " + text;
 }
 
-std::string HostToolExecutor::run(const ToolRequest& request) const {
+std::string HostToolExecutor::run_screenshot() {
+    if (os_ == nullptr) return "screen capture unavailable on this platform";
+    ScreenShot shot;
+    if (!os_->capture_screen(shot)) {
+        return shot.error.empty() ? "screen capture failed" : shot.error;
+    }
+    last_shot_ = shot;
+    ++screenshot_seq_;
+    // The image itself goes to the model through the image lookup for the
+    // next request; the tool result says what was captured and the mapping so
+    // desktop_control coordinates can be read off the image.
+    return "screenshot captured (" + std::to_string(shot.width) + "x" +
+           std::to_string(shot.height) + ", screen " + std::to_string(shot.screen_width) +
+           "x" + std::to_string(shot.screen_height) +
+           "): the image is attached to your next message; use its pixel coordinates with "
+           "desktop_control";
+}
+
+std::string HostToolExecutor::run_camera() {
+    if (os_ == nullptr) return "camera unavailable on this platform";
+    CameraFrame frame;
+    if (!os_->capture_camera(frame)) {
+        return frame.error.empty() ? "camera capture failed" : frame.error;
+    }
+    last_cam_ = frame;
+    ++camera_seq_;
+    return "camera frame captured (" + std::to_string(frame.width) + "x" +
+           std::to_string(frame.height) + " from " + frame.name + "): the image is attached to "
+           "your next message; describe what the camera sees";
+}
+
+std::string HostToolExecutor::run_desktop_control(const std::string& args) const {
+    if (os_ == nullptr) return "desktop control unavailable on this platform";
+    std::string command = trim(args);
+    if (command.empty()) {
+        return "usage: desktop_control move x y | click x y [right|double] | drag x1 y1 x2 y2 | "
+               "scroll up|down [n] | type <text> | key <name>";
+    }
+    const auto scale_numbers = [this](std::string& text, std::size_t count) {
+        if (!last_shot_.ok()) return;
+        std::istringstream is(text);
+        std::string action;
+        is >> action;
+        std::string rest;
+        std::getline(is, rest);
+        std::istringstream numbers(rest);
+        std::vector<std::string> tokens;
+        std::string token;
+        while (numbers >> token) tokens.push_back(token);
+        std::size_t scaled = 0;
+        for (std::string& t : tokens) {
+            if (scaled >= count) break;
+            char* end = nullptr;
+            const double value = std::strtod(t.c_str(), &end);
+            if (end == t.c_str() || *end != '\0') continue;  // keyword like right/double
+            const bool x_axis = (scaled % 2) == 0;
+            const double factor = x_axis ? last_shot_.scale_x() : last_shot_.scale_y();
+            t = std::to_string(static_cast<long>(std::llround(value * factor)));
+            ++scaled;
+        }
+        text = action;
+        for (const std::string& t : tokens) text += " " + t;
+    };
+    // Map image coordinates (from the last screenshot) to screen pixels.
+    if (command.rfind("move ", 0) == 0 || command.rfind("click ", 0) == 0) {
+        scale_numbers(command, 2);
+    } else if (command.rfind("drag ", 0) == 0) {
+        scale_numbers(command, 4);
+    }
+    return os_->desktop_input(command);
+}
+
+std::string HostToolExecutor::run_os_lookup(const std::string& args) const {
+    if (os_ == nullptr) return "OS primitives unavailable on this platform";
+    const std::string arg = trim(args);
+    std::string source = arg;
+    std::string rest;
+    const std::size_t sp = arg.find(' ');
+    if (sp != std::string::npos) {
+        source = arg.substr(0, sp);
+        rest = trim(arg.substr(sp + 1));
+    }
+    if (source.empty() || source == "system") return os_->system_info();
+    if (source == "calendar") return os_->calendar_lookup(rest);
+    if (source == "contacts") return os_->contacts_lookup(rest);
+    if (source == "location" || source == "time") return os_->location();
+    return "usage: os_lookup system | calendar [query] | contacts [query] | location";
+}
+
+std::string HostToolExecutor::run_clipboard(const std::string& args) const {
+    if (os_ == nullptr) return "OS primitives unavailable on this platform";
+    const std::string arg = trim(args);
+    if (arg.rfind("write ", 0) == 0) {
+        const std::string text = trim(arg.substr(6));
+        if (text.empty()) return "usage: clipboard [write <text>]";
+        return os_->set_clipboard(text);
+    }
+    const std::string current = os_->get_clipboard();
+    return current.empty() ? "(clipboard is empty or unavailable)" : current;
+}
+
+std::string HostToolExecutor::run(const ToolRequest& request) {
     const std::string args(request.args.c_str(), request.args.size());
     if (request.name.equals(kEchoTool)) {
         return "tool: " + args;
@@ -560,12 +662,51 @@ std::string HostToolExecutor::run(const ToolRequest& request) const {
     if (request.name.equals(kNotifyTool)) {
         return run_notify(args);
     }
+    if (request.name.equals(kOsLookupTool)) {
+        return run_os_lookup(args);
+    }
+    if (request.name.equals(kClipboardTool)) {
+        return run_clipboard(args);
+    }
+    if (request.name.equals(kOpenUrlTool)) {
+        if (os_ == nullptr) return "OS primitives unavailable on this platform";
+        return os_->open_url(trim(args));
+    }
+    if (request.name.equals(kSystemActionTool)) {
+        if (os_ == nullptr) return "OS primitives unavailable on this platform";
+        return os_->system_action(trim(args));
+    }
+    if (request.name.equals(kScreenshotTool)) {
+        return run_screenshot();
+    }
+    if (request.name.equals(kCameraTool)) {
+        return run_camera();
+    }
+    if (request.name.equals(kDesktopControlTool)) {
+        return run_desktop_control(args);
+    }
     if (request.name.equals(kMemoryTool)) {
         namespace fs = std::filesystem;
         const std::string path = (fs::path(workspace_) / kMemoryFileName).string();
         const std::string arg = trim(args);
         MemoryFile file(path);
         file.load();
+        // Every recorded line carries when and where: "[YYYY-MM-DD HH:MM @place]".
+        // The memory tool adds it automatically; older bare lines keep none.
+        std::string meta;
+        {
+            const std::time_t now = std::time(nullptr);
+            std::tm local{};
+            localtime_r(&now, &local);
+            char when[32];
+            std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
+            std::string place = "unknown";
+            if (os_ != nullptr) {
+                const LocationReading reading = os_->location_reading();
+                if (!reading.place.empty()) place = reading.place;
+            }
+            meta = std::string("[") + when + " @" + place + "]";
+        }
         const auto summary = [&file]() {
             std::string text = std::to_string(file.core().size()) + " core, " +
                                std::to_string(file.notes().size()) + " notes, " +
@@ -602,7 +743,7 @@ std::string HostToolExecutor::run(const ToolRequest& request) const {
                 return "usage: memory write <text>";
             }
             bool duplicate = false, overflowed = false;
-            if (!file.add(text, duplicate, overflowed)) {
+            if (!file.add(text, duplicate, overflowed, meta)) {
                 return duplicate ? "already in memory.md"
                                  : "invalid memory text (empty or longer than 160 bytes)";
             }
@@ -613,7 +754,7 @@ std::string HostToolExecutor::run(const ToolRequest& request) const {
         }
         if (arg.rfind("pin ", 0) == 0) {
             const std::string text = trim(arg.substr(4));
-            if (!file.pin(text) || !file.save()) {
+            if (!file.pin(text, meta) || !file.save()) {
                 return "usage: memory pin <text> (non-empty, <= 160 bytes)";
             }
             return "pinned to core; " + summary();

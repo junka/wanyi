@@ -243,6 +243,7 @@ if(AGENT_BUILD_LINUX_DEMO)
         platform/host/plugin.cpp
         platform/host/guard.cpp
         platform/host/hooks.cpp
+        platform/host/os_primitives.cpp
     )
     set(WANYI_HOST_WIDE_INCLUDES
         include platform/linux platform/prompt platform/claude platform/openai platform/host

@@ -136,6 +136,13 @@ ToolVerdict HostToolPolicy::check(const ToolRequest& request, ToolOrigin origin)
             case CommandRisk::deny: return ToolVerdict::deny;
         }
     }
+    // OS primitives that change the desktop ask first (locking/suspending a
+    // session, changing system volume or brightness, driving pointer and
+    // keyboard); read-only OS lookups, screenshots and opening a URL run
+    // without asking.
+    if (request.name.equals(kSystemActionTool) || request.name.equals(kDesktopControlTool)) {
+        return ToolVerdict::ask;
+    }
     if (c->bucket == CapabilityBucket::confirm || c->effect == CapabilityEffect::outward) {
         // Plugins declared confirm/outward still ask.
         return ToolVerdict::ask;
