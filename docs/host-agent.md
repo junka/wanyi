@@ -56,26 +56,33 @@
 
 ## 2b. 工作区记忆 memory.md
 
-`<workspace>/memory.md` 是用户可读可编辑的长期记忆文件，分三层：
+`<workspace>/memory.md` 模拟人类记忆：按**时间/使用度分层**，按**主题分类**，并保留所有历史版本。
 
 ```markdown
-## Core
-- 用户偏好：回答可以详细一些
-## Notes
-- 用户住在上海
-## Archive
-- 旧偏好：简洁回答
+## Core        ← 固定常驻（memory pin）
+## Insights    ← 反思/整合出的理解（memory insight）
+## Notes       ← 活跃事实，带分类（软上限 60）
+## Warm        ← 半活跃记忆池（折叠而来，软上限 120）
+## Archive     ← 冷历史（溢出 / supersede，上限 200）
+## Categories  ← 声明的分类体系（大类 / 小类）
 ```
 
-- **Core**：常驻、每条每轮都召回（`memory pin <text>` 放进来，或把 Notes 里的条目提升）。
-- **Notes**：普通长期事实（`memory write <text>` 追加）。最多 20 条；再来新条目时自动把**最旧的 Notes 移到 Archive**（不会丢，工具结果会说明“oldest note moved to archive”）。
-- **Archive**：溢出或主动归档的条目（`memory move <text>`），最多 200 条，超出丢最旧的；**不进每轮上下文**，只能通过 `memory search <查询>` 或 `memory read archive` 找到。
-- 每轮召回的是 Core + Notes 的 `- 事实` 行，受 `MemoryText` 511 字节容量限制；放不下按 UTF-8 截断并置 `truncated`。Archive 不参与召回。
-- 重复条目（精确同文）会拒绝；单条超过 160 字节拒绝。
+行格式：`[YYYY-MM-DD HH:MM @place] {大类/小类} 事实 [used N last 日期] [superseded 日期]`，时间地点前缀和 `{分类}` 由工具写入。
 
-**更新策略由 agent 负责**：系统提示末尾的 Memory policy 要求它在用户说出长期偏好/事实/约束或更正、撤回时，同一轮内主动更新 `memory.md`（写入、替换、pin、move、delete），不用用户再说“记一下”；不记临时任务细节。
+**分层与折叠**
+- Notes 超过软上限 60 时，**最久未用**（同日期取最旧）的条目折叠进 Warm；Warm 超过 120 同理移入 Archive。
+- `memory fold`（每轮记忆工具调用前自动执行）：Notes 中超过 14 天未使用的条目折叠进 Warm。
+- 分类体系由 **agent 运行时自建**：写 `memory write 学习/数学/代数::二次方程有求根公式` 自动登记各级（支持最多 4 层，每级 ≤24 字节，最多 64 个节点）；`memory classify <事实> => <分类>` 给已有条目重新归类（不改事实文本和时间标签），`memory rename-category <旧> => <新>` 重命名节点及其下所有条目，`memory category` 看分类树（各节点活跃条目数），`memory category <前缀>` 列出该分类下的条目。
 
-代码在 `platform/host/memory_file.{hpp,cpp}`：`MemoryFile` 管文件格式与分层/限额/搜索，`MemoryFileStore` 是只读召回装饰器（拼上 Core+Notes，去重，不隐式改文件）。
+**有限 context 如何拿到记忆**
+- 每轮自动召回只有 Core + Insights + Notes，且受 `MemoryText` 预算限制（宽文本运行时 4095 字节）：Notes 按分类分组、组内最新优先填满预算，放不下的留在文件里并置 `truncated`。
+- 需要更多时由模型主动取：`memory remember <query>`（跨所有层级搜索，命中标 `used+1`，Warm/Archive 命中**提升回 Notes**）、`memory history <query>`（看某主题全部版本，从旧到新）、`memory category <前缀>`、`memory search <query>`。这样记忆本身可以很大，膨胀的是文件不是上下文。
+- `memory read [warm|archive]` 查看指定层；`read` 默认列出 Core/Insights/Notes 与分类。
+
+**不可变历史与正确性反复**
+- 条目永不改写/删除：更正用 `memory supersede <old>`（旧行保留 + `[superseded 时间]` 移入 Archive），新说法 `write` 成新条目；`replace <old> => <new>` 是简写。新旧可能都对、也可能都错或条件相关，全部保留，用 `history` 对比，稳定后 `memory insight <text>` 记到 Insights（最多 16，溢出落回 Notes）。`delete` 仅用于用户明确要求彻底删除。
+
+**更新策略由 agent 负责**：系统提示的 Memory policy 要求用分类写记忆（生活/吃喝、学习/数学、运动、游戏…），保持分类体系小而一致；回忆先 `remember`/`history`；地点稀疏记忆（换地方才记一条、移动中最多每 5 分钟）保持不变。
 
 ## 2c. 技能（skills/）
 
@@ -209,9 +216,20 @@
 - **移动中**：蜂窝/移动网络接口在线时视为移动，最多每 5 分钟写一条 `移动中：...`，不按每轮记。
 - 这是对“地点不频繁移动时稀疏记忆、换地方才记、移动中同步”的实现；模型也能自己用 `memory write` 记带地点的事实，工具会自动加同样的前缀。
 
+## 2k. 空闲整理（睡眠式 consolidation）
+
+两类整理分别由 core 的现成机制和本机的休眠整理器承担：
+
+1. **上下文侧**（任务历史压缩，已在 core）：`SessionPolicy::compact_after_turns = 20` 每 N 轮主动压缩一次；token 预算高水位时触发 `IContextCompressor`（`BoundedExtractiveCompressor`），压缩前归档、压缩后复核 token，产出新的 `TaskSummary` 和精简后的 `Recent turns`。
+2. **长期记忆侧**（`platform/host/sleep_consolidator.*`，`MemorySleepCurator` 实现 core 的 `IMemoryCurator`）：
+   - 空闲 2 分钟自动触发（`ConsolidationPolicy.idle_delay_ms = 120000`，间隔 ≥10 分钟），也可 `/sleep` 手动执行。
+   - 一次整理：先把当前预算内的召回视图（Core + Insights + Notes）当作“整理前画像”；再把超过 14 天未用的 Notes 折叠进 Warm（`fold`）；合并同分类内近似重复的条目（大小写/空白/中英文标点/全角字符归一化后相同，保留最新一条活跃，其余追加 `[superseded consolidated]` 移入 Archive）；写回文件。
+   - 结果通过 `MemoryConsolidationResult` 返回，但故意 `changed = false`：`memory.md` 才是长期记忆的真源，不把扁平副本写回 SQLite。
+   - `/sleep` 输出 `sleep consolidation: folded N, merged M, profile XB`。
+
 ## 3. 交互
 
-直接输入文字；`/new <text>` 强制新任务，`/resume <id> <text>` 恢复暂停任务，`/tasks` 列出活跃/暂停任务，`/context` 查看当前活跃任务的上下文组成（预算、各记忆段字节数、固定容量、提示与工具数），`/cot` 打开/关闭 chain-of-thought 显示，`/quit` 退出。
+直接输入文字；`/new <text>` 强制新任务，`/resume <id> <text>` 恢复暂停任务，`/tasks` 列出活跃/暂停任务，`/context` 查看当前活跃任务的上下文组成（预算、各记忆段字节数、固定容量、提示与工具数），`/cot` 打开/关闭 chain-of-thought 显示，`/sleep` 立即执行一次记忆整理，`/quit` 退出。
 
 终端输出是纯文本、不做 TUI（最终由 GUI 承载），格式：
 

@@ -27,6 +27,7 @@
 #include "memory_file.hpp"
 #include "plugin.hpp"
 #include "skill.hpp"
+#include "sleep_consolidator.hpp"
 #include "linux_adapters.hpp"
 #if defined(AGENT_HAVE_CLAUDE)
 #include "claude_inference.hpp"
@@ -525,17 +526,36 @@ int main(int argc, char** argv) {
         config.effort = "medium";
         std::string boundaries = prompt::boundary_prompt(combined.set());
         boundaries +=
-            "\nMemory policy: you maintain the workspace memory.md yourself. It has Core (always-relevant, "
-            "pinned), Notes (durable facts; at most 20, oldest overflow into Archive) and Archive (searchable "
-            "with memory search). When the user states a durable preference, personal fact or standing "
-            "constraint, or corrects or withdraws one, update memory.md in that same turn without being asked: "
-            "write new facts (memory write), replace outdated ones (memory replace <old> => <new>), pin unless-"
-            "always-relevant ones (memory pin <text>), move unimportant ones to archive (memory move <text>), "
-            "delete ones no longer true (memory delete <text>). Keep entries short, one fact per line; do not "
-            "record transient task details. Memory entries carry a timestamp and location tag, added "
-            "automatically by the memory tool: '[YYYY-MM-DD HH:MM @place]'. When the user changes place "
-            "(a new wifi/network or city), record a sparse location note once, not on every turn; while "
-            "moving, location notes may be updated more often as the place changes.";
+            "\nMemory policy: memory.md tiers mirror memory use: Core (pinned, always recalled), Insights "
+            "(consolidated understanding), Notes (active facts; soft cap 60, least-recently-used overflow "
+            "to Warm), Warm (semi-active; folded after unused for weeks) and Archive (cold history; "
+            "search only). Organize facts by category so the memory stays navigable without growing the "
+            "context. You decide the taxonomy at runtime and may make it as fine-grained as useful: "
+            "write with `memory write 大类/小类/...::<fact>` (e.g. 学习/数学/代数::..., "
+            "生活/吃喝/中餐::..., 运动/球类/羽毛球::...), use `memory classify <fact> => <category>` "
+            "to file or re-file an existing entry, `memory rename-category <old> => <new>` to tidy "
+            "the tree, and `memory category [prefix]` (or `memory category tree`) to review the "
+            "taxonomy with counts. Keep top-level names stable and reuse existing nodes before "
+            "inventing new ones; names <= 24 bytes per level, <= 4 levels. Only Core, Insights and as "
+            "many Notes as fit the per-turn budget enter the context automatically; everything else "
+            "is reached through remember/history/category/search. "
+            "Entries are immutable: never "
+            "rewrite or delete a fact. Facts can be wrong or only true under some conditions, so history "
+            "must survive revision: to correct or withdraw, mark the old entry superseded (memory "
+            "supersede <old>, or memory replace <old> => <new> which supersedes it and writes the new "
+            "statement as a fresh entry with its own timestamp) - the old line keeps its text and gets a "
+            "[superseded time] tag in Archive. A correction may itself be wrong or condition-dependent: "
+            "do not treat the newest line as final. When you recall, use memory remember <query> (searches "
+            "all tiers, marks hits used, brings Warm/Archive hits back to Notes); when a topic recurs or "
+            "two entries disagree, use memory history <query> to see every version oldest first, compare "
+            "them, and if a stable understanding emerges record it with memory insight <text> (always "
+            "recalled). When the user states a durable preference, fact or constraint, update memory.md "
+            "in that same turn without being asked: write new facts (memory write), pin always-relevant "
+            "ones (memory pin <text>), move unimportant ones to archive (memory move <text>). Keep entries "
+            "short, one fact per line; do not record transient task details. Entries carry a timestamp and "
+            "location tag added automatically by the memory tool: '[YYYY-MM-DD HH:MM @place]'. When the "
+            "user changes place (a new wifi/network or city), record a sparse location note once, not on "
+            "every turn; while moving, location notes may be updated more often as the place changes.";
         // Environment block: the few facts that change between runs (the
         // prompt itself stays stable for caching; only this tail varies).
         std::string environment;
@@ -630,9 +650,23 @@ int main(int argc, char** argv) {
     ContextBudget budget;
     budget.max_tokens = 2048;
 
+    // Sleep-time consolidation: when the agent has been idle for 2 minutes,
+    // the core's IMemoryCurator hook runs the memory pass (fold idle notes
+    // into Warm, merge near-duplicates, rebuild the bounded profile); the
+    // core also compacts the task context between turns via SessionPolicy and
+    // the token-budget compressor.
+    const std::string memory_path = (workspace_path / host::kMemoryFileName).string();
+    host::MemorySleepCurator sleep_curator(memory_path);
+    constexpr std::uint32_t kSleepIdleMs = 120000;
+    constexpr std::uint32_t kSleepMinIntervalMs = 600000;
+    ConsolidationPolicy consolidation;
+    consolidation.idle_delay_ms = kSleepIdleMs;
+    consolidation.min_interval_ms = kSleepMinIntervalMs;
+    consolidation.target_bytes = static_cast<std::uint32_t>(MemoryText{}.capacity());
+
     AgentCore core(events, *snapshots, *router, *memory, tokens, &compressor, rules, output,
                    inference, &network, &tools, budget, AgentTimeouts{wait_timeout_ms, 300000},
-                   limits, &policy, nullptr, nullptr, nullptr, ConsolidationPolicy{}, session);
+                   limits, &policy, nullptr, nullptr, &sleep_curator, consolidation, session);
     HostTracer tracer(terminal, options.trace, hooks);
     core.set_tracer(&tracer);
 #if defined(AGENT_HAVE_CLAUDE) && defined(AGENT_HAVE_HTTP)
@@ -656,7 +690,7 @@ int main(int argc, char** argv) {
     std::cout << "Host agent (" << model_description << "), workspace "
               << workspace_path.string() << ", skills " << skills.skills().size()
               << ", plugins " << plugins.plugins().size() << "\n"
-              << "Commands: /new <text>, /resume <id> <text>, /tasks, /context, /cot, /quit\n";
+              << "Commands: /new <text>, /resume <id> <text>, /tasks, /context, /cot, /sleep, /quit\n";
 
     const auto start = std::chrono::steady_clock::now();
     const auto now_ms = [&start] {
@@ -669,7 +703,6 @@ int main(int argc, char** argv) {
     // (wifi/network change) rather than on every turn; while moving (cellular
     // link up), update the note at most every kMovingNoteMs. Notes go through
     // the same memory.md tiers with the automatic time/place metadata.
-    const std::string memory_path = (workspace_path / host::kMemoryFileName).string();
     std::string last_place;
     std::chrono::steady_clock::time_point last_move_note{};
     bool has_move_note = false;
@@ -820,6 +853,12 @@ int main(int argc, char** argv) {
             }
             continue;
         }
+        if (line == "/sleep") {
+            // Manual sleep-time consolidation, same pass as the idle hook.
+            sleep_curator.consolidate_now();
+            std::cout << "sleep consolidation: " << sleep_curator.last_report() << "\n";
+            continue;
+        }
         if (line == "/tasks") {
             if (core.tasks().has_active_task()) {
                 const TaskSnapshot& t = core.tasks().active_task();
@@ -872,6 +911,10 @@ int main(int argc, char** argv) {
             continue;
         }
         for (;;) {
+            core.set_wall_clock_ms(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count()));
             const TickResult result = core.tick(now_ms());
             if (result == TickResult::idle) break;
             if (core.pending_approval() != nullptr) {

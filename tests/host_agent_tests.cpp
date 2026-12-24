@@ -282,17 +282,25 @@ bool test_memory_file() {
     t = expect(run_tool(tools, kMemoryTool, "write 常用编辑器是 neovim").find("already") !=
                    std::string::npos,
                "memory write refuses an exact duplicate") && t;
-    t = expect(run_tool(tools, kMemoryTool, "replace neovim => Helix").find("replaced") !=
+    // Entries are immutable: replace supersedes the old line (text kept,
+    // tagged, archived) and writes the new statement as a fresh entry.
+    t = expect(run_tool(tools, kMemoryTool, "replace neovim => Helix").find("superseded") !=
                    std::string::npos &&
                    run_tool(tools, kMemoryTool, "read").find("Helix") != std::string::npos &&
                    run_tool(tools, kMemoryTool, "read").find("neovim") == std::string::npos,
-               "memory replace rewrites the matching line in place") && t;
-    t = expect(run_tool(tools, kMemoryTool, "delete Helix").find("deleted") != std::string::npos &&
-                   run_tool(tools, kMemoryTool, "read").find("Helix") == std::string::npos,
-               "memory delete drops the matching line") && t;
-    t = expect(run_tool(tools, kMemoryTool, "delete 不存在的事实").find("no matching") !=
+               "memory replace supersedes the old line and writes the new entry") && t;
+    const std::string archive_after_replace = run_tool(tools, kMemoryTool, "read archive");
+    t = expect(archive_after_replace.find("neovim") != std::string::npos &&
+                   archive_after_replace.find("superseded") != std::string::npos,
+               "the old entry is kept in the archive with a superseded tag") && t;
+    t = expect(run_tool(tools, kMemoryTool, "supersede Helix").find("superseded") !=
+                   std::string::npos &&
+                   run_tool(tools, kMemoryTool, "read").find("Helix") == std::string::npos &&
+                   run_tool(tools, kMemoryTool, "read archive").find("Helix") != std::string::npos,
+               "memory supersede retires an entry without rewriting it") && t;
+    t = expect(run_tool(tools, kMemoryTool, "supersede 不存在的事实").find("no matching") !=
                    std::string::npos,
-               "memory delete reports a missing line") && t;
+               "memory supersede reports a missing entry") && t;
     // Tiering: pin moves a note to Core, move archives it, search finds all.
     t = expect(run_tool(tools, kMemoryTool, "write 生日是5月1日").find("appended") !=
                    std::string::npos &&
@@ -311,23 +319,40 @@ bool test_memory_file() {
     t = expect(run_tool(tools, kMemoryTool, "search 简洁").find("archive: 用户偏好：简洁回答") !=
                    std::string::npos,
                "memory search finds archived lines") && t;
-    // Overflow: the 21st note pushes the oldest into the archive.
-    for (int i = 0; i < 20; ++i) {
-        run_tool(tools, kMemoryTool, ("write 普通事实" + std::to_string(i)).c_str());
+    // Soft cap: Notes ~ kMemoryMaxNotes (60); overflow folds the least-used
+    // note into Warm, and categories keep a large memory navigable.
+    const std::size_t cap = kMemoryMaxNotes;
+    for (std::size_t i = 0; i < cap; ++i) {
+        run_tool(tools, kMemoryTool,
+                 ("write 学习/数学::普通事实" + std::to_string(i)).c_str());
     }
-    const std::string overflow = run_tool(tools, kMemoryTool, "write 第21条事实");
-    const std::string read_after = run_tool(tools, kMemoryTool, "read");
-    // The 160-byte result cap hides deeper archive lines from `read archive`;
-    // `search` gives the exact hit.
+    const std::string overflow = run_tool(tools, kMemoryTool, "write 学习/数学::溢出事实");
     const std::string search_hit = run_tool(tools, kMemoryTool, "search 普通事实0");
     const std::string read_first = run_tool(tools, kMemoryTool, "read");
-    // Lines now carry "[time @place] " metadata; search matches the fact text.
-    t = expect(overflow.find("moved to archive") != std::string::npos &&
+    t = expect(overflow.find("moved to warm") != std::string::npos &&
                    read_first.find("普通事实0") == std::string::npos &&
-                   search_hit.find("archive: [") != std::string::npos &&
+                   search_hit.find("warm: [") != std::string::npos &&
                    search_hit.find("普通事实0") != std::string::npos,
-               "notes overflow moves the oldest note to the archive") && t;
-    (void)read_after;
+               "notes overflow moves the least-used note into the warm pool") && t;
+    // Categories: listing by prefix shows the sub-category entries; a new
+    // category/line write registers the taxonomy.
+    const std::string cats = run_tool(tools, kMemoryTool, "category");
+    const std::string math = run_tool(tools, kMemoryTool, "category 学习/数学");
+    t = expect(cats.find("学习/数学") != std::string::npos &&
+                   cats.find("学习/数学, 学习/数学") == std::string::npos &&
+                   math.find("notes [学习/数学]") != std::string::npos &&
+                   math.find("普通事实") != std::string::npos,
+               "categories group entries and can be listed by prefix") && t;
+    // Per-turn recall is bounded: with 60 notes the recall text is truncated
+    // (Notes beyond the budget stay reachable by remember/search).
+    {
+        MemoryFile mem(path.string());
+        mem.load();
+        bool truncated = false;
+        const std::string view = mem.recall_text(300, truncated);
+        t = expect(truncated && view.size() <= 300,
+                   "recall_text is bounded by capacity with notes left over") && t;
+    }
     ok = ok && t;
     // Every new line carries "[YYYY-MM-DD HH:MM @place]"; the fact text is
     // still what search, dedupe and recall compare.
@@ -343,6 +368,60 @@ bool test_memory_file() {
                         "memory lines carry time and place metadata") && ok;
         }
         ok = expect(lines > 0, "metadata lines were written") && ok;
+    }
+    // Remembering: a warm/archive hit is recalled, marked used, and promoted
+    // back to Notes; history lists every version oldest first; insight records
+    // a consolidated understanding. Uses its own file so the 60 notes above
+    // do not interfere with the idle-age calculations.
+    {
+        const fs::path mem_path = root / "memory2.md";
+        MemoryFile mem(mem_path.string());
+        mem.load();
+        // Move the pinned core fact into archive history first so it can be
+        // remembered back, and record a conflicting revision.
+        bool dup = false, over = false;
+        mem.add("用户喜欢喝绿茶", dup, over, "[2026-01-01 09:00 @wifi:OLD]");
+        mem.save();
+        // Time passes: the note is idle more than kMemoryFoldIdleDays.
+        MemoryFile aged(mem_path.string());
+        aged.load();
+        const std::size_t folded = aged.fold("2026-03-01", kMemoryFoldIdleDays);
+        aged.save();
+        ok = expect(folded >= 1, "fold moves idle notes into the warm pool") && ok;
+        MemoryFile recalled(mem_path.string());
+        recalled.load();
+        const std::vector<std::string> hit =
+            recalled.recall_query("绿茶", 4, "2026-03-01");
+        recalled.save();
+        ok = expect(!hit.empty() &&
+                        hit[0].find("warm (remembered)") != std::string::npos,
+                    "remembering a warm fact promotes it back to notes") && ok;
+        MemoryFile after(mem_path.string());
+        after.load();
+        bool in_notes = false;
+        for (const std::string& line : after.notes()) {
+            if (line.find("用户喜欢喝绿茶") != std::string::npos) in_notes = true;
+        }
+        ok = expect(in_notes, "the remembered fact is active again") && ok;
+        // Conflict history: both versions visible, oldest first.
+        bool dup2 = false, over2 = false;
+        after.add("用户最近改喝红茶", dup2, over2, "[2026-03-02 09:00 @wifi:OLD]");
+        after.supersede("用户喜欢喝绿茶", "2026-03-02 09:00");
+        after.save();
+        MemoryFile diff(mem_path.string());
+        diff.load();
+        const std::vector<std::string> versions = diff.history("喝", 8);
+        ok = expect(versions.size() >= 2 &&
+                        versions.front().find("绿茶") != std::string::npos &&
+                        versions.back().find("红茶") != std::string::npos,
+                    "history shows every version of a topic, oldest first") && ok;
+        // Insight: a consolidated understanding, always recalled.
+        bool dup3 = false, over3 = false;
+        ok = expect(diff.insight("用户的饮品偏好会随季节在茶之间切换，问之前先查历史", "",
+                                 dup3, over3) &&
+                        !diff.insights().empty(),
+                    "insight records a consolidated understanding") && ok;
+        diff.save();
     }
     // Core and Notes are recalled; Archive is not (it is search-only).
     facts.clear();

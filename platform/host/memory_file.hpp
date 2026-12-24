@@ -1,35 +1,49 @@
 #pragma once
 
 // Workspace memory.md: a plain-text, agent-maintained long-term memory beside
-// the workspace, with a bounded size and a two-tier layout.
+// the workspace, modeled on human memory: tiers by recency/use, categories by
+// topic, and history for every revision.
 //
-//   ## Core          pinned facts the user must always be reminded of
-//   ## Notes         regular durable facts
-//   ## Archive       older/less-important facts moved here when Notes overflows
+// File layout (markdown):
 //
-// The file format keeps the first two sections inside small per-turn recall
-// (MemoryText capacity, 511 bytes): core + notes are recalled in full; archive
-// lines are only brought in when a MAXLINES/BUDGET asks, through the memory
-// tool's `search`. The `move <note> => <archive>` operation (or automatic
-// overflow) moves the oldest note into Archive, so the active section stays
-// small while nothing is lost.
+//   ## Core                     pinned facts, always in context
+//   ## Insights                 consolidated understanding, always in context
+//   ## Notes                    hot facts, newest first, per category
+//   ## Warm                     semi-active facts, per category
+//   ## Archive                  cold history (overflow / superseded), search only
+//   ## Categories               declared taxonomy: "top / sub"
+//
+// A line is immutable content plus tags:
+//   [YYYY-MM-DD HH:MM @place] {cat} fact [used N last YYYY-MM-DD]
+//                             [superseded YYYY-MM-DD HH:MM]
+// `cat` is "top" or "top/sub" (e.g. 学习/数学). There is no fixed per-category
+// cap: the taxonomy keeps a large memory navigable, while context stays
+// bounded. What enters each turn's context is decided by a fixed budget:
+//   - Core and Insights are always recalled (unless they alone overflow);
+//   - Notes are recalled category by category (alphabetically), newest first,
+//     until the budget is full; Notes outside the budget stay in the file and
+//     are reached on demand through `remember` / `history` / `search`.
 //
 // Rules:
-//   - at most kMaxLines notes in the active section (default 20); when a
-//     write would exceed it the oldest note is moved to Archive (an agent/
-//     user alert is returned in the tool result);
-//   - at most kMaxArchiveLines archive lines (default 200); the oldest are
-//     dropped when exceeded;
-//   - duplicate notes (exact line match) are rejected;
-//   - a normal durable fact is a note; the agent may pin it to Core with
-//     `memory pin <text>` when the user says it is always relevant, and
-//     `memory move <text>` archives it.
+//   - `add(text, category, meta)` appends to Notes; exact duplicates of an
+//     active fact (same text) are rejected regardless of category;
+//   - Notes overflow: a faction (least recently used, then oldest) moves to
+//     Warm when Notes exceeds kMemoryMaxNotes (a soft cap, 60); Warm overflow
+//     moves the least recently used to Archive (cap 200);
+//   - `fold(today, idle_days)` moves Notes not used for more than idle_days
+//     into Warm;
+//   - `remember(query, today)` searches every tier, marks hits used, promotes
+//     Warm/Archive hits back to Notes, and returns each hit's tier;
+//   - `history(query)` lists every matching entry in every tier oldest first
+//     with its tags, for comparing contradictory versions over time;
+//   - `insight(text)` records a consolidated understanding (always recalled);
+//   - `supersede(match, at)` never rewrites content: tags the entry
+//     "[superseded at]" and moves it to Archive.
 //
 // Everything is bounded and synchronous; the file is human-readable markdown.
 
 #include "agent/platform.hpp"
 
-#include <array>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -37,9 +51,20 @@
 namespace agent::host {
 
 constexpr const char* kMemoryFileName = "memory.md";
-constexpr std::size_t kMemoryMaxNotes = 20;
+// Soft caps for the non-pinned tiers; categories carry the real scale.
+constexpr std::size_t kMemoryMaxNotes = 60;
+constexpr std::size_t kMemoryMaxWarm = 120;
+constexpr std::size_t kMemoryMaxInsights = 16;
 constexpr std::size_t kMemoryMaxArchive = 200;
 constexpr std::size_t kMemoryMaxLineBytes = 160;
+constexpr std::size_t kMemoryFoldIdleDays = 14;
+// Categories: a tiny self-managed taxonomy (arbitrary depth up to
+// kMemoryMaxCategoryDepth levels, e.g. 学习/数学/代数). The model creates and
+// extends it at runtime while writing or reclassifying; the taxonomy list is
+// kept in the file so classification survives restarts.
+constexpr std::size_t kMemoryMaxCategories = 64;
+constexpr std::size_t kMemoryMaxCategoryBytes = 24;
+constexpr std::size_t kMemoryMaxCategoryDepth = 4;
 
 class MemoryFile final {
 public:
@@ -47,63 +72,113 @@ public:
 
     const std::string& path() const noexcept { return path_; }
 
-    // Parses the file into sections (missing file is empty).
+    // Parses the file into sections and the category list (missing file is
+    // empty; a legacy file without categories gets none until written).
     void load();
     bool save() const;
 
     const std::vector<std::string>& core() const noexcept { return core_; }
+    const std::vector<std::string>& insights() const noexcept { return insights_; }
     const std::vector<std::string>& notes() const noexcept { return notes_; }
+    const std::vector<std::string>& warm() const noexcept { return warm_; }
     const std::vector<std::string>& archive() const noexcept { return archive_; }
+    const std::vector<std::string>& categories() const noexcept { return categories_; }
 
-    // Appends to Notes. False when text is empty, too long or a duplicate.
-    // `meta` (e.g. "[2026-12-24 15:30 @wifi:GWM-TECH]") is prepended inside
-    // the line; duplicates compare the fact text without the metadata.
+    // Appends to Notes under `category` ("top" or "top/sub"; empty means
+    // "未分类"). False when text is empty, too long or a duplicate of an
+    // active fact. The category is added to the taxonomy when new.
     bool add(const std::string& text, bool& duplicate, bool& overflowed,
-             const std::string& meta = {});
+             const std::string& meta = {}, const std::string& category = {});
+    // Records a consolidated understanding in Insights (deduped).
+    bool insight(const std::string& text, const std::string& meta, bool& duplicate,
+                 bool& overflowed);
     // Adds to Core (front) if not already there; optional metadata is kept
     // when the line is created.
     bool pin(const std::string& text, const std::string& meta = {});
-    // Removes the first line containing `match` from Notes (or Core, when
-    // allow_core) and returns its text; empty if not found.
+    // Removes the first active line containing `match` from Notes (or Core,
+    // when allow_core) and returns its text; empty if not found. Hard delete:
+    // only for explicit user requests.
     std::string remove(const std::string& match, bool allow_core);
-    // Replaces the first line containing `match` in place; keeps the line's
-    // metadata unless a new `meta` is given. False on no match.
-    bool replace(const std::string& match, const std::string& replacement,
-                 const std::string& meta = {});
-    // Replaces the fact text of the first line whose fact equals `exact`,
-    // keeping its metadata; false when no line has that exact fact.
-    bool update_fact(const std::string& exact, const std::string& replacement,
-                     const std::string& meta = {});
-    // Moves a matching note (or core line) into Archive, preserving the text.
+    // Marks the first active line (Core/Insights/Notes/Warm) containing
+    // `match` as superseded at `at`: the content is untouched, a
+    // " [superseded <at>]" tag is appended, and the entry moves to Archive.
+    bool supersede(const std::string& match, const std::string& at,
+                   std::string* retired = nullptr);
+    // True when the stored line carries the superseded tag.
+    static bool is_superseded(const std::string& line) noexcept;
+    // Moves a matching active note (or core line) into Archive, preserving
+    // the text (tier change only).
     bool move_to_archive(const std::string& match, bool& found);
-    // Removes a matching line from Archive.
-    bool delete_from_archive(const std::string& match);
-    // Case-insensitive substring search over all sections. Each hit is
-    // rendered "<section>: <text>"; at most `limit` hits.
+    // Moves Notes not used for more than `idle_days` (by `today`, YYYY-MM-DD)
+    // into Warm. Returns how many moved.
+    std::size_t fold(const std::string& today, std::size_t idle_days);
+    // Remembering: searches every tier (case-insensitive substring), marks
+    // hits used, and promotes Warm/Archive hits back to Notes. Each result is
+    // "<tier>: <line>"; at most `limit`.
+    std::vector<std::string> recall_query(const std::string& query, std::size_t limit,
+                                          const std::string& today);
+    // Search only (no promotion, usage untouched), all tiers.
     std::vector<std::string> search(const std::string& query, std::size_t limit) const;
+    // History/diff view for a topic: every matching entry in every tier,
+    // oldest first, labelled with tier and tags (created/used/superseded).
+    std::vector<std::string> history(const std::string& query, std::size_t limit) const;
+    // Listing by category: every active line (Core/Notes/Warm) whose category
+    // starts with `prefix` (empty = all), grouped by category, newest first.
+    std::vector<std::string> list_category(const std::string& prefix) const;
+    // Declares a category (and its ancestors) at runtime without writing a
+    // fact. False when the name is empty, too long or too deep.
+    bool declare_category(const std::string& category);
+    // Runtime (re)classification: moves the first active entry matching
+    // `match` to `category` (the fact text and its creation metadata are
+    // untouched; only the {cat} block changes). Declares the category.
+    bool classify(const std::string& match, const std::string& category);
+    // Renames a category (and every entry under it); sub-categories follow.
+    // Refreshes the taxonomy. Returns how many active entries moved.
+    std::size_t rename_category(const std::string& from, const std::string& to);
+    // The taxonomy as a tree: "生活", "  生活/吃喝  [2]", ... with the active
+    // entry count under each node.
+    std::vector<std::string> category_tree() const;
+    // Sleep-time consolidation (idle): merges near-duplicate active entries
+    // in the same category (normalized text: case/space/punctuation-insensitive),
+    // keeping the most recently created/last-used one active and superseding
+    // the others (their text stays in Archive). Returns how many retired.
+    std::size_t consolidate_duplicates();
 
-    // The always-recalled view: Core then Notes, "- fact" lines, bounded to
-    // `capacity` bytes (UTF-8 safe); sets truncated when something did not fit.
+    // The per-turn bounded view: Core (all, until budget), Insights (all,
+    // until budget), then Notes grouped by category, newest first per
+    // category, until `capacity` bytes. Sets truncated when some Notes did
+    // not fit (they remain reachable by remember/search).
     std::string recall_text(std::size_t capacity, bool& truncated) const;
 
-    // Splits "[meta] fact" into (meta, fact); lines without metadata have an
-    // empty meta.
+    // The category prefix of a line ("top" or "top/sub", empty when absent).
+    static std::string category_of(const std::string& line);
+    // Fact text without the "[meta]" prefix, "{cat}" prefix or trailing tags.
+    static std::string fact_of(const std::string& line);
+    // Splits "[meta] {cat} fact [tags]" into (meta, fact); lines without
+    // metadata have an empty meta. Trailing tags are dropped from fact.
     static void split_meta(const std::string& line, std::string& meta, std::string& fact);
+    // The creation date from the meta block (YYYY-MM-DD), or empty.
+    static std::string created_date(const std::string& line);
 
 private:
     std::string path_;
     std::vector<std::string> core_;
+    std::vector<std::string> insights_;
     std::vector<std::string> notes_;
+    std::vector<std::string> warm_;
     std::vector<std::string> archive_;
+    std::vector<std::string> categories_;
 
     void enforce_limits();
+    void remember_category(const std::string& category);
+    static void bump_used(std::string& line, const std::string& today);
     static std::string trim(std::string text);
 };
 
-// Recall-only ITaskMemory decorator: appends memory.md's Core + Notes view
-// (bounded to MemoryText's remaining capacity) to the inner store's
-// cross-session facts, so the file is part of every turn's "About the user"
-// context. It never edits the file; the agent's `memory` tool does.
+// Recall-only ITaskMemory decorator: appends memory.md's bounded recall view
+// to the inner store's cross-session facts, so the file is part of every
+// turn's "About the user" context. It never edits the file; the agent's
+// `memory` tool does.
 class MemoryFileStore final : public ITaskMemory {
 public:
     MemoryFileStore(ITaskMemory* inner, std::string path) noexcept

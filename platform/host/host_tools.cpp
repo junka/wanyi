@@ -693,25 +693,34 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
         file.load();
         // Every recorded line carries when and where: "[YYYY-MM-DD HH:MM @place]".
         // The memory tool adds it automatically; older bare lines keep none.
-        std::string meta;
-        {
-            const std::time_t now = std::time(nullptr);
-            std::tm local{};
-            localtime_r(&now, &local);
-            char when[32];
-            std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
-            std::string place = "unknown";
-            if (os_ != nullptr) {
-                const LocationReading reading = os_->location_reading();
-                if (!reading.place.empty()) place = reading.place;
-            }
-            meta = std::string("[") + when + " @" + place + "]";
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        char when[32];
+        std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
+        char today[16];
+        std::strftime(today, sizeof(today), "%Y-%m-%d", &local);
+        std::string place = "unknown";
+        if (os_ != nullptr) {
+            const LocationReading reading = os_->location_reading();
+            if (!reading.place.empty()) place = reading.place;
         }
+        const std::string meta = std::string("[") + when + " @" + place + "]";
+        const std::string at = when;
+        // Fold idle notes into the semi-active pool before answering, so the
+        // tiers match how long ago things were last used.
+        const std::size_t folded = file.fold(today, kMemoryFoldIdleDays);
+        if (folded > 0) (void)file.save();  // persist tier changes from folding
         const auto summary = [&file]() {
-            std::string text = std::to_string(file.core().size()) + " core, " +
-                               std::to_string(file.notes().size()) + " notes, " +
-                               std::to_string(file.archive().size()) + " archive";
-            return text;
+            std::string out = std::to_string(file.core().size()) + " core, " +
+                              std::to_string(file.insights().size()) + " insights, " +
+                              std::to_string(file.notes().size()) + " notes, " +
+                              std::to_string(file.warm().size()) + " warm, " +
+                              std::to_string(file.archive().size()) + " archive";
+            if (!file.categories().empty()) {
+                out += ", " + std::to_string(file.categories().size()) + " categories";
+            }
+            return out;
         };
         const auto joined = [](const std::vector<std::string>& lines) {
             std::string out;
@@ -722,35 +731,74 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
         };
         if (arg.empty() || arg == "read" || arg.rfind("read ", 0) == 0) {
             const bool want_archive = arg.find("archive") != std::string::npos;
-            if (file.core().empty() && file.notes().empty() && file.archive().empty()) {
-                return "(memory.md is empty)";
-            }
+            const bool want_warm = arg.find("warm") != std::string::npos;
             if (want_archive) {
                 if (file.archive().empty()) return "(archive is empty)";
                 return trim("## Archive\n" + joined(file.archive()));
             }
-            std::string out = "## Core\n" + joined(file.core()) + "\n## Notes\n" +
-                              joined(file.notes());
+            if (want_warm) {
+                if (file.warm().empty()) return "(warm pool is empty)";
+                return trim("## Warm\n" + joined(file.warm()));
+            }
+            if (file.core().empty() && file.insights().empty() && file.notes().empty() &&
+                file.warm().empty() && file.archive().empty()) {
+                return "(memory.md is empty)";
+            }
+            std::string out = "## Core\n" + joined(file.core()) + "\n## Insights\n" +
+                              joined(file.insights()) + "\n## Notes\n" + joined(file.notes());
+            if (!file.warm().empty()) {
+                out += "\n## Warm (" + std::to_string(file.warm().size()) +
+                       " semi-active; recalled by search/history)\n";
+            }
             if (!file.archive().empty()) {
-                out += "\n## Archive (search only): " +
-                       std::to_string(file.archive().size()) + " lines";
+                out += "\n## Archive (search only): " + std::to_string(file.archive().size()) +
+                       " lines";
+            }
+            if (!file.categories().empty()) {
+                std::string cats;
+                for (const std::string& c : file.categories()) {
+                    if (!cats.empty()) cats += ", ";
+                    cats += c;
+                }
+                out += "\n## Categories: " + cats;
             }
             return trim(out);
         }
         if (arg.rfind("write ", 0) == 0) {
-            const std::string text = trim(arg.substr(6));
+            // "memory write [category::]<text>"; category is "top" or "top/sub"
+            // (e.g. 学习/数学) and becomes part of the taxonomy.
+            const std::string raw = trim(arg.substr(6));
+            std::string category;
+            std::string text = raw;
+            const std::size_t sep = raw.find("::");
+            if (sep != std::string::npos) {
+                category = trim(raw.substr(0, sep));
+                text = trim(raw.substr(sep + 2));
+            }
             if (text.empty()) {
-                return "usage: memory write <text>";
+                return "usage: memory write [category::]<text> (e.g. 学习/数学::二次方程有求根公式)";
             }
             bool duplicate = false, overflowed = false;
-            if (!file.add(text, duplicate, overflowed, meta)) {
-                return duplicate ? "already in memory.md"
-                                 : "invalid memory text (empty or longer than 160 bytes)";
+            if (!file.add(text, duplicate, overflowed, meta, category)) {
+                return duplicate ? "already in memory.md (active; to change it use supersede, then write the new statement)"
+                                 : "invalid memory text (empty, longer than 160 bytes, or bad category)";
             }
             if (!file.save()) return "cannot write memory.md";
-            return std::string(overflowed ? "appended; oldest note moved to archive; "
+            return std::string(overflowed ? "appended; least-recently-used note moved to warm; "
                                           : "appended to memory.md; ") +
                    summary();
+        }
+        if (arg.rfind("insight ", 0) == 0) {
+            const std::string text = trim(arg.substr(8));
+            if (text.empty()) return "usage: memory insight <text>";
+            bool duplicate = false, overflowed = false;
+            if (!file.insight(text, meta, duplicate, overflowed)) {
+                return duplicate ? "already in insights"
+                                 : "invalid insight (empty or longer than 160 bytes)";
+            }
+            if (!file.save()) return "cannot write memory.md";
+            return std::string(overflowed ? "oldest insight moved to notes; " : "") +
+                   "insight recorded; " + summary();
         }
         if (arg.rfind("pin ", 0) == 0) {
             const std::string text = trim(arg.substr(4));
@@ -759,19 +807,43 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
             }
             return "pinned to core; " + summary();
         }
-        if (arg.rfind("replace ", 0) == 0) {
-            const std::string rest = trim(arg.substr(8));
-            const std::size_t arrow = rest.find("=>");
-            if (arrow == std::string::npos) {
-                return "usage: memory replace <old> => <new>";
+        if (arg.rfind("supersede ", 0) == 0 || arg.rfind("replace ", 0) == 0) {
+            // Entries are immutable history: "supersede <old>" marks the
+            // matching entry retired (content untouched, tagged and moved to
+            // Archive). "replace <old> => <new>" is a shorthand: supersede the
+            // old entry, then write the new statement as a fresh entry.
+            const bool replace = arg.rfind("replace ", 0) == 0;
+            const std::string rest = trim(arg.substr(replace ? 8 : 10));
+            std::string old_text = rest;
+            std::string new_text;
+            if (replace) {
+                const std::size_t arrow = rest.find("=>");
+                if (arrow == std::string::npos) {
+                    return "usage: memory replace <old> => <new>";
+                }
+                old_text = trim(rest.substr(0, arrow));
+                new_text = trim(rest.substr(arrow + 2));
+                if (old_text.empty() || new_text.empty()) {
+                    return "usage: memory replace <old> => <new>";
+                }
             }
-            const std::string old_text = trim(rest.substr(0, arrow));
-            const std::string new_text = trim(rest.substr(arrow + 2));
-            if (old_text.empty() || new_text.empty() ||
-                !file.replace(old_text, new_text) || !file.save()) {
-                return "no matching line in memory.md";
+            if (old_text.empty()) return "usage: memory supersede <old>";
+            std::string retired;
+            if (!file.supersede(old_text, at, &retired)) {
+                return "no matching active entry in memory.md";
             }
-            return "replaced in memory.md; " + summary();
+            std::string result = "superseded (kept in archive); ";
+            if (replace) {
+                bool duplicate = false, overflowed = false;
+                if (!file.add(new_text, duplicate, overflowed, meta)) {
+                    return duplicate ? "old entry superseded; new text already active"
+                                     : "old entry superseded; invalid new text";
+                }
+                result += std::string(overflowed ? "oldest note moved to warm; " : "") +
+                          "new entry written; ";
+            }
+            if (!file.save()) return "cannot write memory.md";
+            return result + summary();
         }
         if (arg.rfind("move ", 0) == 0) {
             const std::string needle = trim(arg.substr(5));
@@ -782,18 +854,98 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
             }
             return "moved to archive; " + summary();
         }
+        if (arg.rfind("remember ", 0) == 0) {
+            // Remembering: recall across tiers, mark hits used, and bring
+            // warm/archive hits back to Notes.
+            const std::string query = trim(arg.substr(9));
+            if (query.empty()) return "usage: memory remember <query>";
+            const std::vector<std::string> hits = file.recall_query(query, 8, today);
+            if (hits.empty()) return "nothing remembered for: " + query + "; " + summary();
+            if (!file.save()) return "cannot write memory.md";
+            std::string out;
+            for (const std::string& hit : hits) out += hit + "\n";
+            return trim(out);
+        }
+        if (arg.rfind("history ", 0) == 0) {
+            const std::vector<std::string> lines = file.history(arg.substr(8), 12);
+            if (lines.empty()) return "no history for: " + trim(arg.substr(8));
+            std::string out;
+            for (const std::string& line : lines) out += line + "\n";
+            return trim(out);
+        }
+        if (arg.rfind("fold", 0) == 0) {
+            if (!folded) return "nothing folded (no idle notes)";
+            if (!file.save()) return "cannot write memory.md";
+            return "folded " + std::to_string(folded) + " idle note(s) into warm; " + summary();
+        }
         if (arg.rfind("delete ", 0) == 0) {
+            // Hard delete: only for explicit user requests (prefer supersede).
             const std::string needle = trim(arg.substr(7));
             if (needle.empty()) {
                 return "usage: memory delete <text>";
             }
             const std::string active = file.remove(needle, true);
-            const bool archived = file.delete_from_archive(needle);
-            if (active.empty() && !archived) {
-                return "no matching line in memory.md";
+            if (active.empty()) {
+                return "no matching active entry in memory.md (use supersede to retire it)";
             }
             if (!file.save()) return "cannot write memory.md";
             return "deleted from memory.md; " + summary();
+        }
+        if (arg == "category" || arg.rfind("category ", 0) == 0) {
+            const std::string rest = arg.size() > 9 ? trim(arg.substr(9)) : std::string();
+            // "category" -> the taxonomy tree with active counts;
+            // "category <prefix>" -> entries under a category;
+            // "category <prefix> tree" -> tree; "category <prefix> <new>" is
+            // not used here (use "reclassify"/"rename").
+            if (rest.empty() || rest == "tree") {
+                const std::vector<std::string> tree = file.category_tree();
+                if (tree.empty()) return "(no categories yet; pass category::text or declare one)";
+                std::string out;
+                for (const std::string& line : tree) out += line + "\n";
+                return trim(out) + "; " + summary();
+            }
+            const std::vector<std::string> lines = file.list_category(rest);
+            if (lines.empty()) return "no active entries under " + rest + "; " + summary();
+            std::string out;
+            for (const std::string& line : lines) out += line + "\n";
+            return trim(out);
+        }
+        if (arg.rfind("classify ", 0) == 0 || arg.rfind("reclassify ", 0) == 0) {
+            // Runtime (re)classification by the model: the model may create
+            // fine-grained categories as it sees fit, e.g.
+            // "classify 二次方程 => 学习/数学/代数".
+            const bool rename_entries = arg.rfind("reclassify ", 0) == 0;
+            const std::string rest = trim(arg.substr(rename_entries ? 11 : 9));
+            if (rest.find("=>") == std::string::npos) {
+                return "usage: memory classify <fact> => <category>";
+            }
+            const std::size_t arrow = rest.find("=>");
+            const std::string match = trim(rest.substr(0, arrow));
+            const std::string category = trim(rest.substr(arrow + 2));
+            if (match.empty() || category.empty()) {
+                return "usage: memory classify <fact> => <category>";
+            }
+            if (!file.classify(match, category)) {
+                return "no matching active entry for: " + match;
+            }
+            if (!file.save()) return "cannot write memory.md";
+            return "classified as " + category + "; " + summary();
+        }
+        if (arg.rfind("rename-category ", 0) == 0) {
+            const std::string rest = trim(arg.substr(16));
+            const std::size_t arrow = rest.find("=>");
+            if (arrow == std::string::npos) {
+                return "usage: memory rename-category <old> => <new>";
+            }
+            const std::string from = trim(rest.substr(0, arrow));
+            const std::string to = trim(rest.substr(arrow + 2));
+            if (from.empty() || to.empty()) {
+                return "usage: memory rename-category <old> => <new>";
+            }
+            const std::size_t moved = file.rename_category(from, to);
+            if (moved == 0) return "no category or entries named " + from;
+            if (!file.save()) return "cannot write memory.md";
+            return "renamed category (" + std::to_string(moved) + " entries); " + summary();
         }
         if (arg.rfind("search ", 0) == 0) {
             const std::vector<std::string> hits = file.search(arg.substr(7), 8);
@@ -804,8 +956,10 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
             for (const std::string& hit : hits) out += hit + "\n";
             return trim(out);
         }
-        return "usage: memory read [archive] | write <text> | pin <text> | "
-               "replace <old> => <new> | move <text> | delete <text> | search <query>";
+        return "usage: memory read [warm|archive] | write [category::]<text> | insight <text> | "
+               "pin <text> | supersede <old> | replace <old> => <new> | move <text> | "
+               "remember <query> | history <query> | category [prefix] | "
+               "classify <fact> => <category> | rename-category <a> => <b> | fold | search <query>";
     }
     if (plugins_ != nullptr) {
         const std::string name(request.name.c_str(), request.name.size());

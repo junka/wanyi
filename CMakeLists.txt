@@ -244,6 +244,7 @@ if(AGENT_BUILD_LINUX_DEMO)
         platform/host/guard.cpp
         platform/host/hooks.cpp
         platform/host/os_primitives.cpp
+        platform/host/sleep_consolidator.cpp
     )
     set(WANYI_HOST_WIDE_INCLUDES
         include platform/linux platform/prompt platform/claude platform/openai platform/host
