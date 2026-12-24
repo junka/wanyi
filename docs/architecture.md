@@ -146,6 +146,10 @@ tests/core_tests.cpp              Linux 验证适配器上的行为测试
 - **纠正与删除**：`invalidate_fact` 删除受保护事实时一并删除它对应的用户事实；`erase_task` 删除该任务提升的用户事实。SQLite v6 的 `user_facts` 表随任务外键级联；画像在 `user_profile` 单行表。
 - **注入模型**：推理适配器把 `user_facts` 渲染为单独一节（Claude/OpenAI 的 `About the user`，见 `platform/claude/claude_messages.cpp`），系统提示说明它与任务内的 `Protected facts`/`Recent turns` 的区别。链路层的 `write_memory`/`read_memory` 只在非空时输出 `user_facts`/`user_facts_truncated`，无用户记忆的帧与旧协议逐字节一致。
 
+### 长期记忆模块（`LongTermMemory`）
+
+长期记忆是核心模块（`include/agent/long_term_memory.hpp`、`src/long_term_memory.cpp`）：分层（core/insights/notes/warm/archive）、多级分类（模型运行时自建，最多 4 层）、不可变历史（supersede 标记归档）、`fold` 空闲折叠、`recall_query` 回忆并提升 warm/archive 命中、`history` 版本对比、`consolidate_duplicates` 合并近似重复、`LongTermMemoryStore` 每轮把预算内视图拼进 `user_facts`、`LongTermMemoryCurator` 实现空闲整理。平台只实现 `ILongTermMemoryIo`（原始行存储：rewind/next/begin_write/write/commit），主机端为 `MarkdownMemoryIo` 读写 `memory.md`。
+
 ### 空闲整理归档（`IMemoryCurator`）
 
 用户记忆会随使用积累零散、重复的事实，不适合每轮都整理。核心在**没有在途 turn 且安静了 `ConsolidationPolicy::idle_delay_ms`** 之后，自动发起一次整理（`start_consolidation()`，也允许手动调用），并用 `min_interval_ms` 限制两次整理的起始间隔：

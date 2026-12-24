@@ -58,6 +58,8 @@
 
 `<workspace>/memory.md` 模拟人类记忆：按**时间/使用度分层**，按**主题分类**，并保留所有历史版本。
 
+记忆模型本身是 **core 能力**（`include/agent/long_term_memory.hpp`、`src/long_term_memory.cpp`，属于 `agent_core`）：分层、分类、去重、supersede、fold、remember 提升、history、sleep 整理（`LongTermMemoryCurator`）与回合召回（`LongTermMemoryStore`）都在核心，固定容量数组实现、无动态容器。平台只提供 `ILongTermMemoryIo` 的原始行存储适配器——本机是 `platform/host/markdown_memory_io.*`（读写 `memory.md`、临时文件原子替换）；其他端可换成 flash/数据库实现，语义不变。
+
 ```markdown
 ## Core        ← 固定常驻（memory pin）
 ## Insights    ← 反思/整合出的理解（memory insight）

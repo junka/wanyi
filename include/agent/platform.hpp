@@ -118,6 +118,25 @@ public:
     virtual std::size_t user_fact_count() noexcept { return 0; }
 };
 
+// Raw storage behind the core's tiered long-term memory (docs/architecture.md
+// "long-term memory"): line-oriented read/write plus a replace-on-save
+// transaction. The core owns the format, tiers, categories and consolidation
+// rules; a platform supplies only this bounded IO (a markdown file on the
+// host, a flash log on a device). Every method is synchronous and bounded.
+class ILongTermMemoryIo {
+public:
+    virtual ~ILongTermMemoryIo() = default;
+    // Restart a read from the first stored line.
+    virtual bool rewind() noexcept = 0;
+    // Read the next raw line (no leading "- ", section headers included).
+    // Returns true with eof=true at the end; false on an IO error.
+    virtual bool next(MemoryLine& line, bool& eof) noexcept = 0;
+    // Replace the stored content: begin_write, write each line, commit.
+    virtual bool begin_write() noexcept = 0;
+    virtual bool write(const MemoryLine& line) noexcept = 0;
+    virtual bool commit() noexcept = 0;
+};
+
 class ITokenCounter {
 public:
     virtual ~ITokenCounter() = default;

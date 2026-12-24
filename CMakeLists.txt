@@ -24,6 +24,7 @@ add_library(agent_core
     src/realtime_bridge.cpp
     src/task_stack.cpp
     src/tool_selector.cpp
+    src/long_term_memory.cpp
 )
 target_include_directories(agent_core PUBLIC include)
 target_compile_features(agent_core PUBLIC cxx_std_17)
@@ -228,6 +229,7 @@ if(AGENT_BUILD_LINUX_DEMO)
         src/realtime_bridge.cpp
         src/task_stack.cpp
         src/tool_selector.cpp
+        src/long_term_memory.cpp
         platform/linux/linux_adapters.cpp
         platform/linux/realtime_loopback.cpp
         platform/prompt/boundary_prompt.cpp
@@ -237,14 +239,13 @@ if(AGENT_BUILD_LINUX_DEMO)
         platform/openai/openai_chat.cpp
         platform/host/host_capabilities.cpp
         platform/host/host_tools.cpp
-        platform/host/memory_file.cpp
         platform/host/claude_settings.cpp
         platform/host/skill.cpp
         platform/host/plugin.cpp
         platform/host/guard.cpp
+        platform/host/markdown_memory_io.cpp
         platform/host/hooks.cpp
         platform/host/os_primitives.cpp
-        platform/host/sleep_consolidator.cpp
     )
     set(WANYI_HOST_WIDE_INCLUDES
         include platform/linux platform/prompt platform/claude platform/openai platform/host

@@ -53,6 +53,8 @@ constexpr std::size_t kToolStepCapacity = AGENT_TOOL_STEP_CAPACITY;
 constexpr std::size_t kToolCatalogCapacity = AGENT_TOOL_CATALOG_CAPACITY;
 constexpr std::size_t kToolDescriptionCapacity = 128;
 constexpr std::size_t kToolArgHintCapacity = 64;
+// One long-term memory line: "[meta] {category} fact [used ...] [superseded ...]".
+constexpr std::size_t kMemoryLineCapacity = 384;
 
 using Text = FixedText<kTextCapacity>;
 using MemoryText = FixedText<kMemoryContextCapacity>;
@@ -62,6 +64,7 @@ using ToolName = FixedText<kToolNameCapacity>;
 using ToolArgs = FixedText<kToolArgsCapacity>;
 using ToolDescription = FixedText<kToolDescriptionCapacity>;
 using ToolArgHint = FixedText<kToolArgHintCapacity>;
+using MemoryLine = FixedText<kMemoryLineCapacity>;
 using RequestId = std::uint32_t;
 using TaskId = std::uint32_t;
 using ArchiveId = std::uint32_t;

@@ -24,10 +24,10 @@
 #include "os_primitives.hpp"
 #include "host_capabilities.hpp"
 #include "host_tools.hpp"
-#include "memory_file.hpp"
+#include "agent/long_term_memory.hpp"
+#include "markdown_memory_io.hpp"
 #include "plugin.hpp"
 #include "skill.hpp"
-#include "sleep_consolidator.hpp"
 #include "linux_adapters.hpp"
 #if defined(AGENT_HAVE_CLAUDE)
 #include "claude_inference.hpp"
@@ -471,14 +471,20 @@ int main(int argc, char** argv) {
 #else
     (void)db_path;
 #endif
-    // The workspace memory.md is the agent's long-term memory: Core + Notes
-    // sections are recalled every turn within MemoryText capacity (Archive
-    // lines are reachable through the memory tool's search). Bounded tiering
-    // lives in the tool; SQLite remains the task/memory store underneath.
-    host::MemoryFileStore file_memory(
-        memory, (std::filesystem::path(std::filesystem::weakly_canonical(options.workspace)) /
-                 host::kMemoryFileName).string());
+    // Long-term memory is a core module (agent::LongTermMemory): tiers,
+    // categories and rules live in agent_core; the platform supplies only the
+    // raw line IO (MarkdownMemoryIo over <workspace>/memory.md). The store
+    // decorator appends the bounded recall view to every turn's context; the
+    // SQLite store remains the per-task memory underneath.
+    const std::string memory_path =
+        (std::filesystem::path(std::filesystem::weakly_canonical(options.workspace)) /
+         "memory.md")
+            .string();
+    host::MarkdownMemoryIo memory_io(memory_path);
+    agent::LongTermMemory long_term_memory(memory_io);
+    agent::LongTermMemoryStore file_memory(memory, &long_term_memory);
     memory = &file_memory;
+    tools.set_long_term_memory(&long_term_memory);
 
     ApproxTokenCounter tokens;
     BoundedExtractiveCompressor compressor;
@@ -655,8 +661,7 @@ int main(int argc, char** argv) {
     // into Warm, merge near-duplicates, rebuild the bounded profile); the
     // core also compacts the task context between turns via SessionPolicy and
     // the token-budget compressor.
-    const std::string memory_path = (workspace_path / host::kMemoryFileName).string();
-    host::MemorySleepCurator sleep_curator(memory_path);
+    agent::LongTermMemoryCurator sleep_curator(long_term_memory);
     constexpr std::uint32_t kSleepIdleMs = 120000;
     constexpr std::uint32_t kSleepMinIntervalMs = 600000;
     ConsolidationPolicy consolidation;
@@ -709,8 +714,7 @@ int main(int argc, char** argv) {
     const auto record_location_if_changed = [&]() {
         const host::LocationReading loc = os_backend.location_reading();
         if (loc.place.empty()) return;
-        host::MemoryFile mem(memory_path);
-        mem.load();
+        if (!long_term_memory.load()) return;
         bool dirty = false;
         const std::time_t now = std::time(nullptr);
         std::tm local{};
@@ -722,8 +726,9 @@ int main(int argc, char** argv) {
             const auto now_tp = std::chrono::steady_clock::now();
             if (!has_move_note || now_tp - last_move_note >= std::chrono::minutes(5)) {
                 bool dup = false, over = false;
-                if (mem.add("移动中：" + (loc.detail.empty() ? loc.place : loc.detail), dup, over,
-                            meta)) {
+                std::string note = "移动中：" + (loc.detail.empty() ? loc.place : loc.detail);
+                if (long_term_memory.add(note.c_str(), note.size(), meta.c_str(), "", dup,
+                                         over)) {
                     dirty = true;
                 }
                 last_move_note = now_tp;
@@ -742,11 +747,11 @@ int main(int argc, char** argv) {
                               loc.latitude, loc.longitude);
                 note += coords;
             }
-            if (mem.add(note, dup, over, meta)) {
+            if (long_term_memory.add(note.c_str(), note.size(), meta.c_str(), "", dup, over)) {
                 dirty = true;
             }
         }
-        if (dirty) mem.save();
+        if (dirty) (void)long_term_memory.save();
     };
     if (!options.stub) record_location_if_changed();
 
@@ -856,7 +861,7 @@ int main(int argc, char** argv) {
         if (line == "/sleep") {
             // Manual sleep-time consolidation, same pass as the idle hook.
             sleep_curator.consolidate_now();
-            std::cout << "sleep consolidation: " << sleep_curator.last_report() << "\n";
+            std::cout << "sleep consolidation: " << sleep_curator.last_report().c_str() << "\n";
             continue;
         }
         if (line == "/tasks") {

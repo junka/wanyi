@@ -6,7 +6,8 @@
 #include "claude_settings.hpp"
 #include "host_capabilities.hpp"
 #include "host_tools.hpp"
-#include "memory_file.hpp"
+#include "agent/long_term_memory.hpp"
+#include "markdown_memory_io.hpp"
 #include "guard.hpp"
 #include "hooks.hpp"
 #include "os_primitives.hpp"
@@ -236,45 +237,14 @@ bool test_memory_file() {
         std::ofstream out(path);
         out << "- 用户偏好：简洁回答\n";
     }
-    struct NullMemory final : ITaskMemory {
-        bool recall(TaskId, const Text&, MemoryContext&) noexcept override { return true; }
-        bool remember(TaskId, const MemoryEntry&) noexcept override { return true; }
-        bool archive_before_compression(TaskId) noexcept override { return true; }
-        bool search_archive(TaskId, const Text&, ArchiveResults&) noexcept override { return true; }
-        bool apply_compression(TaskId, const MemoryText&) noexcept override { return true; }
-        bool erase_task(TaskId) noexcept override { return true; }
-        FactInvalidation invalidate_fact(TaskId, const Text&, std::uint64_t) noexcept override {
-            return FactInvalidation::invalidated;
-        }
-        bool promote_user_fact(TaskId, const Text&, std::uint64_t) noexcept override {
-            return true;
-        }
-    } inner;
-    MemoryFileStore store(&inner, path.string());
-    MemoryText facts;
-    bool truncated = false;
-    bool ok = expect(store.recall_user_facts(facts, truncated) && !truncated &&
-                         std::string(facts.c_str()).find("用户偏好：简洁回答") != std::string::npos,
-                     "recall_user_facts includes memory.md lines");
-    // The decorator never edits the file implicitly; the agent's memory tool
-    // is the only writer.
-    const Text fact_text = [] {
-        Text t;
-        t.assign("喜欢喝乌龙茶");
-        return t;
-    }();
-    store.promote_user_fact(1, fact_text, 1);
-    store.invalidate_fact(1, fact_text, 1);
-    {
-        std::ifstream in(path);
-        std::stringstream buffer;
-        buffer << in.rdbuf();
-        ok = expect(buffer.str() == "- 用户偏好：简洁回答\n",
-                    "store decorators do not rewrite memory.md behind the agent's back") && ok;
-    }
-    // The memory tool is the agent's update surface: write, pin, replace,
-    // move, delete, search.
+    // The model lives in the core (LongTermMemory); the platform only stores
+    // raw lines (MarkdownMemoryIo).
+    host::MarkdownMemoryIo io(path.string());
+    LongTermMemory memory(io);
+    bool ok = expect(memory.load() && memory.count(MemoryTier::notes) == 1,
+                     "core long-term memory loads lines through the markdown IO adapter");
     HostToolExecutor tools(root.string());
+    tools.set_long_term_memory(&memory);
     bool t = true;
     t = expect(run_tool(tools, kMemoryTool, "write 常用编辑器是 neovim").find("appended") !=
                    std::string::npos,
@@ -319,9 +289,9 @@ bool test_memory_file() {
     t = expect(run_tool(tools, kMemoryTool, "search 简洁").find("archive: 用户偏好：简洁回答") !=
                    std::string::npos,
                "memory search finds archived lines") && t;
-    // Soft cap: Notes ~ kMemoryMaxNotes (60); overflow folds the least-used
-    // note into Warm, and categories keep a large memory navigable.
-    const std::size_t cap = kMemoryMaxNotes;
+    // Soft cap: Notes ~ kLongTermNotesCapacity (60); overflow folds the
+    // least-used note into Warm, and categories keep a large memory navigable.
+    const std::size_t cap = kLongTermNotesCapacity;
     for (std::size_t i = 0; i < cap; ++i) {
         run_tool(tools, kMemoryTool,
                  ("write 学习/数学::普通事实" + std::to_string(i)).c_str());
@@ -343,21 +313,34 @@ bool test_memory_file() {
                    math.find("notes [学习/数学]") != std::string::npos &&
                    math.find("普通事实") != std::string::npos,
                "categories group entries and can be listed by prefix") && t;
-    // Per-turn recall is bounded: with 60 notes the recall text is truncated
-    // (Notes beyond the budget stay reachable by remember/search).
+    // Runtime classification: the model may create deeper categories on the
+    // fly and re-file entries without touching the fact text or time tag.
+    t = expect(run_tool(tools, kMemoryTool, "classify 溢出事实 => 学习/数学/代数").find(
+                   "classified as 学习/数学/代数") != std::string::npos &&
+                   run_tool(tools, kMemoryTool, "category 学习/数学/代数").find(
+                       "notes [学习/数学/代数]: 溢出事实") != std::string::npos,
+               "classify files an existing entry under a deeper runtime category") && t;
+    t = expect(run_tool(tools, kMemoryTool, "rename-category 学习/数学/代数 => 学习/数学/方程").find(
+                   "renamed category") != std::string::npos &&
+                   run_tool(tools, kMemoryTool, "category 学习/数学/方程").find(
+                       "notes [学习/数学/方程]: 溢出事实") != std::string::npos &&
+                   run_tool(tools, kMemoryTool, "category 学习/数学/代数").find("no active entries") !=
+                       std::string::npos,
+               "rename-category renames the node and every entry under it") && t;
+    // Per-turn recall is bounded: with 60 notes the recall text is truncated.
     {
-        MemoryFile mem(path.string());
-        mem.load();
+        LongTermMemory again(io);
+        again.load();
         bool truncated = false;
-        const std::string view = mem.recall_text(300, truncated);
-        t = expect(truncated && view.size() <= 300,
+        MemoryText view;
+        t = expect(again.recall_text(300, truncated, view) && truncated &&
+                       view.size() <= 300,
                    "recall_text is bounded by capacity with notes left over") && t;
     }
     ok = ok && t;
-    // Every new line carries "[YYYY-MM-DD HH:MM @place]"; the fact text is
-    // still what search, dedupe and recall compare.
+    // Every new line carries "[YYYY-MM-DD HH:MM @place]".
     {
-        size_t lines = 0;
+        std::size_t lines = 0;
         std::ifstream in(path);
         std::string line;
         while (std::getline(in, line)) {
@@ -375,61 +358,79 @@ bool test_memory_file() {
     // do not interfere with the idle-age calculations.
     {
         const fs::path mem_path = root / "memory2.md";
-        MemoryFile mem(mem_path.string());
+        host::MarkdownMemoryIo io2(mem_path.string());
+        LongTermMemory mem(io2);
         mem.load();
-        // Move the pinned core fact into archive history first so it can be
-        // remembered back, and record a conflicting revision.
         bool dup = false, over = false;
-        mem.add("用户喜欢喝绿茶", dup, over, "[2026-01-01 09:00 @wifi:OLD]");
-        mem.save();
-        // Time passes: the note is idle more than kMemoryFoldIdleDays.
-        MemoryFile aged(mem_path.string());
+        ok = expect(mem.add("用户喜欢喝绿茶", std::strlen("用户喜欢喝绿茶"), "[2026-01-01 09:00 @wifi:OLD]",
+                            "", dup, over) &&
+                        mem.save(),
+                    "remember test fact added") && ok;
+        // Time passes: the note is idle more than kLongTermFoldIdleDays.
+        LongTermMemory aged(io2);
         aged.load();
-        const std::size_t folded = aged.fold("2026-03-01", kMemoryFoldIdleDays);
+        const std::size_t folded = aged.fold("2026-03-01", kLongTermFoldIdleDays);
         aged.save();
         ok = expect(folded >= 1, "fold moves idle notes into the warm pool") && ok;
-        MemoryFile recalled(mem_path.string());
+        LongTermMemory recalled(io2);
         recalled.load();
-        const std::vector<std::string> hit =
-            recalled.recall_query("绿茶", 4, "2026-03-01");
+        MemoryText hit;
+        recalled.recall_query("绿茶", "2026-03-01", 4, hit);
         recalled.save();
-        ok = expect(!hit.empty() &&
-                        hit[0].find("warm (remembered)") != std::string::npos,
+        ok = expect(hit.size() > 0 &&
+                        std::string(hit.c_str()).find("warm (remembered)") != std::string::npos,
                     "remembering a warm fact promotes it back to notes") && ok;
-        MemoryFile after(mem_path.string());
+        LongTermMemory after(io2);
         after.load();
         bool in_notes = false;
-        for (const std::string& line : after.notes()) {
-            if (line.find("用户喜欢喝绿茶") != std::string::npos) in_notes = true;
+        for (std::size_t i = 0; i < after.count(MemoryTier::notes); ++i) {
+            if (std::string(after.line(MemoryTier::notes, i).c_str()).find("用户喜欢喝绿茶") !=
+                std::string::npos) {
+                in_notes = true;
+            }
         }
         ok = expect(in_notes, "the remembered fact is active again") && ok;
         // Conflict history: both versions visible, oldest first.
-        bool dup2 = false, over2 = false;
-        after.add("用户最近改喝红茶", dup2, over2, "[2026-03-02 09:00 @wifi:OLD]");
-        after.supersede("用户喜欢喝绿茶", "2026-03-02 09:00");
-        after.save();
-        MemoryFile diff(mem_path.string());
+        MemoryLine match;
+        match.assign("用户喜欢喝绿茶");
+        ok = expect(after.add("用户最近改喝红茶", std::strlen("用户最近改喝红茶"),
+                              "[2026-03-02 09:00 @wifi:OLD]", "", dup, over) &&
+                        after.supersede(match, "2026-03-02 09:00") &&
+                        after.save(),
+                    "conflicting revision recorded and old entry superseded") && ok;
+        LongTermMemory diff(io2);
         diff.load();
-        const std::vector<std::string> versions = diff.history("喝", 8);
-        ok = expect(versions.size() >= 2 &&
-                        versions.front().find("绿茶") != std::string::npos &&
-                        versions.back().find("红茶") != std::string::npos,
+        MemoryText versions;
+        diff.history("喝", 8, versions);
+        ok = expect(versions.size() > 0 &&
+                        std::string(versions.c_str()).find("绿茶") != std::string::npos &&
+                        std::string(versions.c_str()).find("红茶") != std::string::npos &&
+                        std::string(versions.c_str()).find("绿茶") <
+                            std::string(versions.c_str()).find("红茶"),
                     "history shows every version of a topic, oldest first") && ok;
-        // Insight: a consolidated understanding, always recalled.
-        bool dup3 = false, over3 = false;
-        ok = expect(diff.insight("用户的饮品偏好会随季节在茶之间切换，问之前先查历史", "",
-                                 dup3, over3) &&
-                        !diff.insights().empty(),
+        ok = expect(diff.insight("用户的饮品偏好会随季节在茶之间切换，问之前先查历史",
+                                 std::strlen("用户的饮品偏好会随季节在茶之间切换，问之前先查历史"),
+                                 "", dup, over) &&
+                        diff.count(MemoryTier::insights) == 1,
                     "insight records a consolidated understanding") && ok;
         diff.save();
     }
     // Core and Notes are recalled; Archive is not (it is search-only).
-    facts.clear();
-    truncated = false;
+    struct NullMemory final : ITaskMemory {
+        bool recall(TaskId, const Text&, MemoryContext&) noexcept override { return true; }
+        bool remember(TaskId, const MemoryEntry&) noexcept override { return true; }
+        bool archive_before_compression(TaskId) noexcept override { return true; }
+        bool search_archive(TaskId, const Text&, ArchiveResults&) noexcept override { return true; }
+        bool apply_compression(TaskId, const MemoryText&) noexcept override { return true; }
+        bool erase_task(TaskId) noexcept override { return true; }
+    } inner;
+    LongTermMemoryStore store(&inner, &memory);
+    MemoryText facts;
+    bool truncated = false;
     ok = expect(store.recall_user_facts(facts, truncated) &&
                     std::string(facts.c_str()).find("生日是5月1日") != std::string::npos &&
                     std::string(facts.c_str()).find("用户偏好：简洁回答") == std::string::npos,
-                "recall includes Core and Notes and leaves Archive out") &&
+                "recall includes Core/Insights/Notes and leaves Archive out") &&
          ok;
     // A line already present in the inner store is not repeated.
     facts.assign("user: 生日是5月1日\n");
@@ -872,6 +873,54 @@ bool test_plugins() {
     return ok;
 }
 
+bool test_sleep_consolidation() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_host_sleep_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const fs::path path = root / "memory.md";
+    {
+        std::ofstream out(path);
+        out << "## Core\n\n## Insights\n\n## Notes\n"
+            << "- [2026-01-01 09:00 @wifi:A] {生活/吃喝} 用户喜欢吃火锅\n"
+            << "- [2026-02-01 09:00 @wifi:A] {学习/数学} 用户最近在学二次方程\n"
+            << "- [2026-02-02 09:00 @wifi:A] {学习/数学} 用户最近在学二次方程。\n"
+            << "- [2026-03-01 09:00 @wifi:A] {运动} 用户周末爱打羽毛球\n\n"
+            << "## Warm\n\n## Archive\n\n## Categories\n- 生活/吃喝\n- 学习/数学\n- 运动\n";
+    }
+    host::MarkdownMemoryIo io(path.string());
+    LongTermMemory memory(io);
+    LongTermMemoryCurator curator(memory, "2026-04-01");
+    bool ok = expect(curator.last_report().empty(), "no report before a pass");
+    RequestId id = 0;
+    MemoryConsolidationRequest request;
+    ok = expect(curator.submit(request, id) && id != 0, "the curator accepts a pass") && ok;
+    MemoryConsolidationResult result;
+    ok = expect(curator.poll(id, result) == PollStatus::ready && !result.changed,
+                "the pass completes and leaves the SQLite write-back untouched") && ok;
+    LongTermMemory after(io);
+    after.load();
+    ok = expect(after.count(MemoryTier::notes) == 0 && after.count(MemoryTier::warm) == 3,
+                "idle notes fold into the warm pool during a pass") && ok;
+    ok = expect(after.count(MemoryTier::archive) == 1 &&
+                    std::string(after.line(MemoryTier::archive, 0).c_str()).find("二次方程") !=
+                        std::string::npos &&
+                    std::string(after.line(MemoryTier::archive, 0).c_str()).find(
+                        "superseded consolidated") != std::string::npos,
+                "near-duplicates merge and the retired copy keeps its text in archive") && ok;
+    ok = expect(std::string(curator.last_report().c_str()).find("merged 1") != std::string::npos &&
+                    std::string(curator.last_report().c_str()).find("folded 4") != std::string::npos,
+                "the pass reports what it folded and merged") && ok;
+    LongTermMemoryCurator again(memory, "2026-04-01");
+    again.consolidate_now();
+    ok = expect(std::string(again.last_report().c_str()).find("folded 0") != std::string::npos &&
+                    std::string(again.last_report().c_str()).find("merged 0") != std::string::npos,
+                "a second pass finds nothing left to consolidate") && ok;
+    fs::remove_all(root, ec);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -884,6 +933,7 @@ int main() {
     ok = test_os_primitives() && ok;
     ok = test_skills() && ok;
     ok = test_plugins() && ok;
+    ok = test_sleep_consolidation() && ok;
     if (!ok) {
         return 1;
     }

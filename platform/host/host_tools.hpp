@@ -7,6 +7,7 @@
 // approved an ask.
 
 #include "agent/platform.hpp"
+#include "agent/long_term_memory.hpp"
 #include "hooks.hpp"
 #include "os_primitives.hpp"
 #include "plugin.hpp"
@@ -37,6 +38,12 @@ public:
     // the same interface for notifications, clipboard, calendar, contacts...).
     void set_os(const IOsPrimitives* os) noexcept { os_ = os; }
     void set_home(const std::string& home) noexcept { home_ = home; }
+    // Core long-term memory (the memory tool operates on it; the platform
+    // adapter behind it is MarkdownMemoryIo over memory.md).
+    void set_long_term_memory(agent::LongTermMemory* memory) noexcept {
+        long_term_memory_ = memory;
+    }
+    const agent::LongTermMemory* long_term_memory() const noexcept { return long_term_memory_; }
 
     // Last screenshot, kept so the model's next request can attach it (image
     // lookup) and so desktop_control can map image coordinates to screen
@@ -77,6 +84,7 @@ private:
     const PluginCatalog* plugins_ = nullptr;
     const HookRunner* hooks_ = nullptr;
     const IOsPrimitives* os_ = nullptr;
+    agent::LongTermMemory* long_term_memory_ = nullptr;
     std::string home_;
     CapabilitySet capabilities_{};
     // Last screenshot, kept so the model's next request can attach it (image
