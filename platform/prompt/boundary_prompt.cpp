@@ -122,6 +122,12 @@ std::string host_system_prompt(const std::string& boundaries,
         "`screenshot` tool and inspect the attached image before answering or acting; "
         "use `desktop_control` with the image's pixel coordinates when the request "
         "needs clicking or typing.\n"
+        "- When you need to know where to read, type or click inside an app or on the "
+        "screen (a form, a chat box, a button), call `ui_inspect` (empty for the whole "
+        "screen, or a window title/id): it returns the readable text, editable fields "
+        "and buttons with coordinates in the attached image, marked with flags "
+        "(F focused, D disabled, C checked). Use those coordinates with "
+        "`desktop_control`.\n"
         "- When the user asks to look around or at what is near the device (\"看看周围环境\", "
         "\"what do you see\"), call the `camera` tool and inspect the attached image.\n";
     if (!environment.empty()) {

@@ -45,7 +45,9 @@
 | `clipboard` | act | 空参数读剪贴板，`write <text>` 写入（X11/Wayland 工具或 Tk 回退） |
 | `open_url` | act | 用默认浏览器打开 http(s) URL（`xdg-open`） |
 | `system_action` | confirm | 桌面操作：`lock`、`suspend`、`volume up/down/mute`、`brightness up/down`，会先确认 |
-| `screenshot` | act | 截取主屏，压缩成 JPEG（长边 1280）并作为图像附件发给模型，供视觉理解与坐标定位 |
+| `messaging` | confirm, outward | 邮箱与钉钉（经 `dws` CLI）：`mail unread\|recent [n]`、`mail search <q>`、`mail read <id>`、`mail send <to> \| <subject> \| <content>`；`chat unread`、`chat messages <group> [limit]`、`chat send <to> \| <content>`。读命令直接放行，发送必须确认；未登录/未安装返回明确原因 |
+| `screenshot` | act | 截取主屏或单个窗口（`<窗口标题或 id>`），压缩成 JPEG（长边 1280）并作为图像附件发给模型，供视觉理解与坐标定位 |
+| `ui_inspect` | act | 识别屏幕或窗口里哪些是可读文本、哪些是可编辑输入框、哪些是按钮类控件（`<窗口标题或 id>` 或空=全屏）：优先无障碍树（AT-SPI），无可用无障碍几何时回退视觉（OCR + 矩形/占位符启发），返回每项类型/坐标/状态（F 聚焦、D 禁用、C 选中）/标签，图像同样作为附件；坐标直接用于 `desktop_control` |
 | `camera` | act | 用摄像头（`/dev/video*`，ffmpeg v4l2 抓一帧，缩到 640 宽 JPEG）拍照并作为图像附件发给模型，用于“看看周围环境” |
 | `desktop_control` | confirm | 用截图坐标驱动鼠标键盘：`move x y`、`click x y [right\|double]`、`drag x1 y1 x2 y2`、`scroll up\|down [n]`、`type <text>`、`key <name>`；坐标按截图与屏幕比例换算，先确认 |
 | `echo`、`sensor_alert`(user_only) | act | 与眼镜一致的基础工具 |
@@ -143,7 +145,9 @@
 | 联系人 | `os_lookup contacts` | Evolution vCard 文件 | Contacts / ContactsContract |
 | 位置 | `os_lookup location` | 桌面没有 GPS，按精度降级：wifi SSID → 缓存的城市/坐标 → 公网 IP 定位（ip-api.com，缓存 7 天到 `~/.wanyi-host/locations.json`）→ 网络标签；时区来自 `/etc/localtime`；蜂窝接口判断“移动中” | 手机优先 CoreLocation / FusedLocation（GPS），无 GPS/无权限时再退回 IP/wifi 定位 |
 | 系统动作 | `system_action` | `amixer`、`brightnessctl`、`loginctl`、`systemctl` | 原生音量/亮度/锁屏 API |
-| 屏幕截图 | `screenshot` | `python3` + Pillow `ImageGrab`（X11），缩略到长边 1280、JPEG q75、base64 | UIScreen snapshot / MediaProjection / XGetImage |
+| 邮件/钉钉 | `messaging` | `dws`（钉钉工作台 CLI，本机已装 `/home/gwm/.nvm/.../dws`）：`dws mail +unread-mail/+search-mail/+message/message send`、`dws chat +unread-chats/+chat-messages/+dm`；错误统一转为“未登录，先运行 `dws auth login`” | 系统邮件/IM intent 或厂商 API |
+| 屏幕截图 | `screenshot` | `capture_screen(target)`：空 target 用 `python3` + Pillow `ImageGrab`（X11）抓主屏；非空用 `xwininfo` 定位 + `ffmpeg x11grab -window_id` 抓单窗口；都缩到长边 1280、JPEG、base64，并记录源在屏幕上的 `origin_x/origin_y` | UIScreen snapshot / MediaProjection / XGetImage |
+| UI 识别 | `ui_inspect` | `inspect_ui(target)`：先截图，再跑 `platform/host/ui_inspect.py`。优先 AT-SPI 无障碍树（按窗口矩形/pid 匹配 frame，取 role/name/state/矩形）；匹配不到或合并补全时用 PP-OCRv4（ONNX Runtime）+ 矩形/占位符启发识别可读文本、可编辑框、按钮 | iOS/macOS Accessibility / Android AccessibilityNodeInfo |
 | 摄像头 | `camera` | `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1`，缩到 640 宽 JPEG，解析 SOF 取尺寸 | AVCaptureSession / CameraX / V4L2 |
 | 桌面输入 | `desktop_control` | `dlopen` libX11 + libXtst 的 `XTestFake*`（指针、按键、组合键、滚轮），坐标按 截图/屏幕 比例放大 | CGEvent / Accessibility / ADB input / 不可用（iOS） |
 
@@ -188,6 +192,21 @@
 7. **Memory policy**：memory.md 三层结构与主动更新规则（`host_agent.cpp` 追加）。
 8. **Workspace skills**：技能索引 + `skill` 工具用法。
 
+## 2g-2. 邮件与钉钉（messaging）
+
+`IOsPrimitives::messaging(command)` 是跨平台的“消息应用”原语，Linux 实现调用本机的 `dws` CLI（DingTalk Workspace CLI，支持个人/企业钉钉邮箱和 IM）。模型通过 `messaging` 工具访问：
+
+- **读取（只读，策略 allow）**：`mail unread [n]`、`mail recent [n]`、`mail search <KQL>`、`mail read <messageId>`；`chat unread`、`chat messages <群名|用户> [limit]`。输出统一投影为 `主题 - 发件人 (时间) id:...` / `发送者: 内容 (时间)` 的短行，结果按 `Text` 容量截断。
+- **发送（outward，策略 ask）**：`mail send <to> | <subject> | <content>`、`chat send <姓名> | <content>`。每次弹 `approve? [y/N]`，拒绝时不发送。
+- 认证：`dws` 需要先 `dws auth login`（OAuth 本机扫码或 `--device` 设备流）；未登录时工具返回 `DingTalk CLI not logged in: run \`dws auth login\` first`，未安装则提示安装，不会编造空结果。
+- **不依赖 dws 的后端**：
+  - **邮件走 IMAP/SMTP**：配置 `~/.wanyi-host/mail.json`（`{"imap":{"host","port","ssl","user","password"},"smtp":{"host","port","ssl","starttls","user","password"},"from":"..."}`）后，`mail unread/recent/search/read/send` 改由随程序附带的 `mail_imap.py`（Python 标准库 `imaplib`/`smtplib`/`email`）执行，不需要 dws 登录；未配置时才回落到 dws。
+  - **钉钉发消息**：无 dws 登录时，如配置了 `~/.wanyi-host/dingtalk.json`（`{"webhook":"https://oapi.dingtalk.com/robot/send?access_token=..."}`，群机器人 webhook），`chat send` 退化为机器人消息（`to: content` 文本）。
+  - **钉钉读消息**：桌面端钉钉没有公开本地 API；替代方案是视觉路径——`screenshot <窗口标题>` 直接读取该窗口（见 2i，无需切到前台，被遮挡也能抓取）+ `desktop_control` 点击/输入（需用户确认）。
+  - 配置了 `mail.json` / `dingtalk.json` 时优先用上述非 dws 路径。
+- `dws` 在 `~/.nvm` 下，`capture()` 显式透传当前 `PATH` 并合并 stderr（dws 的 JSON 错误走 stderr）。
+- 该原语放在 `IOsPrimitives` 里是为了换平台只换后端（macOS 可换 Mail/钉钉开放平台，手机走系统 intent/授权）；命令语法和模型侧工具名保持一致。
+
 ## 2i. 视觉与桌面操作
 
 触发方式：用户说“我的桌面 / 我的屏幕 / 我的应用显示 / 屏幕上是什么”等，系统提示里的 Tools and context 已写明此时先调 `screenshot`；说“看看周围环境 / 你看到了什么”等则调 `camera`。两者都看附加图片后再回答或操作，不需要用户明说“截屏/拍照”。
@@ -195,10 +214,18 @@
 
 模型自带视觉能力时，桌面操作可以“看屏 → 定位 → 操作”闭环：
 
-- **`screenshot`**（act）：`IOsPrimitives::capture_screen()`。Linux 用 `python3` + Pillow `ImageGrab` 抓 X11 主屏，等比缩到长边 1280，JPEG q75 base64 返回，同时给出 `width×height`（图像）与 `screen_width×screen_height`（屏幕）和对应比例。工具结果只写这些元信息；图像通过 `ClaudeInferenceEngine::set_image_lookup` 作为 image 块附加到该轮之后的下一次推理请求（每次截图只附加一次）。
-- **`desktop_control`**（confirm）：`IOsPrimitives::desktop_input()`。Linux 用 `dlopen` 加载 `libX11.so.6` 与 `libXtst.so.6`，通过 `XTestFakeMotionEvent` / `XTestFakeButtonEvent` / `XTestFakeKeyEvent` 注入鼠标、键盘、滚轮和组合键（如 `key ctrl+l`）。工具先用最近一次截图的比例把图像坐标换算成屏幕像素（`move 620 640` → 实际屏幕坐标），再交给后端。
+- **`screenshot`**（act）：`IOsPrimitives::capture_screen(target, out)` 是通用截图原语，`target` 为空抓主屏，非空抓单个窗口——全屏和单窗口是同一条原语的不同目标，不分成两个接口。
+  - 全屏：Linux 用 `python3` + Pillow `ImageGrab` 抓 X11 主屏，等比缩到长边 1280，JPEG q75 base64 返回，同时给出 `width×height`（图像）与 `screen_width×screen_height`（源）和对应比例。
+  - 单窗口（`screenshot <窗口标题或 id>`）：Linux 用 `xwininfo -root -tree` 找到目标窗口（匹配优先级：窗口 id 完全匹配 > 标题完全匹配 > WM_CLASS 匹配 > 标题子串；跳过 100×100 以下的辅助窗口），再用 `ffmpeg -f x11grab -window_id <id>` 只抓该窗口的像素并缩放成长边 ≤1280 的 JPEG。不需要把窗口切到前台：被其他窗口遮挡也能抓到（窗口需仍为 mapped，隐藏/最小化到托盘会报 `not viewable`）。`ScreenShot` 记录窗口在屏幕上的 `origin_x/origin_y`，之后 `desktop_control` 的坐标换算加上窗口原点（图像坐标 × 缩放 + 原点），点击仍落在正确位置。
+  - 工具结果只写元信息（尺寸、源、窗口原点）；图像通过 `ClaudeInferenceEngine::set_image_lookup` 作为 image 块附加到该轮之后的下一次推理请求（每次截图只附加一次）。
+- **`ui_inspect`**（act）：`IOsPrimitives::inspect_ui(target, out)` 回答“这个窗口/屏幕里哪些地方可读、哪些可编辑、哪些是按钮”。先抓一张与 `screenshot` 相同的图（`UiSnapshot::shot`，同样是下一轮图像附件，且成为 `desktop_control` 的新坐标基准），再跑 `platform/host/ui_inspect.py`：
+  - **无障碍树（AT-SPI）**：匹配目标窗口（空 target 为全屏，非空按 `--pid` + 窗口矩形容差匹配 frame；DingTalk 等自绘/内嵌 webview 的 docked/hidden frame 坐标陈旧，严格匹配避免 ghost 元素）。分类：`entry`/`password text`/`terminal`/`Editable` 状态 → editable；`push button`/`toggle button`/`check box`/`radio button`/`link`/`menu item`/`page tab`/`combo box`/`slider` → button；`static`/`heading`/`label`/`paragraph` → readable。flag：`F` 聚焦、`D` 禁用、`C` 选中。
+  - **视觉回退/补充**：用 PP-OCRv4 ONNX（`~/.wanyi-host/models/ppocr/`，`sim/tools/fetch_models.sh --ocr` 下载，环境变量 `WANYI_OCR_DIR` 可覆盖）做文本检测 + 识别；OpenCV 轮廓 + 填充/色差找按钮矩形并用 OCR 文本标注；占位符（“请输入…/搜索…/Search…”）宽文本框判为 editable。a11y 和 vision 都有结果时合并（a11y 控件优先，OCR 补充 a11y 覆盖不到的文字；OCR 控件被 a11y 控件覆盖则丢弃）。
+  - 输出元素列表在**图像像素坐标**（与附件图、`desktop_control` 同一坐标系）：每项 `kind`（readable/editable/button）、`role`、`x,y wxh`、`flags`、`label`。工具结果按 editable/button/readable 分组，受 `Text` 容量截断（优先保留 editable/button）。
+  - 适用面：原生 GTK/Qt/终端等有 AT-SPI 的应用可拿到精确控件树；CEF/webview 自绘或没有无障碍的应用（如钉钉主聊天区）用 OCR + 矩形的视觉路径；两者结合覆盖桌面。实测：钉钉窗口→vision（68 元素，找到“搜索或提问”入口、“请输入消息”输入框、“发送(5)”按钮），gnome-terminal→accessibility（窗口按钮、标签页、terminal 文本区）。
+- **`desktop_control`**（confirm）：`IOsPrimitives::desktop_input()`。Linux 用 `dlopen` 加载 `libX11.so.6` 与 `libXtst.so.6`，通过 `XTestFakeMotionEvent` / `XTestFakeButtonEvent` / `XTestFakeKeyEvent` 注入鼠标、键盘、滚轮和组合键（如 `key ctrl+l`）。工具先用最近一次截图（或 `ui_inspect` 的图）的比例把图像坐标换算成屏幕像素（`move 620 640` → 实际屏幕坐标），再交给后端。
 - `compute_screen_center` 之类的逻辑不需要：模型看截图直接给出图像坐标。
-- 只有 `screenshot` 是只读 act；`desktop_control` 在 `HostToolPolicy` 与能力清单里是 `confirm`，每次操作弹 `approve? [y/N]`，拒绝则作为失败步骤交回模型。
+- 只有 `screenshot` 与 `ui_inspect` 是只读 act；`desktop_control` 在 `HostToolPolicy` 与能力清单里是 `confirm`，每次操作弹 `approve? [y/N]`，拒绝则作为失败步骤交回模型。
 
 ## 2j. 记忆的时间与地点
 
@@ -268,3 +295,4 @@ cmake --build build-host --target wanyi_host_agent host_agent_tests -j
 - `web_search` 用必应 HTML 页解析（国家可达的 Bing 域名），依赖本机网络；`fetch_url` 是 10 秒超时的同步 GET，不做 JS 渲染；两者结果受 `Text` 191 字节限制。
 - CoT 显示的是响应里的 `thinking` 块原文：Claude 适配器提取后交给 sink，不进入回复、不写入任务记忆；网关若返回空 thinking 则没有输出。
 - `bash` 的参数拼接使用单引号转义，仅适合受控工作流；真正的产品化需要沙箱与更严格的命令白名单。
+- `ui_inspect` 的视觉路径依赖 PP-OCRv4 模型（默认 `~/.wanyi-host/models/ppocr/`，可用 `sim/tools/fetch_models.sh --ocr` 下载或 `WANYI_OCR_DIR` 指定）；OCR 对缩放后的小字、旋转/艺术字和图标按钮有误识别，按钮检测是启发式（填充矩形 + 文字占位符），不保证覆盖所有控件；a11y 路径依赖应用暴露 AT-SPI（Chrome web 内容、CEF 自绘区域在未启用无障碍时可能拿不到），两类结果在无 a11y 的 webview 中只能靠 OCR 补。

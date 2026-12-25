@@ -55,6 +55,21 @@ bool test_capabilities() {
     ok = expect(verdict(kWriteFileTool, ToolOrigin::model) == ToolVerdict::ask &&
                     verdict(kBashTool, ToolOrigin::model) == ToolVerdict::ask,
                 "mutating tools wait for the user's yes") && ok;
+    {
+        // HostToolPolicy: read commands are allowed, sends ask first.
+        HostToolPolicy host_policy(set);
+        ToolRequest msg;
+        msg.name.assign(kMessagingTool);
+        msg.args.assign("mail unread");
+        ok = expect(host_policy.check(msg, ToolOrigin::model) == ToolVerdict::allow,
+                    "messaging read commands are allowed") && ok;
+        msg.args.assign("chat send 张三 | hi");
+        ok = expect(host_policy.check(msg, ToolOrigin::model) == ToolVerdict::ask,
+                    "sending a message asks first") && ok;
+        msg.args.assign("mail send a@b.c | subj | body");
+        ok = expect(host_policy.check(msg, ToolOrigin::model) == ToolVerdict::ask,
+                    "sending mail asks first") && ok;
+    }
     ok = expect(verdict(kSensorAlertTool, ToolOrigin::model) == ToolVerdict::deny &&
                     verdict(kSensorAlertTool, ToolOrigin::rule) == ToolVerdict::allow,
                 "user_only tools run for rules only") && ok;
@@ -500,8 +515,9 @@ bool test_skills() {
     const std::string sys = prompt::host_system_prompt(
         prompt::boundary_prompt(host_capabilities()), index);
     ok = expect(sys.find("`screenshot` tool") != std::string::npos &&
-                    sys.find("`camera` tool") != std::string::npos,
-                "the system prompt names the screenshot and camera visual triggers") && ok;
+                    sys.find("`camera` tool") != std::string::npos &&
+                    sys.find("`ui_inspect`") != std::string::npos,
+                "the system prompt names the screenshot, ui_inspect and camera visual triggers") && ok;
     ok = expect(sys.find("Linux desktop") != std::string::npos &&
                     sys.find("How to work:") != std::string::npos &&
                     sys.find("Reply style:") != std::string::npos &&
@@ -720,6 +736,45 @@ bool test_os_primitives() {
     ok = expect(run_tool(tools, kClipboardTool, "write hello") == "copied" &&
                     run_tool(tools, kClipboardTool, "") == "hello",
                 "clipboard writes and reads through the OS backend") && ok;
+    // Messaging dispatches to the OS backend (reads format lines, sends
+    // return the backend's report).
+    struct MsgOs final : FakeOs {
+        std::string messaging(const std::string& command) const override {
+            last_call = "msg " + command;
+            return command.rfind("mail unread", 0) == 0 ? "Subject - alice (today) id:1"
+                                                        : command.rfind("chat send", 0) == 0
+                                                              ? "message sent to 张三"
+                                                              : "unsupported";
+        }
+    } msg_os;
+    HostToolExecutor msg_tools(root.string());
+    msg_tools.set_os(&msg_os);
+    ok = expect(run_tool(msg_tools, kMessagingTool, "mail unread").find("Subject - alice") !=
+                    std::string::npos &&
+                    run_tool(msg_tools, kMessagingTool, "chat send 张三 | hi") ==
+                        "message sent to 张三",
+                "messaging routes mail/chat commands to the OS backend") && ok;
+    // Mail over IMAP/SMTP: when a mail.json is configured, the helper script
+    // handles mail commands without dws login (connection error reported
+    // clearly here for an unreachable server).
+    {
+        const fs::path mail_cfg = root / "mail.json";
+        {
+            std::ofstream out(mail_cfg);
+            out << R"({"imap":{"host":"127.0.0.1","port":1,"user":"u","password":"p"}})";
+        }
+        setenv("WANYI_MAIL_CONFIG", mail_cfg.string().c_str(), 1);
+        setenv("WANYI_MAIL_SCRIPT", (std::string(AGENT_SOURCE_DIR) + "/platform/host/mail_imap.py").c_str(), 1);
+        LinuxOs mail_os;
+        const std::string result = mail_os.messaging("mail unread");
+        ok = expect(result.find("mail failed") != std::string::npos &&
+                        result.find("Connection refused") != std::string::npos &&
+                        result.find("13579") == std::string::npos,
+                    "configured mail.json routes mail through the IMAP helper and "
+                    "reports unreachable servers") && ok;
+        unsetenv("WANYI_MAIL_CONFIG");
+        unsetenv("WANYI_MAIL_SCRIPT");
+    }
     ok = expect(run_tool(tools, kOpenUrlTool, "https://example.com") == "opened" &&
                     fake.last_call == "open https://example.com" &&
                     run_tool(tools, kSystemActionTool, "lock") == "done" &&
@@ -728,7 +783,23 @@ bool test_os_primitives() {
     // Screen capture: the executor keeps the last shot for the next request's
     // image block and for coordinate scaling into desktop_control.
     struct ShotOs final : FakeOs {
-        bool capture_screen(ScreenShot& out) const override {
+        bool capture_screen(const std::string& target, ScreenShot& out) const override {
+            if (!target.empty()) {
+                if (target != "Demo") {
+                    out = ScreenShot{};
+                    out.error = "no window matching '" + target + "'";
+                    return false;
+                }
+                out.width = 640;
+                out.height = 480;
+                out.screen_width = 1280;
+                out.screen_height = 960;
+                out.origin_x = 100;
+                out.origin_y = 50;
+                out.window = "Demo";
+                out.base64 = "CCCC";
+                return true;
+            }
             out.width = 1280;
             out.height = 720;
             out.screen_width = 2560;
@@ -748,6 +819,44 @@ bool test_os_primitives() {
             out.name = "Integrated Camera";
             return true;
         }
+        bool inspect_ui(const std::string& target, UiSnapshot& out) const override {
+            out = UiSnapshot{};
+            out.target = target;
+            if (target == "missing") {
+                out.error = "no window matching 'missing'";
+                return false;
+            }
+            out.source = "accessibility";
+            out.shot = ScreenShot{};
+            out.shot.width = 640;
+            out.shot.height = 480;
+            out.shot.screen_width = 1280;
+            out.shot.screen_height = 960;
+            out.shot.origin_x = 100;
+            out.shot.origin_y = 50;
+            out.shot.window = target;
+            out.shot.base64 = "DDDD";
+            UiElement edit;
+            edit.kind = "editable";
+            edit.role = "entry";
+            edit.x = 10; edit.y = 20; edit.width = 200; edit.height = 30;
+            edit.flags = "F";
+            edit.label = "Search box";
+            UiElement button;
+            button.kind = "button";
+            button.role = "push button";
+            button.x = 220; button.y = 20; button.width = 60; button.height = 30;
+            button.label = "Send";
+            UiElement text;
+            text.kind = "readable";
+            text.role = "static";
+            text.x = 10; text.y = 60; text.width = 100; text.height = 20;
+            text.label = "Hello world";
+            out.elements.push_back(edit);
+            out.elements.push_back(button);
+            out.elements.push_back(text);
+            return true;
+        }
     } shot_os;
     HostToolExecutor vision(root.string());
     vision.set_os(&shot_os);
@@ -764,6 +873,49 @@ bool test_os_primitives() {
     ok = expect(run_tool(vision, kDesktopControlTool, "move 10 20") == "done" &&
                     shot_os.last_call == "input move 20 40",
                 "move is scaled the same way") && ok;
+    // Target capture selects one window through the same primitive, records
+    // its screen origin, and maps clicks into that window (2x + origin).
+    const std::string window_result = run_tool(vision, kScreenshotTool, "Demo");
+    ok = expect(window_result.find("Demo") != std::string::npos &&
+                    window_result.find("640x480") != std::string::npos &&
+                    vision.last_screenshot().window == "Demo" &&
+                    vision.last_screenshot().origin_x == 100 &&
+                    vision.last_screenshot().origin_y == 50 &&
+                    vision.screenshot_seq() == 2,
+                "screenshot with a target captures one window and keeps its origin") && ok;
+    ok = expect(run_tool(vision, kDesktopControlTool, "click 100 50") == "done" &&
+                    shot_os.last_call == "input click 300 150",
+                "desktop_control maps window-capture coordinates into screen space") && ok;
+    ok = expect(run_tool(vision, kScreenshotTool, "missing").find("no window matching") !=
+                    std::string::npos &&
+                    vision.screenshot_seq() == 2,
+                "an unknown window target reports the error and keeps the last shot") && ok;
+    const std::string full_again = run_tool(vision, kScreenshotTool, "");
+    ok = expect(full_again.find("1280x720") != std::string::npos &&
+                    vision.last_screenshot().window.empty() &&
+                    vision.screenshot_seq() == 3,
+                "an empty target captures the full screen") && ok;
+    // UI inspection: elements come with kinds, flags, labels and image-space
+    // coordinates; the capture is kept for the image block and coordinate
+    // mapping just like screenshot.
+    const std::string ui_result = run_tool(vision, kUiInspectTool, "Demo");
+    ok = expect(ui_result.find("accessibility") != std::string::npos &&
+                    ui_result.find("Editable:") != std::string::npos &&
+                    ui_result.find("10,20 200x30 F entry: Search box") != std::string::npos &&
+                    ui_result.find("220,20 60x30 push button: Send") != std::string::npos &&
+                    ui_result.find("10,60 100x20 static: Hello world") != std::string::npos &&
+                    vision.last_screenshot().base64 == "DDDD" &&
+                    vision.last_screenshot().window == "Demo" &&
+                    vision.screenshot_seq() == 4,
+                "ui_inspect returns readable/editable/button elements and keeps the capture") && ok;
+    // Coordinates from ui_inspect map into the window like a screenshot.
+    ok = expect(run_tool(vision, kDesktopControlTool, "click 10 20") == "done" &&
+                    shot_os.last_call == "input click 120 90",
+                "desktop_control maps ui_inspect coordinates into screen space") && ok;
+    ok = expect(run_tool(vision, kUiInspectTool, "missing").find("no window matching") !=
+                        std::string::npos &&
+                    vision.screenshot_seq() == 4,
+                "ui_inspect on an unknown window reports the error and keeps the last capture") && ok;
     const std::string cam_result = run_tool(vision, kCameraTool, "");
     ok = expect(cam_result.find("640x480") != std::string::npos &&
                     cam_result.find("Integrated Camera") != std::string::npos &&

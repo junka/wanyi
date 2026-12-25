@@ -67,7 +67,8 @@ private:
     };
     std::string run(const ToolRequest& request);
     std::string resolve(const std::string& path) const;
-    std::string run_screenshot();
+    std::string run_screenshot(const std::string& args);
+    std::string run_ui_inspect(const std::string& args);
     std::string run_camera();
     std::string run_desktop_control(const std::string& args) const;
     std::string run_grep(const std::string& args) const;

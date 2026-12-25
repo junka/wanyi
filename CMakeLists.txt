@@ -272,7 +272,7 @@ if(AGENT_BUILD_LINUX_DEMO)
         AGENT_TASK_TITLE_CAPACITY=128
         AGENT_TASK_SUMMARY_CAPACITY=1024
         AGENT_TOOL_ARGS_CAPACITY=1024
-        AGENT_TOOL_CATALOG_CAPACITY=24
+        AGENT_TOOL_CATALOG_CAPACITY=32
         AGENT_TOOL_STEP_CAPACITY=12
     )
     if(TARGET agent_http)
@@ -287,6 +287,19 @@ if(AGENT_BUILD_LINUX_DEMO)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(wanyi_host_runtime PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+
+    # Ship the IMAP/SMTP mail helper beside the host binary so the messaging
+    # tool can find it without a source checkout; tests point WANYI_MAIL_SCRIPT
+    # at the source copy.
+    configure_file(platform/host/mail_imap.py
+        ${CMAKE_CURRENT_BINARY_DIR}/mail_imap.py COPYONLY)
+    # The UI inspection helper (accessibility tree + OCR/rectangle fallback)
+    # ships the same way.
+    configure_file(platform/host/ui_inspect.py
+        ${CMAKE_CURRENT_BINARY_DIR}/ui_inspect.py COPYONLY)
+    target_compile_definitions(wanyi_host_runtime PUBLIC
+        WANYI_HOST_MAIL_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/mail_imap.py"
+        WANYI_HOST_UI_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/ui_inspect.py")
 
     add_executable(wanyi_host_agent app/host_agent.cpp)
     target_link_libraries(wanyi_host_agent PRIVATE wanyi_host_runtime)
@@ -702,6 +715,7 @@ if(AGENT_BUILD_TESTS)
     if(TARGET wanyi_host_runtime)
         add_executable(host_agent_tests tests/host_agent_tests.cpp)
         target_link_libraries(host_agent_tests PRIVATE wanyi_host_runtime)
+        target_compile_definitions(host_agent_tests PRIVATE AGENT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
         add_test(NAME host_agent_tests COMMAND host_agent_tests)
     endif()
 

@@ -53,8 +53,11 @@ struct SystemStatus {
 
 // A captured screen frame for the model's vision input. The image is JPEG
 // (downscaled for the model) and base64; screen_width/screen_height are the
-// native display size and width/height the image size, so a point (x, y) in
-// the image maps to screen pixels at (x * screen_width / width, ...).
+// captured source's native size (display, or window) and width/height the
+// image size, so a point (x, y) in the image maps to source pixels at
+// (x * screen_width / width, ...). origin_x/origin_y locate that source on
+// the screen (0,0 for a full-screen capture; the window's top-left for a
+// window capture), so desktop_control clicks land in screen coordinates.
 struct ScreenShot {
     std::string base64;
     std::string media_type = "image/jpeg";
@@ -62,6 +65,12 @@ struct ScreenShot {
     int height = 0;
     int screen_width = 0;
     int screen_height = 0;
+    int origin_x = 0;
+    int origin_y = 0;
+    std::string window;      // captured window title or id; empty for full screen
+    std::string window_id;   // X11 window id for a window capture, if known
+    int pid = 0;             // owning process id for a window capture, if known
+    std::string image_path;  // JPEG file of this capture (for UI inspection/OCR)
     std::string error;
     bool ok() const noexcept { return !base64.empty() && width > 0 && height > 0; }
     double scale_x() const noexcept { return width > 0 ? double(screen_width) / width : 1.0; }
@@ -105,19 +114,67 @@ struct LocationReading {
     std::string ssid;      // active wifi SSID, when known
 };
 
+// One element found by inspect_ui: what it is (readable text, editable field
+// or button-like control), its role from the accessibility tree or the vision
+// fallback, and its rectangle in the captured image's pixel space (the same
+// space desktop_control accepts and screenshot reports).
+struct UiElement {
+    std::string kind;   // "readable" | "editable" | "button"
+    std::string role;   // a11y role (push button, entry, static...) or rect/field/text
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    std::string flags;  // F focused, D disabled, C checked (a11y only; may be empty)
+    std::string label;  // visible text / accessible name, clipped
+    bool focused() const noexcept { return flags.find('F') != std::string::npos; }
+};
+
+// Result of inspect_ui: the elements and the capture they refer to. `shot`
+// is kept so the executor can attach the image to the model and map
+// desktop_control coordinates from it, exactly like `screenshot`.
+struct UiSnapshot {
+    std::string source;   // "accessibility" | "vision" | "none"
+    std::string target;   // window title/id inspected; empty for the screen
+    std::vector<UiElement> elements;
+    ScreenShot shot;
+    std::string error;
+    bool ok() const noexcept { return error.empty() && !elements.empty(); }
+};
+
 class IOsPrimitives {
 public:
     virtual ~IOsPrimitives() = default;
 
     // Vision and desktop control. capture_screen fills a downscaled JPEG of
-    // the primary display; desktop_input applies a mouse/keyboard action:
-    //   move x y | click x y [left|right|double] | click ... | type <text>
+    // the screen: `target` empty captures the primary display; otherwise it
+    // selects one application window by title substring (case-insensitive) or
+    // window id, without needing it in the foreground (occluded or on another
+    // workspace is fine). A window capture maps image pixels back into the
+    // window's screen rectangle (origin_x/origin_y) and reports the window
+    // title in `out.window`. desktop_input applies a mouse/keyboard action:
+    //   move x y | click x y [left|right|double] | type <text>
     //   key <name> | scroll up|down [n] | drag x1 y1 x2 y2
     // Coordinates are in the last screenshot's pixel space (the executor maps
-    // them to screen pixels). Defaults report unsupported.
-    virtual bool capture_screen(ScreenShot& out) const {
+    // them to screen pixels, including the window origin). Defaults report
+    // unsupported.
+    virtual bool capture_screen(const std::string& target, ScreenShot& out) const {
+        (void)target;
         out = ScreenShot{};
         out.error = "screen capture unsupported on this platform";
+        return false;
+    }
+    // Identifies what is readable, editable and button-like on the screen or
+    // in one window (`target` empty = screen, else title substring/window id),
+    // without requiring the window in the foreground. Prefers the platform's
+    // accessibility tree (exact roles, labels and rectangles); where an app
+    // exposes none (some canvas/webviews) it falls back to vision (OCR text
+    // plus rectangle/placeholder heuristics). Fills out.shot with the capture
+    // the coordinates refer to. Defaults report unsupported.
+    virtual bool inspect_ui(const std::string& target, UiSnapshot& out) const {
+        (void)target;
+        out = UiSnapshot{};
+        out.error = "UI inspection unsupported on this platform";
         return false;
     }
     virtual std::string desktop_input(const std::string& command) const {
@@ -168,6 +225,19 @@ public:
 
     // System actions: volume up/down/mute, brightness up/down, lock, suspend.
     virtual std::string system_action(const std::string& action) const = 0;
+
+    // Messaging apps (email, DingTalk): one read/write entry point.
+    //   mail unread [n] | mail recent [n] | mail search <query> | mail read <id>
+    //   mail send <to> | <subject> | <content>
+    //   chat unread | chat recent | chat messages <group|user> [limit]
+    //   chat send <to> | <content>
+    // Reads are bounded and formatted as concise lines; sends are outward
+    // actions (the tool policy asks first). A missing CLI or login returns a
+    // clear error naming the next step.
+    virtual std::string messaging(const std::string& command) const {
+        (void)command;
+        return "messaging unsupported on this platform";
+    }
 };
 
 // Linux desktop implementation (X11/Wayland tools probed at call time).
@@ -184,7 +254,9 @@ public:
     std::string contacts_lookup(const std::string& query) const override;
     std::string location() const override;
     std::string system_action(const std::string& action) const override;
-    bool capture_screen(ScreenShot& out) const override;
+    std::string messaging(const std::string& command) const override;
+    bool capture_screen(const std::string& target, ScreenShot& out) const override;
+    bool inspect_ui(const std::string& target, UiSnapshot& out) const override;
     bool capture_camera(CameraFrame& out) const override;
     std::string desktop_input(const std::string& command) const override;
     LocationReading location_reading() const override;

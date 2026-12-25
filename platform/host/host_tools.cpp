@@ -437,10 +437,11 @@ std::string HostToolExecutor::run_notify(const std::string& args) const {
     return "notified (" + how + "): " + text;
 }
 
-std::string HostToolExecutor::run_screenshot() {
+std::string HostToolExecutor::run_screenshot(const std::string& args) {
     if (os_ == nullptr) return "screen capture unavailable on this platform";
+    const std::string target = trim(args);
     ScreenShot shot;
-    if (!os_->capture_screen(shot)) {
+    if (!os_->capture_screen(target, shot)) {
         return shot.error.empty() ? "screen capture failed" : shot.error;
     }
     last_shot_ = shot;
@@ -448,11 +449,109 @@ std::string HostToolExecutor::run_screenshot() {
     // The image itself goes to the model through the image lookup for the
     // next request; the tool result says what was captured and the mapping so
     // desktop_control coordinates can be read off the image.
-    return "screenshot captured (" + std::to_string(shot.width) + "x" +
-           std::to_string(shot.height) + ", screen " + std::to_string(shot.screen_width) +
+    std::string mapping = "";
+    if (!shot.window.empty()) {
+        mapping = " (window '" + shot.window + "' at screen " +
+                  std::to_string(shot.origin_x) + "," + std::to_string(shot.origin_y) + ")";
+    }
+    return "screenshot captured" + mapping + " (" + std::to_string(shot.width) + "x" +
+           std::to_string(shot.height) + ", source " + std::to_string(shot.screen_width) +
            "x" + std::to_string(shot.screen_height) +
            "): the image is attached to your next message; use its pixel coordinates with "
            "desktop_control";
+}
+
+std::string HostToolExecutor::run_ui_inspect(const std::string& args) {
+    if (os_ == nullptr) return "UI inspection unavailable on this platform";
+    const std::string target = trim(args);
+    UiSnapshot snapshot;
+    if (!os_->inspect_ui(target, snapshot)) {
+        return snapshot.error.empty() ? "UI inspection failed" : snapshot.error;
+    }
+    // The capture behind the element rectangles is attached to the next
+    // inference request via image lookup (same slot as screenshot) and also
+    // becomes the coordinate frame for desktop_control clicks.
+    if (snapshot.shot.ok()) {
+        last_shot_ = snapshot.shot;
+        ++screenshot_seq_;
+    }
+    int readable = 0, editable = 0, button = 0;
+    for (const UiElement& e : snapshot.elements) {
+        if (e.kind == "editable") ++editable;
+        else if (e.kind == "button") ++button;
+        else ++readable;
+    }
+    const ScreenShot& shot = snapshot.shot;
+    std::string header = "ui_inspect (" + snapshot.source + ", " +
+                         std::to_string(snapshot.elements.size()) + " elements: " +
+                         std::to_string(editable) + " editable, " +
+                         std::to_string(button) + " button, " +
+                         std::to_string(readable) + " readable";
+    if (!shot.window.empty()) {
+        header += ", window '" + shot.window + "' at screen " +
+                  std::to_string(shot.origin_x) + "," + std::to_string(shot.origin_y);
+    }
+    header += "): image " + std::to_string(shot.width) + "x" +
+              std::to_string(shot.height) + " attached to your next message. Coordinates are in "
+              "that image's pixels; desktop_control clicks map them back to the screen. "
+              "F=focused, D=disabled, C=checked.";
+    // Upper bound: the tool result is one Text (2 KiB in the host runtime);
+    // keep editable/button elements first, then readable text, in reading
+    // order, within the capacity.
+    std::string out = header;
+    const std::size_t cap = Text{}.capacity() > 64 ? Text{}.capacity() - 1 : 1024;
+    const char* kMarker = "\n... (more elements omitted)";
+    bool truncated = false;
+    const auto omit = [&]() {
+        if (truncated) return;
+        truncated = true;
+        if (out.size() + std::strlen(kMarker) <= cap) out += kMarker;
+        else {
+            const std::size_t keep = cap > std::strlen(kMarker)
+                                         ? cap - std::strlen(kMarker)
+                                         : 0;
+            if (out.size() > keep) out.resize(keep);
+            out += kMarker;
+        }
+    };
+    const auto append_group = [&](const char* kind, const char* heading) {
+        bool printed_heading = false;
+        for (const UiElement& e : snapshot.elements) {
+            if (e.kind != kind) continue;
+            std::string label = e.label;
+            if (label.size() > 80) {
+                // Clip on a UTF-8 boundary; for terminal scrollback the most
+                // recent lines are at the tail, so keep both ends.
+                const auto utf8_back = [](const std::string& s, std::size_t pos) {
+                    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) --pos;
+                    return pos;
+                };
+                const std::size_t tail_start = utf8_back(label, label.size() - 56);
+                const std::size_t head_end = utf8_back(label, 20);
+                label = label.substr(0, head_end) + "..." + label.substr(tail_start);
+            }
+            const std::string line =
+                std::string("\n[") + kind + "] " + std::to_string(e.x) + "," +
+                std::to_string(e.y) + " " + std::to_string(e.width) + "x" +
+                std::to_string(e.height) + (e.flags.empty() ? "" : " " + e.flags) + " " +
+                e.role + ": " + label;
+            if (out.size() + line.size() + std::strlen(kMarker) > cap) {
+                omit();
+                return false;
+            }
+            if (!printed_heading) {
+                out += "\n";
+                out += heading;
+                printed_heading = true;
+            }
+            out += line;
+        }
+        return true;
+    };
+    if (append_group("editable", "Editable:")) {
+        if (append_group("button", "Buttons:")) append_group("readable", "Readable:");
+    }
+    return out;
 }
 
 std::string HostToolExecutor::run_camera() {
@@ -494,7 +593,8 @@ std::string HostToolExecutor::run_desktop_control(const std::string& args) const
             if (end == t.c_str() || *end != '\0') continue;  // keyword like right/double
             const bool x_axis = (scaled % 2) == 0;
             const double factor = x_axis ? last_shot_.scale_x() : last_shot_.scale_y();
-            t = std::to_string(static_cast<long>(std::llround(value * factor)));
+            const long origin = x_axis ? last_shot_.origin_x : last_shot_.origin_y;
+            t = std::to_string(origin + static_cast<long>(std::llround(value * factor)));
             ++scaled;
         }
         text = action;
@@ -675,8 +775,15 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
         if (os_ == nullptr) return "OS primitives unavailable on this platform";
         return os_->system_action(trim(args));
     }
+    if (request.name.equals(kMessagingTool)) {
+        if (os_ == nullptr) return "messaging unavailable on this platform";
+        return os_->messaging(trim(args));
+    }
     if (request.name.equals(kScreenshotTool)) {
-        return run_screenshot();
+        return run_screenshot(args);
+    }
+    if (request.name.equals(kUiInspectTool)) {
+        return run_ui_inspect(args);
     }
     if (request.name.equals(kCameraTool)) {
         return run_camera();

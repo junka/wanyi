@@ -143,6 +143,14 @@ ToolVerdict HostToolPolicy::check(const ToolRequest& request, ToolOrigin origin)
     if (request.name.equals(kSystemActionTool) || request.name.equals(kDesktopControlTool)) {
         return ToolVerdict::ask;
     }
+    // Messaging: reading mail/chat is read-only (allow); sending anything
+    // (mail send / chat send) leaves the device and always asks first.
+    if (request.name.equals(kMessagingTool)) {
+        const std::string text(request.args.c_str(), request.args.size());
+        const bool sending = text.find(" send ") != std::string::npos ||
+                             text.find("send ") == 0;
+        return sending ? ToolVerdict::ask : ToolVerdict::allow;
+    }
     if (c->bucket == CapabilityBucket::confirm || c->effect == CapabilityEffect::outward) {
         // Plugins declared confirm/outward still ask.
         return ToolVerdict::ask;

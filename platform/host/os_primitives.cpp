@@ -19,11 +19,18 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <functional>
+#include <initializer_list>
+#include <vector>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 namespace agent::host {
 namespace {
 namespace json = agent::claude::json;
+
+bool capture_window_screen(const std::string& target, ScreenShot& out);
 
 std::string trim(std::string text) {
     std::size_t b = 0, e = text.size();
@@ -67,10 +74,17 @@ bool have(const char* program) {
 // Runs a shell command with a short timeout and returns trimmed stdout, at
 // most `max_bytes` (a screenshot's base64 is ~100 KB, so callers that stream
 // image data raise the cap).
-std::string capture(const std::string& command, int timeout_s = 3,
+std::string capture(const std::string& command, int timeout_s =3,
                     std::size_t max_bytes = 65536) {
-    const std::string full = "timeout " + std::to_string(timeout_s) + " sh -c " +
-                             shell_quote(command) + " 2>/dev/null";
+    // PATH may include tool chains from the caller (dws lives under ~/.nvm):
+    // pass the current PATH through sh explicitly, since popen's shell starts
+    // from a clean environment on some hosts.
+    const char* path_env = getenv("PATH");
+    const std::string path_prefix = path_env != nullptr && *path_env != '\0'
+                                        ? std::string("PATH='") + path_env + "' "
+                                        : std::string();
+    const std::string full = path_prefix + "timeout " + std::to_string(timeout_s) +
+                             " sh -c " + shell_quote(command) + " 2>/dev/null";
     FILE* pipe = popen(full.c_str(), "r");
     if (pipe == nullptr) return {};
     std::string out;
@@ -849,15 +863,20 @@ LocationReading LinuxOs::location_reading() const {
     return reading;
 }
 
-bool LinuxOs::capture_screen(ScreenShot& out) const {
+bool LinuxOs::capture_screen(const std::string& target, ScreenShot& out) const {
+    if (!trim(target).empty()) return capture_window_screen(target, out);
     out = ScreenShot{};
     if (getenv("DISPLAY") == nullptr && getenv("WAYLAND_DISPLAY") == nullptr) {
         out.error = "no DISPLAY/WAYLAND_DISPLAY for screen capture";
         return false;
     }
-    // Capture, resize to at most kMaxEdge, JPEG-encode and base64 on stdout.
-    // Pillow's ImageGrab works on X11; the display comes from $DISPLAY. The
-    // script goes through a temp file so newlines survive the shell.
+    // Capture, resize to at most kMaxEdge, JPEG-encode on stdout. Pillow's
+    // ImageGrab works on X11; the display comes from $DISPLAY. The capture is
+    // also kept as a JPEG file so UI inspection (OCR) can read it back.
+    static unsigned shot_seq = 0;
+    const std::string image =
+        "/tmp/wanyi_host_shot_" + std::to_string(getpid()) + "_" +
+        std::to_string(shot_seq++) + ".jpg";
     const std::string path = "/tmp/wanyi_host_shot_" + std::to_string(getpid()) + ".py";
     {
         std::ofstream script_file(path);
@@ -873,6 +892,8 @@ bool LinuxOs::capture_screen(ScreenShot& out) const {
             << kMaxEdge << ", " << kMaxEdge << "))\n"
                "buf = io.BytesIO()\n"
                "im.save(buf, format='JPEG', quality=75)\n"
+               "open('"
+            << image << "', 'wb').write(buf.getvalue())\n"
                "print(im.size[0], im.size[1], sw, sh)\n"
                "print(base64.b64encode(buf.getvalue()).decode())\n";
     }
@@ -896,6 +917,7 @@ bool LinuxOs::capture_screen(ScreenShot& out) const {
         out.error = "screen capture returned no image bytes";
         return false;
     }
+    if (access(image.c_str(), R_OK) == 0) out.image_path = image;
     return true;
 }
 
@@ -991,6 +1013,360 @@ bool LinuxOs::capture_camera(CameraFrame& out) const {
     out.device = device;
     out.name = name;
     out.media_type = "image/jpeg";
+    return true;
+}
+
+namespace {
+
+struct WindowInfo {
+    std::string id;
+    std::string title;
+    std::string wm_class;
+    int x = 0, y = 0, width = 0, height = 0;
+    bool viewable = false;
+};
+
+std::string lower_str(std::string text) {
+    for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+// Finds a top-level X11 window by id ("0x...") or by title / WM_CLASS
+// substring (case-insensitive). Uses xwininfo -root -tree (works without
+// focus and for occluded windows; window capture itself reads the window's
+// pixmap). Prefers the largest matching viewable window.
+bool find_window(const std::string& target, WindowInfo& out) {
+    if (getenv("DISPLAY") == nullptr) return false;
+    const std::string needle = lower_str(trim(target));
+    if (needle.empty()) return false;
+    const std::string tree = capture("xwininfo -root -tree", 3, 256 * 1024);
+    if (tree.empty()) return false;
+    std::istringstream lines(tree);
+    std::string line;
+    WindowInfo best;
+    int best_area = -1;
+    int best_score = 0;
+    while (std::getline(lines, line)) {
+        const std::size_t id_pos = line.find("0x");
+        if (id_pos == std::string::npos || id_pos > 8) continue;
+        WindowInfo win;
+        const std::size_t id_end = line.find(' ', id_pos);
+        if (id_end == std::string::npos) continue;
+        win.id = line.substr(id_pos, id_end - id_pos);
+        const std::size_t quote1 = line.find('"', id_end);
+        const std::size_t quote2 = quote1 == std::string::npos ? std::string::npos
+                                                               : line.find('"', quote1 + 1);
+        if (quote1 != std::string::npos && quote2 != std::string::npos) {
+            win.title = line.substr(quote1 + 1, quote2 - quote1 - 1);
+        }
+        const std::size_t paren = line.find('(', quote2 == std::string::npos ? 0 : quote2);
+        std::string geometry_text = paren == std::string::npos ? line : line.substr(paren);
+        const std::size_t gpos = geometry_text.find("  ");
+        if (gpos != std::string::npos) {
+            std::istringstream gs(geometry_text.substr(gpos));
+            std::string dims, abs;
+            if (gs >> dims) {
+                int w = 0, h = 0, dx = 0, dy = 0;
+                if (std::sscanf(dims.c_str(), "%dx%d+%d+%d", &w, &h, &dx, &dy) == 4) {
+                    win.width = w;
+                    win.height = h;
+                    if (gs >> abs) {
+                        int ax = 0, ay = 0;
+                        if (std::sscanf(abs.c_str(), "+%d+%d", &ax, &ay) == 2) {
+                            win.x = ax;
+                            win.y = ay;
+                        }
+                    }
+                }
+            }
+        }
+        // WM_CLASS is the second string in ("class" "instance"); read both.
+        std::string classes;
+        if (paren != std::string::npos) {
+            const std::size_t p2 = line.find(')', paren);
+            classes = lower_str(line.substr(paren, p2 == std::string::npos ? std::string::npos
+                                                                           : p2 - paren));
+        }
+        // Matching priority: exact window id, exact title, WM_CLASS match,
+        // title substring. A window titled "钉钉 CLI - Chrome" must not beat
+        // the app window titled exactly "钉钉".
+        int score = 0;
+        if (lower_str(win.id) == needle) score = 4;
+        else if (!win.title.empty() && lower_str(win.title) == needle) score = 3;
+        else if (classes.find(needle) != std::string::npos) score = 2;
+        else if (!win.title.empty() && lower_str(win.title).find(needle) != std::string::npos) {
+            score = 1;
+        }
+        if (score == 0 || win.width <= 0 || win.height <= 0) continue;
+        if (win.width * win.height < 100 * 100) continue;
+        const int area = win.width * win.height;
+        if (score > best_score || (score == best_score && area > best_area)) {
+            best = win;
+            best_score = score;
+            best_area = area;
+        }
+    }
+    if (best.id.empty()) return false;
+    const std::string info = capture("xwininfo -id " + shell_quote(best.id), 3, 16 * 1024);
+    if (!info.empty()) {
+        std::istringstream is(info);
+        std::string row;
+        while (std::getline(is, row)) {
+            int a = 0, b = 0;
+            if (row.find("Map State:") != std::string::npos) {
+                best.viewable = row.find("IsViewable") != std::string::npos;
+            } else if (row.find("Absolute upper-left X:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &a) == 1) {
+                best.x = a;
+            } else if (row.find("Absolute upper-left Y:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &b) == 1) {
+                best.y = b;
+            } else if (row.find("Width:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &a) == 1) {
+                best.width = a;
+            } else if (row.find("Height:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &b) == 1) {
+                best.height = b;
+            }
+        }
+    }
+    out = best;
+    return true;
+}
+
+// JPEG SOF marker dimensions; 0 when not a JPEG.
+bool jpeg_size(const std::string& bytes, int& width, int& height) {
+    for (std::size_t i = 0; i + 9 < bytes.size(); ++i) {
+        if (static_cast<unsigned char>(bytes[i]) != 0xFF) continue;
+        const unsigned char marker = static_cast<unsigned char>(bytes[i + 1]);
+        if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 &&
+            marker != 0xCC) {
+            height = (static_cast<unsigned char>(bytes[i + 5]) << 8) |
+                     static_cast<unsigned char>(bytes[i + 6]);
+            width = (static_cast<unsigned char>(bytes[i + 7]) << 8) |
+                    static_cast<unsigned char>(bytes[i + 8]);
+            return width > 0 && height > 0;
+        }
+    }
+    return false;
+}
+
+void base64_string(const std::string& bytes, std::string& out, std::size_t max_bytes) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.clear();
+    std::size_t n = bytes.size() < max_bytes ? bytes.size() : max_bytes;
+    out.reserve((n + 2) / 3 * 4);
+    std::size_t i = 0;
+    while (i + 2 < n) {
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) |
+                           (static_cast<unsigned char>(bytes[i + 1]) << 8) |
+                           static_cast<unsigned char>(bytes[i + 2]);
+        out += kTable[(v >> 18) & 63];
+        out += kTable[(v >> 12) & 63];
+        out += kTable[(v >> 6) & 63];
+        out += kTable[v & 63];
+        i += 3;
+    }
+    if (i + 1 == n) {
+        const unsigned v = static_cast<unsigned char>(bytes[i]) << 16;
+        out += kTable[(v >> 18) & 63];
+        out += kTable[(v >> 12) & 63];
+        out += "==";
+    } else if (i + 2 == n) {
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) |
+                           (static_cast<unsigned char>(bytes[i + 1]) << 8);
+        out += kTable[(v >> 18) & 63];
+        out += kTable[(v >> 12) & 63];
+        out += kTable[(v >> 6) & 63];
+        out += '=';
+    }
+}
+
+}  // namespace
+
+// Path to the bundled UI inspection helper script (platform/host/ui_inspect.py).
+std::string ui_script_path() {
+    const char* env = getenv("WANYI_UI_SCRIPT");
+    if (env != nullptr && *env != '\0') return env;
+#ifdef WANYI_HOST_UI_SCRIPT_PATH
+    if (access(WANYI_HOST_UI_SCRIPT_PATH, R_OK) == 0) return WANYI_HOST_UI_SCRIPT_PATH;
+#endif
+    const char* source = getenv("WANYI_SOURCE_DIR");
+    if (source != nullptr && *source != '\0') {
+        const std::string candidate = std::string(source) + "/platform/host/ui_inspect.py";
+        if (access(candidate.c_str(), R_OK) == 0) return candidate;
+    }
+    const char* home = getenv("HOME");
+    if (home != nullptr && *home != '\0') {
+        const std::string candidate = std::string(home) + "/.wanyi-host/ui_inspect.py";
+        if (access(candidate.c_str(), R_OK) == 0) return candidate;
+    }
+    return "platform/host/ui_inspect.py";
+}
+
+namespace {
+
+unsigned win_counter() {
+    static unsigned counter = 0;
+    return counter++;
+}
+
+// Reads _NET_WM_PID from a window; 0 when the property is absent.
+int window_pid(const std::string& id) {
+    const std::string out = capture("xprop -id " + shell_quote(id) + " _NET_WM_PID", 2, 4096);
+    const std::size_t eq = out.find('=');
+    if (eq == std::string::npos) return 0;
+    return std::atoi(out.c_str() + eq + 1);
+}
+
+bool capture_window_screen(const std::string& target, ScreenShot& out) {
+    out = ScreenShot{};
+    if (getenv("DISPLAY") == nullptr) {
+        out.error = "no DISPLAY for window capture";
+        return false;
+    }
+    WindowInfo win;
+    if (!find_window(target, win)) {
+        out.error = "no window matching '" + target + "'";
+        return false;
+    }
+    if (!win.viewable) {
+        out.error = "window '" + win.title + "' (" + win.id + ") is not viewable (minimized?)";
+        return false;
+    }
+    if (!have("ffmpeg")) {
+        out.error = "ffmpeg not available for window capture";
+        return false;
+    }
+    const double scale = std::min(1.0, static_cast<double>(kMaxEdge) /
+                                           std::max(1, std::max(win.width, win.height)));
+    int scaled_width = static_cast<int>(win.width * scale);
+    if ((scaled_width & 1) != 0) ++scaled_width;
+    const std::string path = "/tmp/wanyi_host_win_" + std::to_string(getpid()) + "_" +
+                             std::to_string(win_counter()) + ".jpg";
+    const std::string command =
+        "timeout 8 ffmpeg -hide_banner -loglevel error -f x11grab -window_id " +
+        shell_quote(win.id) + " -framerate 1 -i " + shell_quote(getenv("DISPLAY")) +
+        " -frames:v 1 -vf 'scale=" + std::to_string(scaled_width) + ":-2' -q:v 5 -y " +
+        shell_quote(path);
+    (void)capture(command, 10, 4 * 1024);
+    const std::string bytes = read_binary(path);
+    if (bytes.empty()) {
+        out.error = "window capture produced no image for '" + win.title + "'";
+        return false;
+    }
+    int width = 0, height = 0;
+    if (!jpeg_size(bytes, width, height)) {
+        std::remove(path.c_str());
+        out.error = "window capture has no JPEG dimensions";
+        return false;
+    }
+    base64_string(bytes, out.base64, 4 * 1024 * 1024);
+    out.width = width;
+    out.height = height;
+    out.screen_width = win.width;
+    out.screen_height = win.height;
+    out.origin_x = win.x;
+    out.origin_y = win.y;
+    out.window = win.title.empty() ? win.id : win.title;
+    out.window_id = win.id;
+    out.pid = window_pid(win.id);
+    out.image_path = path;
+    out.media_type = "image/jpeg";
+    return true;
+}
+
+}  // namespace
+
+bool LinuxOs::inspect_ui(const std::string& target, UiSnapshot& out) const {
+    out = UiSnapshot{};
+    out.target = trim(target);
+    // 1. Capture the screen/window first: its geometry drives the rect query
+    // and its image is attached to the model alongside the element list.
+    if (!capture_screen(out.target, out.shot)) {
+        out.error = out.shot.error.empty() ? "UI inspection capture failed" : out.shot.error;
+        return false;
+    }
+    const ScreenShot& shot = out.shot;
+    const std::string script = ui_script_path();
+    if (access(script.c_str(), R_OK) != 0) {
+        out.error = "UI inspection helper missing: " + script;
+        return false;
+    }
+    // 2. Run the helper over the captured image: accessibility tree first,
+    // vision (OCR + rectangle/placeholder) fallback. Coordinates come back in
+    // image space, matching desktop_control and the attached screenshot.
+    const int rect_x = shot.origin_x;
+    const int rect_y = shot.origin_y;
+    const int rect_w = shot.screen_width;
+    const int rect_h = shot.screen_height;
+    const char* py_env = getenv("WANYI_UI_PYTHON");
+    const std::string python = py_env != nullptr && *py_env != '\0' ? py_env : "python3";
+    std::string command = shell_quote(python) + " " + shell_quote(script) + " --rect " +
+                          std::to_string(rect_x) + " " + std::to_string(rect_y) + " " +
+                          std::to_string(rect_w) + " " + std::to_string(rect_h) + " --mode auto";
+    if (!out.target.empty()) {
+        if (shot.pid > 0) command += " --pid " + std::to_string(shot.pid);
+    } else {
+        command += " --full";
+    }
+    if (!shot.image_path.empty() && access(shot.image_path.c_str(), R_OK) == 0) {
+        command += " --image " + shell_quote(shot.image_path) + " --space image --origin " +
+                   std::to_string(shot.origin_x) + " " + std::to_string(shot.origin_y) +
+                   " --scale " + std::to_string(shot.scale_x()) + " " +
+                   std::to_string(shot.scale_y());
+    }
+    if (const char* ocr = getenv("WANYI_OCR_DIR"); ocr != nullptr && *ocr != '\0') {
+        command += " --models " + shell_quote(ocr);
+    }
+    const std::string output = capture(command, 25, 256 * 1024);
+    if (output.empty()) {
+        out.error = "UI inspection returned no elements";
+        return false;
+    }
+    std::istringstream lines(output);
+    std::string line;
+    out.source = "none";
+    while (std::getline(lines, line)) {
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            if (line.find("accessibility+vision") != std::string::npos) {
+                out.source = "accessibility+vision";
+            } else if (line.find("accessibility") != std::string::npos) {
+                out.source = "accessibility";
+            } else if (line.find("vision") != std::string::npos) {
+                out.source = "vision";
+            }
+            continue;
+        }
+        // kind \t role \t x \t y \t w \t h \t flags \t label
+        std::vector<std::string> fields;
+        std::size_t pos = 0;
+        for (int i = 0; i < 7; ++i) {
+            const std::size_t tab = line.find('\t', pos);
+            if (tab == std::string::npos) break;
+            fields.push_back(line.substr(pos, tab - pos));
+            pos = tab + 1;
+        }
+        if (fields.size() < 7) continue;
+        UiElement element;
+        element.kind = fields[0];
+        element.role = fields[1];
+        element.x = std::atoi(fields[2].c_str());
+        element.y = std::atoi(fields[3].c_str());
+        element.width = std::atoi(fields[4].c_str());
+        element.height = std::atoi(fields[5].c_str());
+        element.flags = fields[6];
+        element.label = pos <= line.size() ? line.substr(pos) : std::string();
+        if (element.label.size() > 200) element.label.resize(200);
+        out.elements.push_back(std::move(element));
+    }
+    if (out.elements.empty()) {
+        out.error = "no readable, editable or button elements found";
+        return false;
+    }
+    if (out.source == "none") out.source = "unknown";
     return true;
 }
 
@@ -1148,6 +1524,410 @@ std::string LinuxOs::system_action(const std::string& action) const {
         }
     } while (false);
     return "usage: lock | suspend | volume up|down|mute | brightness up|down";
+}
+
+namespace {
+
+// Runs `dws` with a timeout and returns its JSON stdout (empty on failure).
+// `error` carries the CLI's error message, or why it could not run.
+std::string dws_json(const std::string& args, std::string& error) {
+    if (!have("dws")) {
+        error = "dws CLI not installed (DingTalk Workspace CLI) - install it and run `dws auth login`";
+        return {};
+    }
+    // dws writes JSON errors to stderr; capture both streams.
+    const std::string output = capture("dws " + args + " --format json 2>&1", 30, 256 * 1024);
+    if (output.empty()) {
+        error = "dws returned no output";
+        return {};
+    }
+    // dws reports failures as {"error":{...}} or {"ok":false,"error":{...}}.
+    json::Value root;
+    std::string parse_error;
+    if (json::parse(output, root, parse_error) &&
+        root.kind == json::Value::Kind::object) {
+        const json::Value* err = root.get("error");
+        if (err != nullptr && err->kind == json::Value::Kind::object) {
+            const json::Value* message = err->get("message");
+            error = message != nullptr && !message->str().empty()
+                        ? message->str()
+                        : output.substr(0, 160);
+            const std::size_t hint = error.find("\n  hint:");
+            if (hint != std::string::npos) error.resize(hint);
+            if (error.find("access token") != std::string::npos ||
+                error.find("not logged") != std::string::npos ||
+                error.find("未登录") != std::string::npos) {
+                error = "DingTalk CLI not logged in: run `dws auth login` first";
+            }
+            return {};
+        }
+        const json::Value* ok = root.get("ok");
+        if (ok != nullptr && ok->kind == json::Value::Kind::boolean && !ok->boolean) {
+            error = "dws reported failure";
+            return {};
+        }
+    }
+    return output;
+}
+
+std::string format_dws_items(const std::string& json_text, const char* const* keys,
+                             std::size_t key_count,
+                             const std::function<std::string(const json::Value&)>& format,
+                             std::size_t limit) {
+    json::Value root;
+    std::string error;
+    if (!json::parse(json_text, root, error) || root.kind != json::Value::Kind::object) {
+        return {};
+    }
+    const json::Value* list = nullptr;
+    for (std::size_t i = 0; i < key_count && list == nullptr; ++i) {
+        const json::Value* v = root.get(keys[i]);
+        if (v != nullptr && v->kind == json::Value::Kind::array) list = v;
+    }
+    if (list == nullptr) {
+        const json::Value* result = root.get("result");
+        if (result != nullptr && result->kind == json::Value::Kind::object) {
+            for (std::size_t i = 0; i < key_count && list == nullptr; ++i) {
+                const json::Value* v = result->get(keys[i]);
+                if (v != nullptr && v->kind == json::Value::Kind::array) list = v;
+            }
+        }
+    }
+    if (list == nullptr) return {};
+    std::string out;
+    std::size_t count = 0;
+    for (const json::Value& item : list->array) {
+        if (count >= limit) break;
+        const std::string line = format(item);
+        if (line.empty()) continue;
+        if (!out.empty()) out += "\n";
+        out += line;
+        ++count;
+    }
+    return out;
+}
+
+std::string field_str(const json::Value& item, std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        const json::Value* v = item.get(key);
+        if (v != nullptr && v->kind == json::Value::Kind::string && !v->str().empty()) {
+            return v->str();
+        }
+    }
+    return {};
+}
+
+std::string clip_text(std::string text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) return text;
+    std::size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+    return text.substr(0, cut) + "...";
+}
+
+}  // namespace
+
+namespace {
+
+// Path to the bundled IMAP/SMTP helper script (platform/host/mail_imap.py).
+std::string mail_script_path() {
+    const char* env = getenv("WANYI_MAIL_SCRIPT");
+    if (env != nullptr && *env != '\0') return env;
+    // Host builds copy the script beside the binary (CMake configure_file);
+    // tests and other callers may override WANYI_MAIL_SCRIPT.
+#ifdef WANYI_HOST_MAIL_SCRIPT_PATH
+    if (access(WANYI_HOST_MAIL_SCRIPT_PATH, R_OK) == 0) return WANYI_HOST_MAIL_SCRIPT_PATH;
+#endif
+    const char* source = getenv("WANYI_SOURCE_DIR");
+    if (source != nullptr && *source != '\0') {
+        const std::string candidate = std::string(source) + "/platform/host/mail_imap.py";
+        if (access(candidate.c_str(), R_OK) == 0) return candidate;
+    }
+    return "platform/host/mail_imap.py";
+}
+
+std::string mail_config_path() {
+    const char* env = getenv("WANYI_MAIL_CONFIG");
+    if (env != nullptr && *env != '\0') return env;
+    const char* home = getenv("HOME");
+    if (home != nullptr && *home != '\0') {
+        return std::string(home) + "/.wanyi-host/mail.json";
+    }
+    return {};
+}
+
+// Runs the IMAP/SMTP helper if a config file exists. Returns empty when no
+// config is present (caller falls back to dws).
+std::string mail_via_imap(const std::string& args_line, bool& used) {
+    used = false;
+    const std::string config = mail_config_path();
+    if (config.empty() || access(config.c_str(), R_OK) != 0) return {};
+    if (!have("python3")) return {};
+    used = true;
+    const std::string script = mail_script_path();
+    const std::string cmd = "python3 " + shell_quote(script) + " " + shell_quote(config) + " " +
+                            args_line;
+    std::string output = capture(cmd, 25, 64 * 1024);
+    return trim(output);
+}
+
+// DingTalk outgoing webhook fallback: ~/.wanyi-host/dingtalk.json with
+// {"webhook": "https://oapi.dingtalk.com/robot/send?access_token=...",
+//  "secret": "SEC..."} (secret optional, HMAC-SHA256 sign). Sends a plain text
+// message when chat send has no dws login.
+std::string dingtalk_webhook_path() {
+    const char* env = getenv("WANYI_DINGTALK_CONFIG");
+    if (env != nullptr && *env != '\0') return env;
+    const char* home = getenv("HOME");
+    if (home != nullptr && *home != '\0') {
+        return std::string(home) + "/.wanyi-host/dingtalk.json";
+    }
+    return {};
+}
+
+}  // namespace
+
+std::string LinuxOs::messaging(const std::string& command) const {
+    const auto split = [](const std::string& text, std::size_t count) {
+        std::vector<std::string> parts;
+        std::size_t pos = 0;
+        while (parts.size() + 1 < count) {
+            const std::size_t sp = text.find(' ', pos);
+            if (sp == std::string::npos) break;
+            parts.push_back(trim(text.substr(pos, sp - pos)));
+            pos = sp + 1;
+        }
+        if (pos <= text.size()) parts.push_back(trim(text.substr(pos)));
+        while (parts.size() < count) parts.push_back({});
+        return parts;
+    };
+    const std::string trim_command = trim(command);
+    std::string error;
+    const std::size_t sp = trim_command.find(' ');
+    const std::string kind = sp == std::string::npos ? trim_command : trim_command.substr(0, sp);
+    const std::string rest = sp == std::string::npos ? std::string() : trim(trim_command.substr(sp + 1));
+
+    const auto mail_format = [](const json::Value& item) {
+        const std::string subject = field_str(item, {"subject", "title"});
+        const std::string from = field_str(item, {"from", "sender", "fromName", "senderName"});
+        const std::string date = field_str(item, {"date", "time", "receivedTime", "lastModifiedDateTime"});
+        const std::string id = field_str(item, {"messageId", "id", "threadId"});
+        std::string line = subject.empty() ? "(no subject)" : subject;
+        if (!from.empty()) line += " - " + from;
+        if (!date.empty()) line += " (" + date + ")";
+        if (!id.empty()) line += " id:" + id;
+        return line;
+    };
+    const auto chat_format = [](const json::Value& item) {
+        const std::string title = field_str(item, {"title", "name", "conversationName", "senderName"});
+        const std::string text = field_str(item, {"content", "text", "lastMessage"});
+        const std::string time = field_str(item, {"time", "createTime", "sentTime", "lastMessageTime"});
+        const std::string id = field_str(item, {"openConversationId", "conversationId", "id",
+                                                "messageId"});
+        std::string line;
+        if (!title.empty()) line += title + ": ";
+        line += clip_text(text, 120);
+        if (!time.empty()) line += " (" + time + ")";
+        if (!id.empty()) line += " id:" + id;
+        return line.empty() ? std::string("(empty message)") : line;
+    };
+
+    if (kind == "mail") {
+        std::string sub, rest2;
+        {
+            const std::size_t sp2 = rest.find(' ');
+            sub = sp2 == std::string::npos ? rest : rest.substr(0, sp2);
+            rest2 = sp2 == std::string::npos ? std::string() : trim(rest.substr(sp2 + 1));
+        }
+        // Preferred backend: IMAP/SMTP over Python stdlib when a mail.json is
+        // configured (no vendor CLI or dws login needed). Falls back to dws.
+        if (sub == "unread" || sub == "recent" || sub == "search" || sub == "read" ||
+            sub == "send") {
+            std::string args_line;
+            if (sub == "send") {
+                const auto parts = split(rest2, 3);
+                if (parts[0].empty() || parts[1].empty() || parts[2].empty()) {
+                    return "usage: mail send <to> | <subject> | <content>";
+                }
+                args_line = "send " + shell_quote(parts[0]) + " " + shell_quote(parts[1]) + " " +
+                            shell_quote(parts[2]);
+            } else if (sub == "search") {
+                if (rest2.empty()) return "usage: mail search <query>";
+                args_line = "search " + shell_quote(rest2);
+            } else if (sub == "read") {
+                if (rest2.empty()) return "usage: mail read <messageId>";
+                args_line = "read " + shell_quote(rest2);
+            } else {
+                args_line = sub + " " + shell_quote(rest2.empty() ? "5" : rest2);
+            }
+            bool used = false;
+            const std::string imap_result = mail_via_imap(args_line, used);
+            if (used) {
+                return imap_result.empty() ? "mail failed (no output from IMAP helper)" : imap_result;
+            }
+        }
+        if (sub == "unread" || sub == "recent") {
+            const int requested = rest2.empty() ? 5 : std::atoi(rest2.c_str());
+            const std::size_t limit = static_cast<std::size_t>(std::max(1, std::min(8, requested)));
+            const std::string args = sub == "unread"
+                                         ? "mail +unread-mail --size " + std::to_string(limit)
+                                         : "mail +recent-mail --limit " + std::to_string(limit);
+            const std::string output = dws_json(args, error);
+            if (output.empty()) return "mail failed: " + error;
+            const char* keys[] = {"items", "messages", "threads", "emails", "result"};
+            const std::string lines = format_dws_items(output, keys, 5, mail_format, limit);
+            if (lines.empty()) {
+                json::Value root;
+                std::string parse_error;
+                if (json::parse(output, root, parse_error)) {
+                    const json::Value* err = root.get("error");
+                    if (err != nullptr) {
+                        const std::string message = field_str(*err, {"message"});
+                        return "mail failed: " + (message.empty() ? output.substr(0, 160) : message);
+                    }
+                }
+                return "(no " + sub + " mail)";
+            }
+            return lines;
+        }
+        if (sub == "search") {
+            if (rest2.empty()) return "usage: mail search <query>";
+            const std::string output = dws_json("mail +search-mail --query " + shell_quote(rest2), error);
+            if (output.empty()) return "mail search failed: " + error;
+            const char* keys[] = {"items", "messages", "emails", "result"};
+            const std::string lines = format_dws_items(output, keys, 4, mail_format, 8);
+            return lines.empty() ? "(no matching mail)" : lines;
+        }
+        if (sub == "read") {
+            if (rest2.empty()) return "usage: mail read <messageId>";
+            const std::string output = dws_json("mail +message --id " + shell_quote(rest2), error);
+            if (output.empty()) return "mail read failed: " + error;
+            json::Value root;
+            std::string parse_error;
+            if (!json::parse(output, root, parse_error)) return "mail read failed: bad output";
+            const json::Value* subject = root.get("subject");
+            const json::Value* body = root.get("content");
+            if (body == nullptr) body = root.get("body");
+            if (body == nullptr) body = root.get("text");
+            if (body != nullptr && body->kind == json::Value::Kind::object) body = body->get("content");
+            std::string out;
+            if (subject != nullptr) out = "Subject: " + subject->str() + "\n";
+            if (body != nullptr && body->kind == json::Value::Kind::string) {
+                out += body->str();
+            } else {
+                out += output.substr(0, 400);
+            }
+            return out;
+        }
+        if (sub == "send") {
+            const auto parts = split(rest2, 3);
+            const std::string to = parts[0];
+            const std::string subject = parts[1];
+            const std::string content = parts[2];
+            if (to.empty() || subject.empty() || content.empty()) {
+                return "usage: mail send <to> | <subject> | <content>";
+            }
+            const std::string output =
+                dws_json("mail message send --to " + shell_quote(to) + " --subject " +
+                             shell_quote(subject) + " --content " + shell_quote(content),
+                         error);
+            if (output.empty()) return "mail send failed: " + error;
+            json::Value root;
+            std::string parse_error;
+            if (json::parse(output, root, parse_error)) {
+                const json::Value* err = root.get("error");
+                if (err != nullptr) {
+                    const std::string message = field_str(*err, {"message"});
+                    return "mail send failed: " + (message.empty() ? output.substr(0, 160) : message);
+                }
+            }
+            return "mail sent";
+        }
+        return "usage: mail unread|recent [n] | mail search <q> | mail read <id> | "
+               "mail send <to> | <subject> | <content>";
+    }
+    if (kind == "chat") {
+        std::string sub, rest2;
+        {
+            const std::size_t sp2 = rest.find(' ');
+            sub = sp2 == std::string::npos ? rest : rest.substr(0, sp2);
+            rest2 = sp2 == std::string::npos ? std::string() : trim(rest.substr(sp2 + 1));
+        }
+        if (sub == "unread") {
+            const std::string output = dws_json("chat +unread-chats", error);
+            if (output.empty()) return "chat failed: " + error;
+            const char* keys[] = {"chats", "items", "result"};
+            const std::string lines = format_dws_items(output, keys, 3, chat_format, 8);
+            return lines.empty() ? "(no unread chats)" : lines;
+        }
+        if (sub == "messages") {
+            const auto parts = split(rest2, 2);
+            if (parts[0].empty()) return "usage: chat messages <group|user> [limit]";
+            const int limit = parts[1].empty() ? 5 : std::max(1, std::min(20, std::atoi(parts[1].c_str())));
+            const std::string output = dws_json(
+                "chat +chat-messages --group " + shell_quote(parts[0]) + " --limit " +
+                    std::to_string(limit),
+                error);
+            if (output.empty()) return "chat messages failed: " + error;
+            const char* keys[] = {"messages", "items", "result"};
+            const std::string lines = format_dws_items(output, keys, 3, chat_format,
+                                                       static_cast<std::size_t>(limit));
+            return lines.empty() ? "(no messages or group not found)" : lines;
+        }
+        if (sub == "send") {
+            const auto parts = split(rest2, 2);
+            if (parts[0].empty() || parts[1].empty()) {
+                return "usage: chat send <to> | <content>";
+            }
+            const std::string output =
+                dws_json("chat +dm --to " + shell_quote(parts[0]) + " --content " +
+                             shell_quote(parts[1]),
+                         error);
+            if (output.empty()) {
+                // Fallback: an outgoing robot webhook when configured. (Reading
+                // desktop chats without dws is done visually via screenshot +
+                // desktop_control, not through this endpoint.)
+                const std::string hook_path = dingtalk_webhook_path();
+                std::ifstream hook_in(hook_path);
+                std::string hook_json;
+                if (hook_in) {
+                    std::stringstream buffer;
+                    buffer << hook_in.rdbuf();
+                    hook_json = trim(buffer.str());
+                }
+                json::Value hook;
+                std::string hook_error;
+                if (!hook_json.empty() &&
+                    json::parse(hook_json, hook, hook_error) && hook.get("webhook") != nullptr) {
+                    const std::string url = hook.get("webhook")->str();
+                    if (url.rfind("http", 0) == 0) {
+                        const std::string text = parts[0] + ": " + parts[1];
+                        std::string req = "{\"msgtype\":\"text\",\"text\":{\"content\":";
+                        json::append_string(req, text);
+                        req += "}}";
+                        const std::string out = capture(
+                            "curl -fsS -m 8 -H 'content-type: application/json' -d " +
+                                shell_quote(req) + " " + shell_quote(url),
+                            10, 8 * 1024);
+                        if (!out.empty() && out.find("errcode\":0") != std::string::npos) {
+                            return "message sent to " + parts[0] + " (via robot webhook)";
+                        }
+                        return "chat send failed: " + error +
+                               " (robot webhook failed: " + clip_text(out, 80) + ")";
+                    }
+                }
+                return "chat send failed: " + error;
+            }
+            json::Value root;
+            std::string parse_error;
+            if (json::parse(output, root, parse_error) && root.get("error") != nullptr) {
+                const std::string message = field_str(*root.get("error"), {"message"});
+                return "chat send failed: " + (message.empty() ? output.substr(0, 160) : message);
+            }
+            return "message sent to " + parts[0];
+        }
+        return "usage: chat unread | chat messages <group|user> [limit] | chat send <to> | <content>";
+    }
+    return "usage: messaging mail unread|recent|search|read|send | chat unread|messages|send";
 }
 
 }  // namespace agent::host
