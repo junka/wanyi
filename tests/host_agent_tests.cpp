@@ -783,6 +783,18 @@ bool test_os_primitives() {
     // Screen capture: the executor keeps the last shot for the next request's
     // image block and for coordinate scaling into desktop_control.
     struct ShotOs final : FakeOs {
+        mutable UiActionRequest last_action;
+        mutable int action_calls = 0;
+        bool ui_action(const UiActionRequest& request, UiActionResult& out) const override {
+            last_action = request;
+            ++action_calls;
+            out = UiActionResult{};
+            out.ok = true;
+            out.how = request.action == "set_text" || request.action == "type" ? "keyboard"
+                                                                             : "accessibility";
+            out.detail = request.action + " on " + request.element.label;
+            return true;
+        }
         bool capture_screen(const std::string& target, ScreenShot& out) const override {
             if (!target.empty()) {
                 if (target != "Demo") {
@@ -901,13 +913,13 @@ bool test_os_primitives() {
     const std::string ui_result = run_tool(vision, kUiInspectTool, "Demo");
     ok = expect(ui_result.find("accessibility") != std::string::npos &&
                     ui_result.find("Editable:") != std::string::npos &&
-                    ui_result.find("10,20 200x30 F entry: Search box") != std::string::npos &&
-                    ui_result.find("220,20 60x30 push button: Send") != std::string::npos &&
-                    ui_result.find("10,60 100x20 static: Hello world") != std::string::npos &&
+                    ui_result.find("[e1 editable] 10,20 200x30 F entry: Search box") != std::string::npos &&
+                    ui_result.find("[e2 button] 220,20 60x30 push button: Send") != std::string::npos &&
+                    ui_result.find("[e3 readable] 10,60 100x20 static: Hello world") != std::string::npos &&
                     vision.last_screenshot().base64 == "DDDD" &&
                     vision.last_screenshot().window == "Demo" &&
                     vision.screenshot_seq() == 4,
-                "ui_inspect returns readable/editable/button elements and keeps the capture") && ok;
+                "ui_inspect returns readable/editable/button elements with ids and keeps the capture") && ok;
     // Coordinates from ui_inspect map into the window like a screenshot.
     ok = expect(run_tool(vision, kDesktopControlTool, "click 10 20") == "done" &&
                     shot_os.last_call == "input click 120 90",
@@ -916,6 +928,52 @@ bool test_os_primitives() {
                         std::string::npos &&
                     vision.screenshot_seq() == 4,
                 "ui_inspect on an unknown window reports the error and keeps the last capture") && ok;
+    // ui_control acts on an element id from the fresh snapshot: the element
+    // rectangle is mapped to screen pixels (2x + window origin) before the OS
+    // call, and text is forwarded for set_text/type.
+    const std::string click_ui = run_tool(vision, kUiControlTool, "click e2");
+    ok = expect(click_ui.find("ui_control click on e2") != std::string::npos &&
+                    click_ui.find("Send") != std::string::npos &&
+                    click_ui.find("via accessibility") != std::string::npos &&
+                    shot_os.action_calls == 1 &&
+                    shot_os.last_action.action == "click" &&
+                    shot_os.last_action.element.x == 540 &&
+                    shot_os.last_action.element.y == 90 &&
+                    shot_os.last_action.element.width == 120 &&
+                    shot_os.last_action.element.height == 60 &&
+                    shot_os.last_action.window == "Demo" &&
+                    shot_os.last_action.x == 100 && shot_os.last_action.y == 50 &&
+                    shot_os.last_action.width == 1280 && shot_os.last_action.height == 960,
+                "ui_control maps the element rectangle to screen pixels and calls the OS action") && ok;
+    // After an action, the old snapshot is stale: ids must be refreshed.
+    ok = expect(run_tool(vision, kUiControlTool, "click e2").find("ui_inspect first") !=
+                    std::string::npos &&
+                    shot_os.action_calls == 1,
+                "ui_control refuses ids from a stale snapshot") && ok;
+    run_tool(vision, kUiInspectTool, "Demo");
+    const std::string fill_ui = run_tool(vision, kUiControlTool, "set_text e1 | 你好 world");
+    ok = expect(fill_ui.find("ui_control set_text on e1") != std::string::npos &&
+                    fill_ui.find("via keyboard") != std::string::npos &&
+                    shot_os.action_calls == 2 &&
+                    shot_os.last_action.action == "set_text" &&
+                    shot_os.last_action.text == "你好 world" &&
+                    shot_os.last_action.element.x == 120 &&
+                    shot_os.last_action.element.y == 90,
+                "ui_control set_text forwards the text and the mapped element box") && ok;
+    run_tool(vision, kUiInspectTool, "Demo");
+    ok = expect(run_tool(vision, kUiControlTool, "click e99").find("unknown element id") !=
+                    std::string::npos &&
+                    run_tool(vision, kUiControlTool, "bogus e1").find("unknown ui_control action") !=
+                        std::string::npos,
+                "ui_control rejects unknown ids and actions") && ok;
+    // A disabled element is refused (the OS reports it; the fake OS is always
+    // enabled, so check through a disabled fake element).
+    HostToolPolicy ui_policy(host_capabilities());
+    ToolRequest ui_req;
+    ui_req.name.assign(kUiControlTool);
+    ui_req.args.assign("click e1");
+    ok = expect(ui_policy.check(ui_req, ToolOrigin::model) == ToolVerdict::ask,
+                "ui_control asks the user first (mutating UI action)") && ok;
     const std::string cam_result = run_tool(vision, kCameraTool, "");
     ok = expect(cam_result.find("640x480") != std::string::npos &&
                     cam_result.find("Integrated Camera") != std::string::npos &&
@@ -1075,6 +1133,169 @@ bool test_sleep_consolidation() {
 
 }  // namespace
 
+bool test_app_knowledge() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_app_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    bool ok = true;
+    {
+        AppNote note;
+        note.app = "钉钉";
+        note.window = "钉钉";
+        ScreenShot shot;
+        shot.width = 1280;
+        shot.height = 640;
+        shot.window = "钉钉";
+        UiElement msg;
+        msg.kind = "button";
+        msg.role = "menu item";
+        msg.label = "消息";
+        msg.x = 10; msg.y = 90; msg.width = 180; msg.height = 36;
+        refresh_level(note, {}, "钉钉", {msg}, shot, "2026-12-25 15:30", "2026-12-25");
+        record_click(note, {}, msg, shot, "2026-12-25 15:31", "2026-12-25");
+        record_click(note, {}, msg, shot, "2026-12-25 15:32", "2026-12-25");
+        ok = expect(note.levels.size() == 1 && note.levels[0].elements.size() == 1 &&
+                        note.levels[0].elements[0].clicks == 2,
+                    "app knowledge: refresh records elements and clicks accumulate") && ok;
+        const std::string yaml = app_note_to_yaml(note);
+        AppNote back;
+        ok = expect(parse_app_note(yaml, back) && back.app == "钉钉" &&
+                        back.levels.size() == 1 && back.levels[0].elements.size() == 1 &&
+                        back.levels[0].elements[0].label == "消息" &&
+                        back.levels[0].elements[0].clicks == 2 &&
+                        back.levels[0].elements[0].x > 0.07 &&
+                        back.levels[0].elements[0].x < 0.08,
+                    "app knowledge YAML round-trips levels, relative coordinates and clicks") && ok;
+        ok = expect(save_app_note(root.string(), note) &&
+                        fs::exists(app_knowledge_path(root.string(), "钉钉")),
+                    "app knowledge file is written under the app directory") && ok;
+        AppNote reloaded;
+        ok = expect(load_app_note(root.string(), "钉钉", reloaded) &&
+                        reloaded.levels.size() == 1 && reloaded.levels[0].elements[0].clicks == 2,
+                    "app knowledge reloads from disk") && ok;
+        // A level is addressed by its click path.
+        AppNote tree;
+        tree.app = "钉钉";
+        ScreenShot full;
+        full.width = 1280; full.height = 640; full.window = "钉钉";
+        UiElement tab;
+        tab.kind = "button"; tab.role = "page tab"; tab.label = "未读";
+        tab.x = 200; tab.y = 10; tab.width = 80; tab.height = 30;
+        refresh_level(tree, {"消息"}, "钉钉", {msg, tab}, full, "now", "today");
+        refresh_level(tree, {"消息", "未读"}, "钉钉", {msg, tab},
+                      full, "now", "today");
+        ok = expect(tree.levels.size() == 2 && find_level(tree, {"消息"}) != nullptr &&
+                        find_level(tree, {"消息", "未读"}) != nullptr &&
+                        find_level(tree, {"不存在"}) == nullptr &&
+                        path_join({"消息", "未读"}) == "消息 / 未读" &&
+                        path_from_string("消息 / 未读") == std::vector<std::string>({"消息", "未读"}),
+                    "levels are addressed by click path and path helpers round-trip") && ok;
+        // Refreshing a level after a tab switch keeps click counts for
+        // elements still present and replaces the rest.
+        UiElement fresh;
+        fresh.kind = "readable"; fresh.role = "static"; fresh.label = "新消息1";
+        fresh.x = 40; fresh.y = 150; fresh.width = 100; fresh.height = 20;
+        refresh_level(tree, {"消息", "未读"}, "钉钉", {msg, fresh}, full, "later", "2026-12-26");
+        const AppLevelNote* child = find_level(tree, {"消息", "未读"});
+        ok = expect(child != nullptr && child->elements.size() == 2 &&
+                        child->elements[0].label == "消息" && child->elements[0].clicks == 0 &&
+                        child->elements[1].label == "新消息1",
+                    "refreshing a tab child level updates its elements") && ok;
+        // Navigation vs tab classification.
+        ok = expect(is_navigation_role("button", "page tab") &&
+                        is_navigation_role("button", "menu item") &&
+                        !is_navigation_role("button", "push button") &&
+                        is_tab_role("button", "page tab") &&
+                        !is_tab_role("editable", "entry"),
+                    "tab/menu roles are classified as navigation") && ok;
+        // Changed-view detection: same labels -> similar, replaced -> different.
+        std::vector<UiElement> same = {msg, tab};
+        std::vector<UiElement> other = {fresh};
+        ok = expect(label_similarity(tree.levels[0].elements, same) > 0.9 &&
+                        label_similarity(tree.levels[0].elements, other) < 0.6,
+                    "label similarity detects whether a click changed the view") && ok;
+        save_app_note(root.string(), tree);
+        const std::string found = search_app_knowledge(root.string(), "钉钉", "新消息", 10);
+        ok = expect(found.find("新消息1") != std::string::npos &&
+                        found.find("clicks=") != std::string::npos &&
+                        list_app_knowledge(root.string()).find("钉钉:") != std::string::npos,
+                    "app knowledge search and list return the learned elements") && ok;
+        ok = expect(search_app_knowledge(root.string(), "钉钉", "不存在的内容", 10).empty(),
+                    "app knowledge search returns nothing for an unknown term") && ok;
+    }
+    // Executor integration: inspect + click learns the root level, a tab click
+    // opens a child level, and the next inspect refreshes it.
+    struct LearnOs final : IOsPrimitives {
+        mutable int inspects = 0;
+        std::string notify(const std::string&, const std::string&) const override { return "ok"; }
+        std::string get_clipboard() const override { return {}; }
+        std::string set_clipboard(const std::string&) const override { return "copied"; }
+        std::string open_url(const std::string&) const override { return "opened"; }
+        std::string system_info(SystemStatus*) const override { return {}; }
+        std::string calendar_lookup(const std::string&) const override { return {}; }
+        std::string contacts_lookup(const std::string&) const override { return {}; }
+        std::string location() const override { return "timezone: UTC"; }
+        std::string system_action(const std::string&) const override { return "done"; }
+        bool inspect_ui(const std::string& target, UiSnapshot& out) const override {
+            out = UiSnapshot{};
+            out.target = target;
+            out.source = "accessibility";
+            out.shot.width = 1280; out.shot.height = 640;
+            out.shot.screen_width = 1280; out.shot.screen_height = 640;
+            out.shot.window = "演示应用"; out.shot.base64 = "AAAA";
+            UiElement tab;
+            tab.kind = "button"; tab.role = "page tab"; tab.label = "未读";
+            tab.x = 200; tab.y = 10; tab.width = 80; tab.height = 30;
+            UiElement msg;
+            msg.kind = "button"; msg.role = "menu item"; msg.label = "消息";
+            msg.x = 10; msg.y = 90; msg.width = 180; msg.height = 36;
+            out.elements = {msg, tab};
+            if (++inspects > 1) {
+                UiElement item;
+                item.kind = "readable"; item.role = "static"; item.label = "新消息1";
+                item.x = 40; item.y = 150; item.width = 100; item.height = 20;
+                out.elements.push_back(item);
+            }
+            return true;
+        }
+        bool ui_action(const UiActionRequest&, UiActionResult& out) const override {
+            out = UiActionResult{};
+            out.ok = true;
+            out.how = "accessibility";
+            out.detail = "do_action click";
+            return true;
+        }
+    } learn_os;
+    const fs::path app_home = root / "home";
+    HostToolExecutor tools(app_home.string());
+    tools.set_os(&learn_os);
+    tools.set_home(app_home.string());
+    const std::string first = run_tool(tools, kUiInspectTool, "演示应用");
+    ok = expect(first.find("level") == std::string::npos,
+                "the root level has no path label") && ok;
+    run_tool(tools, kUiControlTool, "click e2");  // tab '未读'
+    const std::string second = run_tool(tools, kUiInspectTool, "演示应用");
+    ok = expect(second.find("level 未读") != std::string::npos,
+                "a tab click learns the child level on the next inspect") && ok;
+    const std::string listing = run_tool(tools, kAppKnowledgeTool, "list");
+    ok = expect(listing.find("演示应用:") != std::string::npos &&
+                    listing.find("2 levels") != std::string::npos,
+                "executor writes the learned app tree to app_knowledge") && ok;
+    const std::string search = run_tool(tools, kAppKnowledgeTool, "search 新消息");
+    ok = expect(search.find("演示应用 | 未读 |") != std::string::npos &&
+                    search.find("新消息1") != std::string::npos,
+                "app_knowledge search finds the learned child-level element") && ok;
+    HostToolPolicy policy(host_capabilities());
+    ToolRequest request;
+    request.name.assign(kAppKnowledgeTool);
+    request.args.assign("list");
+    ok = expect(policy.check(request, ToolOrigin::model) == ToolVerdict::allow,
+                "app_knowledge is read-only and allowed") && ok;
+    fs::remove_all(root, ec);
+    return ok;
+}
+
 int main() {
     bool ok = test_capabilities();
     ok = test_tools() && ok;
@@ -1086,6 +1307,7 @@ int main() {
     ok = test_skills() && ok;
     ok = test_plugins() && ok;
     ok = test_sleep_consolidation() && ok;
+    ok = test_app_knowledge() && ok;
     if (!ok) {
         return 1;
     }

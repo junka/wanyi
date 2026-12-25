@@ -393,6 +393,23 @@ std::string find_calendar(const std::filesystem::path& root, const std::string& 
 
 constexpr int kMaxEdge = 1280;
 
+// Layout of Xlib's XClientMessageEvent, filled field by field for a
+// dlopen'd libX11 XSendEvent (we do not link X11 headers here).
+struct XClientMessageEventLayout {
+    int type;
+    int pad0;
+    unsigned long serial;
+    int send_event;
+    int pad1;
+    void* display;
+    unsigned long window;
+    unsigned long message_type;
+    int format;
+    int pad2;
+    long data[5];
+};
+static_assert(sizeof(XClientMessageEventLayout) == 96, "XClientMessageEvent layout");
+
 struct XTestApi {
     void* x11 = nullptr;
     void* xtst = nullptr;
@@ -404,6 +421,16 @@ struct XTestApi {
     void (*key)(void*, unsigned int, int, unsigned long) = nullptr;
     unsigned long (*keysym_to_keycode)(void*, unsigned long) = nullptr;
     unsigned long (*string_to_keysym)(const char*) = nullptr;
+    // Window restacking/focusing (optional, used before pointer fallbacks).
+    void (*raise_win)(void*, unsigned long) = nullptr;
+    void (*set_focus)(void*, unsigned long, int, unsigned long) = nullptr;
+    // Returns the parent window (client windows live under a WM frame in
+    // reparenting window managers, so raising the client alone does nothing).
+    int (*query_tree)(void*, unsigned long, unsigned long*, unsigned long*, unsigned long**,
+                      unsigned int*) = nullptr;
+    int (*send_event)(void*, unsigned long, int, long, void*) = nullptr;
+    unsigned long (*intern_atom)(void*, const char*, int) = nullptr;
+    int (*free_mem)(void*) = nullptr;
 
     bool load() {
         if (x11 != nullptr) return true;
@@ -420,6 +447,12 @@ struct XTestApi {
             reinterpret_cast<decltype(keysym_to_keycode)>(dlsym(x11, "XKeysymToKeycode"));
         string_to_keysym =
             reinterpret_cast<decltype(string_to_keysym)>(dlsym(x11, "XStringToKeysym"));
+        raise_win = reinterpret_cast<decltype(raise_win)>(dlsym(x11, "XRaiseWindow"));
+        set_focus = reinterpret_cast<decltype(set_focus)>(dlsym(x11, "XSetInputFocus"));
+        query_tree = reinterpret_cast<decltype(query_tree)>(dlsym(x11, "XQueryTree"));
+        send_event = reinterpret_cast<decltype(send_event)>(dlsym(x11, "XSendEvent"));
+        intern_atom = reinterpret_cast<decltype(intern_atom)>(dlsym(x11, "XInternAtom"));
+        free_mem = reinterpret_cast<decltype(free_mem)>(dlsym(x11, "XFree"));
         return usable();
     }
     bool usable() const {
@@ -466,6 +499,11 @@ std::string keysym_name(const std::string& key) {
     if (key == "end") return "End";
     if (key == "pageup") return "Prior";
     if (key == "pagedown") return "Next";
+    // Modifier aliases (XStringToKeysym wants the full keysym names).
+    if (key == "ctrl" || key == "control") return "Control_L";
+    if (key == "alt") return "Alt_L";
+    if (key == "shift") return "Shift_L";
+    if (key == "super" || key == "win" || key == "meta") return "Super_L";
     return key;
 }
 
@@ -1087,6 +1125,9 @@ bool find_window(const std::string& target, WindowInfo& out) {
             classes = lower_str(line.substr(paren, p2 == std::string::npos ? std::string::npos
                                                                            : p2 - paren));
         }
+        // Mutter's window-frame wrapper carries the client title too; skip it
+        // so the capture and coordinates refer to the application window.
+        if (classes.find("mutter-x11-frames") != std::string::npos) continue;
         // Matching priority: exact window id, exact title, WM_CLASS match,
         // title substring. A window titled "钉钉 CLI - Chrome" must not beat
         // the app window titled exactly "钉钉".
@@ -1368,6 +1409,256 @@ bool LinuxOs::inspect_ui(const std::string& target, UiSnapshot& out) const {
     }
     if (out.source == "none") out.source = "unknown";
     return true;
+}
+
+bool LinuxOs::ui_action(const UiActionRequest& request, UiActionResult& out) const {
+    out = UiActionResult{};
+    const UiElement& element = request.element;
+    const std::string action = trim(request.action);
+    if (action.empty()) {
+        out.error = "missing UI action";
+        return false;
+    }
+    if (action != "click" && action != "right_click" && action != "double_click" &&
+        action != "activate" && action != "focus" && action != "set_text" &&
+        action != "type") {
+        out.error = "unknown UI action '" + action + "'";
+        return false;
+    }
+    if (element.disabled() && action != "focus") {
+        out.error = "element is disabled: " + element.label;
+        return false;
+    }
+    // The executor passes screen-pixel coordinates. 1. Try the element's own
+    // accessibility action (AT-SPI do_action / grab_focus / set_text_contents)
+    // when the helper and accessibility are available.
+    const std::string script = ui_script_path();
+    const char* py_env = getenv("WANYI_UI_PYTHON");
+    const std::string python = py_env != nullptr && *py_env != '\0' ? py_env : "python3";
+    if (access(script.c_str(), R_OK) == 0) {
+        std::string command = shell_quote(python) + " " + shell_quote(script) + " --rect " +
+                              std::to_string(request.x) + " " + std::to_string(request.y) + " " +
+                              std::to_string(request.width) + " " + std::to_string(request.height) +
+                              " --act " + shell_quote(action) + " --elem-rect " +
+                              std::to_string(element.x) + " " + std::to_string(element.y) + " " +
+                              std::to_string(element.width) + " " +
+                              std::to_string(element.height) + " --elem-role " +
+                              shell_quote(element.role) + " --elem-label " +
+                              shell_quote(element.label) + " --text " + shell_quote(request.text);
+        if (request.pid > 0) command += " --pid " + std::to_string(request.pid);
+        if (request.window.empty()) command += " --full";
+        const std::string output = capture(command, 12, 16 * 1024);
+        // Answer: "yes\t<how>\t<detail>" or "no\t<how>\t<reason>".
+        if (output.rfind("yes\t", 0) == 0) {
+            const std::size_t t1 = output.find('\t');
+            const std::size_t t2 = output.find('\t', t1 + 1);
+            out.ok = true;
+            out.how = t2 == std::string::npos ? output.substr(t1 + 1)
+                                              : output.substr(t1 + 1, t2 - t1 - 1);
+            out.detail = t2 == std::string::npos ? std::string() : output.substr(t2 + 1);
+            return true;
+        }
+    }
+    // 2. Fallback: pointer/keyboard input at the element's center. Bring the
+    // inspected window to the front and give it focus first when known, so
+    // the typed text / click reaches it even if it was behind another window.
+    XTestApi& api = xtest_api();
+    if (!api.load() || !api.usable()) {
+        out.error = "XTest unavailable (libX11 or libXtst missing)";
+        return false;
+    }
+    const char* display_env = getenv("DISPLAY");
+    if (display_env == nullptr) {
+        out.error = "no DISPLAY for UI action";
+        return false;
+    }
+    void* display = api.open_display(display_env);
+    if (display == nullptr) {
+        out.error = "cannot open X display";
+        return false;
+    }
+    const auto focus_window = [&]() {
+        if (request.window_id.empty()) return;
+        const unsigned long wid = std::strtoul(request.window_id.c_str(), nullptr, 0);
+        if (wid == 0) return;
+        // Reparenting window managers wrap each client in a frame window, so
+        // the top-level window to raise is the client's outermost ancestor.
+        unsigned long top = wid;
+        if (api.query_tree != nullptr) {
+            for (int depth = 0; depth < 8; ++depth) {
+                unsigned long root = 0, parent = 0;
+                unsigned long* children = nullptr;
+                unsigned int count = 0;
+                if (!api.query_tree(display, top, &root, &parent, &children, &count)) break;
+                if (children != nullptr && api.free_mem != nullptr) api.free_mem(children);
+                if (parent == 0 || parent == root) break;
+                top = parent;
+            }
+        }
+        if (api.raise_win != nullptr) api.raise_win(display, top);
+        if (api.set_focus != nullptr) api.set_focus(display, wid, 2 /* RevertToParent */, 0);
+        // Ask the window manager to activate the window too: raise alone does
+        // not move keyboard focus or the WM's active-window bookkeeping.
+        if (api.send_event != nullptr && api.intern_atom != nullptr) {
+            unsigned long root = 0, parent = 0;
+            unsigned long* children = nullptr;
+            unsigned int count = 0;
+            if (api.query_tree(display, wid, &root, &parent, &children, &count) && root != 0) {
+                if (children != nullptr && api.free_mem != nullptr) api.free_mem(children);
+            }
+            const unsigned long atom =
+                api.intern_atom(display, "_NET_ACTIVE_WINDOW", 0 /* False */);
+            if (atom != 0 && root != 0) {
+                XClientMessageEventLayout ev{};
+                ev.type = 33;  // ClientMessage
+                ev.send_event = 0;
+                ev.display = display;
+                ev.window = wid;
+                ev.message_type = atom;
+                ev.format = 32;
+                ev.data[0] = 1;  // source indication: application
+                ev.data[1] = 0;  // CurrentTime
+                const long mask = (1L << 20) | (1L << 19);  // SubstructureRedirect | Notify
+                (void)api.send_event(display, root, 0 /* False */, mask, &ev);
+            }
+        }
+        api.flush(display);
+        usleep(80000);
+    };
+    const int cx = element.center_x();
+    const int cy = element.center_y();
+    const auto press_key = [&](const std::string& name) {
+        const std::string key_name = keysym_name(name);
+        const unsigned long sym = api.string_to_keysym(key_name.c_str());
+        if (sym == 0) return false;
+        const unsigned long code = api.keysym_to_keycode(display, sym);
+        if (code == 0) return false;
+        api.key(display, static_cast<unsigned int>(code), 1, 0);
+        api.key(display, static_cast<unsigned int>(code), 0, 0);
+        api.flush(display);
+        usleep(15000);
+        return true;
+    };
+    // Type text via the X clipboard when the target is an editable field:
+    // synthesizing Unicode codepoints through XStringToKeysym only covers
+    // Latin-1. Falls back to per-character key events when no clipboard tool
+    // is installed.
+    const auto type_text = [&](const std::string& text) {
+        if (text.empty()) return true;
+        bool ascii = true;
+        for (unsigned char c : text) {
+            if (c < 0x20 || c > 0x7E) {
+                ascii = false;
+                break;
+            }
+        }
+        if (!ascii) {
+            const std::string previous = get_clipboard();
+            const std::string copied = set_clipboard(text);
+            if (copied.rfind("copied", 0) == 0) {
+                // ctrl+c is the paste chord on X11/XTerm/GTK/Qt/CEF.
+                const std::string ctrl = keysym_name("ctrl");
+                const std::string v = keysym_name("v");
+                const unsigned long ctrl_sym = api.string_to_keysym(ctrl.c_str());
+                const unsigned long v_sym = api.string_to_keysym(v.c_str());
+                const unsigned long ctrl_code =
+                    ctrl_sym != 0 ? api.keysym_to_keycode(display, ctrl_sym) : 0;
+                const unsigned long v_code =
+                    v_sym != 0 ? api.keysym_to_keycode(display, v_sym) : 0;
+                if (ctrl_code != 0 && v_code != 0) {
+                    api.key(display, static_cast<unsigned int>(ctrl_code), 1, 0);
+                    api.flush(display);
+                    api.key(display, static_cast<unsigned int>(v_code), 1, 0);
+                    api.key(display, static_cast<unsigned int>(v_code), 0, 0);
+                    api.flush(display);
+                    api.key(display, static_cast<unsigned int>(ctrl_code), 0, 0);
+                    api.flush(display);
+                    usleep(120000);
+                    if (!previous.empty()) (void)set_clipboard(previous);
+                    return true;
+                }
+                if (!previous.empty()) (void)set_clipboard(previous);
+            }
+        }
+        for (char c : text) {
+            if (!press_key(c == ' ' ? "space" : std::string(1, c))) {
+                // Non-ASCII fallback: skip characters X cannot map.
+            }
+        }
+        return true;
+    };
+    const auto select_all_and_delete = [&]() {
+        const std::string ctrl = keysym_name("ctrl");
+        const std::string a = keysym_name("a");
+        const unsigned long ctrl_sym = api.string_to_keysym(ctrl.c_str());
+        const unsigned long a_sym = api.string_to_keysym(a.c_str());
+        const unsigned long ctrl_code =
+            ctrl_sym != 0 ? api.keysym_to_keycode(display, ctrl_sym) : 0;
+        const unsigned long a_code = a_sym != 0 ? api.keysym_to_keycode(display, a_sym) : 0;
+        if (ctrl_code != 0 && a_code != 0) {
+            api.key(display, static_cast<unsigned int>(ctrl_code), 1, 0);
+            api.flush(display);
+            api.key(display, static_cast<unsigned int>(a_code), 1, 0);
+            api.key(display, static_cast<unsigned int>(a_code), 0, 0);
+            api.flush(display);
+            api.key(display, static_cast<unsigned int>(ctrl_code), 0, 0);
+            api.flush(display);
+            usleep(20000);
+            press_key("BackSpace");
+        }
+    };
+    const auto click_at = [&](const int x, const int y, const unsigned button, const int clicks) {
+        api.motion(display, -1, x, y, 0);
+        api.flush(display);
+        usleep(30000);
+        for (int i = 0; i < clicks; ++i) {
+            api.button(display, button, 1, 0);
+            api.button(display, button, 0, 0);
+            api.flush(display);
+            usleep(50000);
+        }
+    };
+    focus_window();
+    if (action == "click" || action == "activate") {
+        click_at(cx, cy, 1, 1);
+        out.ok = true;
+        out.how = "pointer";
+        out.detail = "click at " + std::to_string(cx) + "," + std::to_string(cy);
+    } else if (action == "right_click") {
+        click_at(cx, cy, 3, 1);
+        out.ok = true;
+        out.how = "pointer";
+        out.detail = "right click at " + std::to_string(cx) + "," + std::to_string(cy);
+    } else if (action == "double_click") {
+        click_at(cx, cy, 1, 2);
+        out.ok = true;
+        out.how = "pointer";
+        out.detail = "double click at " + std::to_string(cx) + "," + std::to_string(cy);
+    } else if (action == "focus") {
+        click_at(cx, cy, 1, 1);
+        out.ok = true;
+        out.how = "pointer";
+        out.detail = "click to focus at " + std::to_string(cx) + "," + std::to_string(cy);
+    } else if (action == "set_text") {
+        click_at(cx, cy, 1, 1);
+        usleep(80000);
+        select_all_and_delete();
+        type_text(request.text);
+        out.ok = true;
+        out.how = "keyboard";
+        out.detail = "click, select-all, type " + std::to_string(request.text.size()) + " bytes at " +
+                     std::to_string(cx) + "," + std::to_string(cy);
+    } else if (action == "type") {
+        click_at(cx, cy, 1, 1);
+        usleep(80000);
+        type_text(request.text);
+        out.ok = true;
+        out.how = "keyboard";
+        out.detail = "click and type " + std::to_string(request.text.size()) + " bytes at " +
+                     std::to_string(cx) + "," + std::to_string(cy);
+    }
+    api.close_display(display);
+    return out.ok;
 }
 
 std::string LinuxOs::desktop_input(const std::string& command) const {

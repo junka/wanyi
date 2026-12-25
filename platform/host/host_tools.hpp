@@ -8,6 +8,7 @@
 
 #include "agent/platform.hpp"
 #include "agent/long_term_memory.hpp"
+#include "app_knowledge.hpp"
 #include "hooks.hpp"
 #include "os_primitives.hpp"
 #include "plugin.hpp"
@@ -17,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace agent::host {
 
@@ -69,6 +71,13 @@ private:
     std::string resolve(const std::string& path) const;
     std::string run_screenshot(const std::string& args);
     std::string run_ui_inspect(const std::string& args);
+    std::string run_ui_control(const std::string& args);
+    std::string run_app_knowledge(const std::string& args);
+    // Persists what ui_control learned: increments the clicked element in the
+    // current level, and for a navigation element arms `ui_pending_child_`
+    // so the next ui_inspect at a changed view creates/refreshes the child.
+    void learn_after_ui_action(const UiElement& clicked, bool navigation);
+    std::string app_dir() const;
     std::string run_camera();
     std::string run_desktop_control(const std::string& args) const;
     std::string run_grep(const std::string& args) const;
@@ -93,6 +102,19 @@ private:
     // pixels. screenshot_seq changes on every capture.
     ScreenShot last_shot_;
     std::uint64_t screenshot_seq_ = 0;
+    // Last ui_inspect result: element ids for ui_control and the window
+    // metadata needed to map/window-activate the action. `fresh` is cleared
+    // once ui_control runs, because the layout may have changed.
+    UiSnapshot last_ui_;
+    bool last_ui_fresh_ = false;
+    // App UI knowledge path: the click path of the currently inspected level
+    // (empty = app root). A navigation click arms `ui_pending_child_` (the
+    // label becomes the next path segment); tab switches replace the last
+    // segment instead of nesting deeper, and refresh that tab's child level.
+    std::vector<std::string> ui_path_;
+    std::string ui_app_;
+    std::string ui_pending_child_;
+    bool ui_last_segment_tab_ = false;
     CameraFrame last_cam_;
     std::uint64_t camera_seq_ = 0;
 };

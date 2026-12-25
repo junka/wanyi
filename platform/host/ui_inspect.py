@@ -63,6 +63,71 @@ def a11y_available():
         return False
 
 
+def _a11y_frames(target_rect, pid, full):
+    """Returns [(app, [frames])] that match the target window/screen."""
+    Atspi = _import_atspi()
+    tx, ty, tw, th = target_rect
+
+    def rect(obj):
+        try:
+            e = obj.get_extents(Atspi.CoordType.SCREEN)
+            return e.x, e.y, e.width, e.height
+        except Exception:  # noqa: BLE001
+            return 0, 0, 0, 0
+
+    desktop = Atspi.get_desktop(0)
+    apps = []
+    for i in range(desktop.get_child_count()):
+        a = desktop.get_child_at_index(i)
+        if a is not None:
+            apps.append(a)
+    candidates = []
+    for a in apps:
+        try:
+            apid = a.get_process_id()
+        except Exception:  # noqa: BLE001
+            apid = 0
+        try:
+            frames = []
+            for i in range(min(a.get_child_count(), 120)):
+                f = a.get_child_at_index(i)
+                if f is not None:
+                    frames.append(f)
+        except Exception:  # noqa: BLE001
+            frames = []
+        if full:
+            keep = []
+            for f in frames:
+                ax, ay, aw, ah = rect(f)
+                if aw > 0 and ah > 0 and ax < tx + tw and ax + aw > tx and ay < ty + th and ay + ah > ty:
+                    keep.append(f)
+            candidates.append((a, keep))
+            continue
+        if pid and apid != pid:
+            continue
+        # A frame must match the window rectangle closely; the GTK/AT-SPI
+        # frame often excludes the client-side title bar (a few dozen pixels
+        # taller) or is offset by window decorations, so allow a modest margin
+        # on every side, but reject frames that mostly lie outside the window
+        # (apps with docked/hidden subframes or CEF views at stale positions).
+        keep = []
+        for f in frames:
+            ax, ay, aw, ah = rect(f)
+            cx, cy = ax + aw / 2.0, ay + ah / 2.0
+            inside = (tx - 4 <= cx <= tx + tw + 4) and (ty - 4 <= cy <= ty + th + 4)
+            near = (abs(ax - tx) <= 48 and abs(ay - ty) <= 96 and
+                    abs(aw - tw) <= max(48, int(tw * 0.25)) and
+                    abs(ah - th) <= max(96, int(th * 0.35)))
+            if inside and near:
+                keep.append(f)
+        candidates.append((a, keep))
+    if not pid and not full:
+        # Prefer apps that actually have a matching frame.
+        matched = [(a, k) for a, k in candidates if k]
+        candidates = matched
+    return candidates
+
+
 def a11y_collect(target_rect, pid, full, limit, title=None):
     Atspi = _import_atspi()
 
@@ -108,7 +173,20 @@ def a11y_collect(target_rect, pid, full, limit, title=None):
             try:
                 n = Atspi.Text.get_character_count(obj)
                 if n and n > 0:
-                    return Atspi.Text.get_text(obj, 0, min(n, 400))
+                    text = Atspi.Text.get_text(obj, 0, min(n, 400)).strip()
+                    if text:
+                        return text
+            except Exception:  # noqa: BLE001
+                pass
+        # Editable fields often expose their placeholder as an attribute
+        # (GTK: placeholder-text) rather than as name/text.
+        if role in ("entry", "text", "password text", "text field"):
+            try:
+                attrs = obj.get_attributes() or {}
+                for key in ("placeholder-text", "placeholder", "hint", "description"):
+                    value = attrs.get(key) if isinstance(attrs, dict) else None
+                    if value:
+                        return value
             except Exception:  # noqa: BLE001
                 pass
         return ""
@@ -137,55 +215,7 @@ def a11y_collect(target_rect, pid, full, limit, title=None):
             text = text.replace("  ", " ")
         return text.strip()
 
-    desktop = Atspi.get_desktop(0)
-    apps = []
-    for i in range(desktop.get_child_count()):
-        a = desktop.get_child_at_index(i)
-        if a is not None:
-            apps.append(a)
-
-    candidates = []
-    for a in apps:
-        try:
-            apid = a.get_process_id()
-        except Exception:  # noqa: BLE001
-            apid = 0
-        try:
-            frames = []
-            for i in range(min(a.get_child_count(), 120)):
-                f = a.get_child_at_index(i)
-                if f is not None:
-                    frames.append(f)
-        except Exception:  # noqa: BLE001
-            frames = []
-        if full:
-            # Any frame intersecting the target rect may contribute.
-            keep = []
-            for f in frames:
-                ax, ay, aw, ah = rect(f)
-                if aw > 0 and ah > 0 and ax < tx + tw and ax + aw > tx and ay < ty + th and ay + ah > ty:
-                    keep.append(f)
-            candidates.append((a, keep))
-            continue
-        if pid and apid != pid:
-            continue
-        # A frame must match the window rectangle: apps with docked/hidden
-        # subframes (or CEF views rendering their own canvas) expose stale
-        # frames at other positions, and using them returns ghost elements.
-        # Embedded webviews are covered by the vision fallback instead.
-        tol = 16
-        keep = []
-        for f in frames:
-            ax, ay, aw, ah = rect(f)
-            if (abs(ax - tx) <= tol and abs(ay - ty) <= tol and
-                    abs(aw - tw) <= max(tol, int(tw * 0.08)) and
-                    abs(ah - th) <= max(tol, int(th * 0.08))):
-                keep.append(f)
-        candidates.append((a, keep))
-    if not pid and not full:
-        # Prefer apps that actually have a matching frame.
-        matched = [(a, k) for a, k in candidates if k]
-        candidates = matched
+    candidates = _a11y_frames(target_rect, pid, full)
 
     rows = []
     visited = 0
@@ -226,7 +256,7 @@ def a11y_collect(target_rect, pid, full, limit, title=None):
             label = clean(text_of(obj, role))
             if role == "terminal" and len(label) > 200:
                 label = label[:18] + "..." + label[-180:]
-            if kind is not None and (label or role == "terminal"):
+            if kind is not None and (label or role == "terminal" or kind == "editable"):
                 flags = ""
                 if has_state(st, "FOCUSED"):
                     flags += "F"
@@ -254,6 +284,151 @@ def a11y_collect(target_rect, pid, full, limit, title=None):
         if len(rows) >= limit:
             break
     return rows
+
+
+def a11y_act(target_rect, pid, full, elem_rect, role, label, action, text):
+    """Performs `action` on the a11y element matching elem_rect (screen
+    pixels) in the target window. Returns (ok, how, detail); ok=False when no
+    matching node exposes the needed interface (caller falls back to
+    pointer/keyboard input)."""
+    Atspi = _import_atspi()
+    tx, ty, tw, th = target_rect
+    ex, ey, ew, eh = elem_rect
+    ecx, ecy = ex + ew // 2, ey + eh // 2
+
+    def state_set(obj):
+        try:
+            return obj.get_state_set()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def has_state(st, name):
+        try:
+            return st is not None and st.contains(getattr(Atspi.StateType, name))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def rect(obj):
+        try:
+            e = obj.get_extents(Atspi.CoordType.SCREEN)
+            return e.x, e.y, e.width, e.height
+        except Exception:  # noqa: BLE001
+            return 0, 0, 0, 0
+
+    def name_of(obj):
+        try:
+            nm = obj.get_name() or ""
+        except Exception:  # noqa: BLE001
+            nm = ""
+        if nm:
+            return nm
+        try:
+            n = Atspi.Text.get_character_count(obj)
+            if n and n > 0:
+                return Atspi.Text.get_text(obj, 0, min(n, 200))
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    candidates_frames = _a11y_frames(target_rect, pid, full)
+    matches = []
+
+    def walk(obj, depth):
+        if depth > 30:
+            return
+        try:
+            st = state_set(obj)
+            if not has_state(st, "SHOWING"):
+                return
+            x, y, w, h = rect(obj)
+            if w <= 0 or h <= 0 or x < -1000 or y < -1000:
+                return
+            # Containers may be larger than the window; descend only if the
+            # node overlaps the inspected region at all.
+            if not ix_overlap((x, y, w, h), (tx, ty, tw, th)):
+                return
+            # Match the element: center close to the recorded center and role
+            # equal. Label equality disambiguates identical boxes.
+            cx, cy = x + w // 2, y + h // 2
+            dx = abs(cx - ecx)
+            dy = abs(cy - ecy)
+            if dx <= 6 and dy <= 6:
+                rname = obj.get_role_name() or ""
+                score = 0
+                if role and rname == role:
+                    score += 4
+                elif not role:
+                    score += 1
+                nm = name_of(obj)
+                if label and nm and (label in nm or nm in label):
+                    score += 2
+                if score > 0:
+                    matches.append((score, obj))
+            for i in range(min(obj.get_child_count(), 300)):
+                c = obj.get_child_at_index(i)
+                if c is not None:
+                    walk(c, depth + 1)
+        except Exception:  # noqa: BLE001
+            return
+
+    def ix_overlap(a, b):
+        return (a[0] < b[0] + b[2] and a[0] + a[2] > b[0] and
+                a[1] < b[1] + b[3] and a[1] + a[3] > b[1])
+
+    for _, frames in candidates_frames:
+        for f in frames:
+            walk(f, 0)
+    if not matches:
+        return False, "accessibility", "no matching accessibility element"
+    matches.sort(key=lambda t: -t[0])
+    obj = matches[0][1]
+
+    def find_action(prefer):
+        try:
+            n = Atspi.Action.get_n_actions(obj)
+        except Exception:  # noqa: BLE001
+            return -1, ""
+        names = []
+        for i in range(max(0, n)):
+            try:
+                names.append((Atspi.Action.get_action_name(obj, i) or "").lower())
+            except Exception:  # noqa: BLE001
+                names.append("")
+        for i, nm in enumerate(names):
+            if any(p in nm for p in prefer):
+                return i, nm
+        if n > 0:
+            return 0, names[0] if names else ""
+        return -1, ""
+
+    if action in ("click", "activate", "right_click", "double_click"):
+        idx, nm = find_action(("click", "activate", "press", "toggle", "open", "select"))
+        if idx >= 0:
+            try:
+                if Atspi.Action.do_action(obj, idx):
+                    return True, "accessibility", f"do_action {nm or idx}"
+            except Exception:  # noqa: BLE001
+                pass
+    if action in ("focus", "type", "set_text", "click", "activate"):
+        try:
+            if Atspi.Component.grab_focus(obj):
+                if action == "focus":
+                    return True, "accessibility", "grab_focus"
+        except Exception:  # noqa: BLE001
+            pass
+    if action == "set_text":
+        try:
+            if Atspi.EditableText.set_text_contents(obj, text):
+                return True, "accessibility", "set_text_contents"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            n = Atspi.Text.get_character_count(obj)
+            if Atspi.EditableText.delete_text(obj, 0, n if n > 0 else 0) and Atspi.EditableText.insert_text(obj, 0, text, len(text)):
+                return True, "accessibility", "delete_text+insert_text"
+        except Exception:  # noqa: BLE001
+            pass
+    return False, "accessibility", f"element has no {action} action"
 
 
 # --------------------------------------------------------------------------
@@ -635,8 +810,31 @@ def main():
     ap.add_argument("--scale", nargs=2, type=float, default=[1.0, 1.0])
     ap.add_argument("--models", default="")
     ap.add_argument("--limit", type=int, default=300)
+    # Semantic actions (AT-SPI). elem/action/text are in screen pixels.
+    ap.add_argument("--act", default="")
+    ap.add_argument("--elem-rect", nargs=4, type=int, default=[0, 0, 0, 0])
+    ap.add_argument("--elem-role", default="")
+    ap.add_argument("--elem-label", default="")
+    ap.add_argument("--text", default="")
     args = ap.parse_args()
     target = tuple(args.rect)
+
+    if args.act:
+        if not a11y_available():
+            print("no\ta11y unavailable", flush=True)
+            return 1
+        try:
+            ok, how, detail = a11y_act(target, args.pid, args.full,
+                                       tuple(args.elem_rect), args.elem_role,
+                                       args.elem_label, args.act, args.text)
+        except Exception as exc:  # noqa: BLE001
+            print(f"no\ta11y action failed: {exc}", flush=True)
+            return 1
+        if ok:
+            print(f"yes\t{how}\t{detail}", flush=True)
+            return 0
+        print(f"no\t{how}\t{detail}", flush=True)
+        return 2
 
     a11y_rows = []
     if args.mode in ("auto", "a11y") and a11y_available():

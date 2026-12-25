@@ -12,7 +12,7 @@
 //   wanyi_host_agent [--backend claude|stub] [--settings PATH] [--db PATH]
 //                    [--workspace DIR] [--router-model MODEL] [--trace] [--show-cot]
 //
-// Commands: /new <text>, /resume <id> <text>, /tasks, /context, /cot, /quit.
+// Commands: /new [text], /resume <id> <text>, /tasks, /context, /cot, /sleep, /quit.
 
 #include "agent/agent_core.hpp"
 #include "agent/basic_rules.hpp"
@@ -51,6 +51,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 
@@ -326,6 +327,73 @@ struct Options {
     bool notify = true;
     std::string router_model;
 };
+
+std::string trim_copy(const std::string& text) {
+    std::size_t b = 0, e = text.size();
+    while (b < e && (text[b] == ' ' || text[b] == '\t' || text[b] == '\r' || text[b] == '\n')) ++b;
+    while (e > b && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r' ||
+                     text[e - 1] == '\n')) {
+        --e;
+    }
+    return text.substr(b, e - b);
+}
+
+// A random task name for a bare `/new` (new session with no text yet): time
+// of day plus four random letters, e.g. "新任务 1530-kfqx".
+std::string random_session_title() {
+    static const char kLetters[] = "abcdefghijklmnopqrstuvwxyz";
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char stamp[16];
+    std::strftime(stamp, sizeof(stamp), "%H%M", &local);
+    const std::uint32_t seed = static_cast<std::uint32_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count() ^
+        static_cast<std::uint64_t>(::getpid()) * 2654435761ULL ^ now);
+    std::uint32_t x = seed != 0 ? seed : 0x9E3779B9u;
+    std::string suffix;
+    for (int i = 0; i < 4; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        suffix += kLetters[x % 26u];
+    }
+    return std::string("新任务 ") + stamp + "-" + suffix;
+}
+
+AgentEvent make_event(std::uint32_t id) {
+    AgentEvent event;
+    event.id = id;
+    event.timestamp_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    return event;
+}
+
+// Starts a new task through the core's task stack without routing: used by a
+// bare `/new` (the user wants a fresh session, not a model turn). The current
+// active task is suspended by TaskStack::apply_route; the event text names
+// the session ("new session ...") because a TaskSnapshot has no empty-title
+// state and the title comes from the decision.
+bool start_empty_session(AgentCore& core, std::uint32_t& event_id, std::string& error) {
+    AgentEvent event = make_event(event_id++);
+    event.task_route_hint = TaskRouteHint::new_task;
+    event.text.assign("new session");
+    TaskRouteDecision decision;
+    decision.action = TaskRouteAction::new_task;
+    const std::string title = random_session_title();
+    if (!decision.new_task_title.assign(title.c_str())) {
+        error = "cannot build the new task title";
+        return false;
+    }
+    TaskId bound = 0;
+    if (!core.tasks().apply_route(decision, event, nullptr, 0, bound)) {
+        error = "cannot start a new task (task store unavailable)";
+        return false;
+    }
+    return true;
+}
 
 bool parse_options(int argc, char** argv, Options& options) {
     for (int i = 1; i < argc; ++i) {
@@ -695,7 +763,7 @@ int main(int argc, char** argv) {
     std::cout << "Host agent (" << model_description << "), workspace "
               << workspace_path.string() << ", skills " << skills.skills().size()
               << ", plugins " << plugins.plugins().size() << "\n"
-              << "Commands: /new <text>, /resume <id> <text>, /tasks, /context, /cot, /sleep, /quit\n";
+              << "Commands: /new [text], /resume <id> <text>, /tasks, /context, /cot, /sleep, /quit\n";
 
     const auto start = std::chrono::steady_clock::now();
     const auto now_ms = [&start] {
@@ -886,9 +954,36 @@ int main(int argc, char** argv) {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
+        if (line == "/new" || trim_copy(line) == "/new") {
+            // A bare /new starts a fresh session without sending anything to
+            // the model: the task is created here with a generated name and
+            // the previous active task is suspended (TaskStack::apply_route).
+            std::string error;
+            if (!start_empty_session(core, event_id, error)) {
+                std::cout << error << "\n";
+                continue;
+            }
+            const TaskSnapshot& active = core.tasks().active_task();
+            std::cout << "new task #" << active.id << ": " << active.title.c_str()
+                      << " (active task suspended; type your first message)\n";
+            continue;
+        }
         if (line.compare(0, 5, "/new ") == 0) {
             event.task_route_hint = TaskRouteHint::new_task;
             line.erase(0, 5);
+            const std::string rest = trim_copy(line);
+            if (rest.empty()) {
+                // "/new   " with only whitespace is a bare /new too.
+                std::string error;
+                if (!start_empty_session(core, event_id, error)) {
+                    std::cout << error << "\n";
+                    continue;
+                }
+                const TaskSnapshot& active = core.tasks().active_task();
+                std::cout << "new task #" << active.id << ": " << active.title.c_str()
+                          << " (active task suspended; type your first message)\n";
+                continue;
+            }
         } else if (line.compare(0, 8, "/resume ") == 0) {
             const std::size_t id_end = line.find(' ', 8);
             if (id_end == std::string::npos) {

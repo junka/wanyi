@@ -245,6 +245,7 @@ if(AGENT_BUILD_LINUX_DEMO)
         platform/host/guard.cpp
         platform/host/markdown_memory_io.cpp
         platform/host/hooks.cpp
+        platform/host/app_knowledge.cpp
         platform/host/os_primitives.cpp
     )
     set(WANYI_HOST_WIDE_INCLUDES

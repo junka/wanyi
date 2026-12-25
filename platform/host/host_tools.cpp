@@ -475,6 +475,63 @@ std::string HostToolExecutor::run_ui_inspect(const std::string& args) {
         last_shot_ = snapshot.shot;
         ++screenshot_seq_;
     }
+    for (std::size_t i = 0; i < snapshot.elements.size(); ++i) {
+        snapshot.elements[i].id = "e" + std::to_string(i + 1);
+    }
+    // App knowledge: continue the same app's tree when the window matches;
+    // a different app/window starts at its root. A navigation click armed
+    // `ui_pending_child_`; tab-like clicks stay siblings (replace the last
+    // path segment when the current level itself is a tab), and the level is
+    // refreshed whenever its labels changed (tab switch refreshes child UI).
+    const std::string app = snapshot.shot.window.empty() ? target : snapshot.shot.window;
+    if (!app.empty()) {
+        if (ui_app_ != app) {
+            ui_app_ = app;
+            ui_path_.clear();
+            ui_pending_child_.clear();
+            ui_last_segment_tab_ = false;
+        }
+        // Nothing new was clicked: only the root level is refreshed when its
+        // content changed; deeper levels are left to their own tab path.
+        const bool pending = !ui_pending_child_.empty();
+        std::vector<std::string> level_path = ui_path_;
+        if (pending) {
+            // A tab switch from a level whose last segment is already that
+            // tab replaces it (sibling); any other navigation appends a child.
+            const bool replaces_tab = ui_last_segment_tab_ && !level_path.empty() &&
+                                      level_path.back() != ui_pending_child_;
+            if (replaces_tab) level_path.back() = ui_pending_child_;
+            else level_path.push_back(ui_pending_child_);
+        }
+        const std::string dir = app_dir();
+        AppNote note;
+        load_app_note(dir, app, note);
+        std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        char when[32];
+        std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
+        char today[16];
+        std::strftime(today, sizeof(today), "%Y-%m-%d", &local);
+        const AppLevelNote* existing = find_level(note, level_path);
+        const bool changed =
+            existing == nullptr || existing->elements.empty() ||
+            label_similarity(existing->elements, snapshot.elements) < 0.6;
+        // On a navigation the child level is created/refreshed only when the
+        // view actually changed (same view = the click did nothing or failed).
+        // Without a pending navigation only the root is refreshed on change.
+        if (pending ? changed : (level_path.empty() && changed)) {
+            refresh_level(note, level_path, app, snapshot.elements, snapshot.shot, when, today);
+        }
+        if (pending) {
+            ui_path_ = level_path;
+            ui_pending_child_.clear();
+        }
+        if (note.app.empty()) note.app = app;
+        save_app_note(dir, note);
+    }
+    last_ui_ = snapshot;
+    last_ui_fresh_ = true;
     int readable = 0, editable = 0, button = 0;
     for (const UiElement& e : snapshot.elements) {
         if (e.kind == "editable") ++editable;
@@ -491,10 +548,12 @@ std::string HostToolExecutor::run_ui_inspect(const std::string& args) {
         header += ", window '" + shot.window + "' at screen " +
                   std::to_string(shot.origin_x) + "," + std::to_string(shot.origin_y);
     }
+    if (!ui_path_.empty()) header += ", level " + path_join(ui_path_);
     header += "): image " + std::to_string(shot.width) + "x" +
-              std::to_string(shot.height) + " attached to your next message. Coordinates are in "
-              "that image's pixels; desktop_control clicks map them back to the screen. "
-              "F=focused, D=disabled, C=checked.";
+              std::to_string(shot.height) + " attached to your next message. Each element has "
+              "an id usable with ui_control (e.g. ui_control click e3, ui_control set_text e2 | "
+              "text). Coordinates are in that image's pixels; desktop_control clicks map them "
+              "back to the screen. F=focused, D=disabled, C=checked.";
     // Upper bound: the tool result is one Text (2 KiB in the host runtime);
     // keep editable/button elements first, then readable text, in reading
     // order, within the capacity.
@@ -531,7 +590,7 @@ std::string HostToolExecutor::run_ui_inspect(const std::string& args) {
                 label = label.substr(0, head_end) + "..." + label.substr(tail_start);
             }
             const std::string line =
-                std::string("\n[") + kind + "] " + std::to_string(e.x) + "," +
+                std::string("\n[") + e.id + " " + kind + "] " + std::to_string(e.x) + "," +
                 std::to_string(e.y) + " " + std::to_string(e.width) + "x" +
                 std::to_string(e.height) + (e.flags.empty() ? "" : " " + e.flags) + " " +
                 e.role + ": " + label;
@@ -552,6 +611,169 @@ std::string HostToolExecutor::run_ui_inspect(const std::string& args) {
         if (append_group("button", "Buttons:")) append_group("readable", "Readable:");
     }
     return out;
+}
+
+std::string HostToolExecutor::run_ui_control(const std::string& args) {
+    if (os_ == nullptr) return "UI control unavailable on this platform";
+    if (!last_ui_fresh_ || last_ui_.elements.empty()) {
+        return "no fresh UI snapshot: call ui_inspect first (ui_control uses the ids it returns)";
+    }
+    // Syntax: <action> <element id> [| <text>]
+    //   click e3 | right_click e3 | double_click e3 | activate e3
+    //   focus e2 | set_text e2 | hello | type e2 | more text
+    const std::string arg = trim(args);
+    const std::size_t sp = arg.find(' ');
+    if (sp == std::string::npos) {
+        return "usage: ui_control click|right_click|double_click|activate|focus <id> | "
+               "set_text|type <id> | <text>";
+    }
+    const std::string action = arg.substr(0, sp);
+    std::string rest = trim(arg.substr(sp + 1));
+    if (action != "click" && action != "right_click" && action != "double_click" &&
+        action != "activate" && action != "focus" && action != "set_text" &&
+        action != "type") {
+        return "unknown ui_control action '" + action +
+               "' (click, right_click, double_click, activate, focus, set_text, type)";
+    }
+    std::string id = rest;
+    std::string text;
+    const std::size_t bar = rest.find('|');
+    if (bar != std::string::npos) {
+        id = trim(rest.substr(0, bar));
+        text = trim(rest.substr(bar + 1));
+    }
+    if (!id.empty() && id[0] == '@') id.erase(0, 1);
+    const UiElement* element = nullptr;
+    for (const UiElement& e : last_ui_.elements) {
+        if (e.id == id) {
+            element = &e;
+            break;
+        }
+    }
+    if (element == nullptr) {
+        return "unknown element id '" + id + "': call ui_inspect again for fresh ids";
+    }
+    if ((action == "set_text" || action == "type") && bar == std::string::npos) {
+        return "usage: ui_control " + action + " <id> | <text>";
+    }
+    // Map the image-space rectangle to screen pixels using the snapshot's
+    // capture (the same mapping desktop_control uses).
+    const ScreenShot& shot = last_ui_.shot;
+    const int sx = static_cast<int>(std::llround(element->x * shot.scale_x())) + shot.origin_x;
+    const int sy = static_cast<int>(std::llround(element->y * shot.scale_y())) + shot.origin_y;
+    const int sw = static_cast<int>(std::llround(element->width * shot.scale_x()));
+    const int sh = static_cast<int>(std::llround(element->height * shot.scale_y()));
+    UiActionRequest request;
+    request.element = *element;
+    request.element.x = sx;
+    request.element.y = sy;
+    request.element.width = sw;
+    request.element.height = sh;
+    request.window = shot.window;
+    request.window_id = shot.window_id;
+    request.pid = shot.pid;
+    request.x = shot.origin_x;
+    request.y = shot.origin_y;
+    request.width = shot.screen_width;
+    request.height = shot.screen_height;
+    request.action = action;
+    request.text = text;
+    UiActionResult result;
+    if (!os_->ui_action(request, result)) {
+        return result.error.empty() ? "UI action failed" : result.error;
+    }
+    // The layout may have changed (menus, navigation): ids from the old
+    // snapshot are no longer trustworthy.
+    last_ui_fresh_ = false;
+    // Learn the click into the app's UI knowledge tree. A navigation-like
+    // element (tab/menu/link) arms a child level; the next ui_inspect
+    // refreshes it when the view changed (tab switches refresh child UI).
+    const bool navigation =
+        action == "click" || action == "activate" || action == "double_click"
+            ? is_navigation_role(element->kind, element->role)
+            : false;
+    if (action != "set_text" && action != "type" && action != "focus") {
+        learn_after_ui_action(*element, navigation);
+        if (navigation) {
+            ui_pending_child_ = element->label;
+            ui_last_segment_tab_ = is_tab_role(element->kind, element->role);
+        }
+    }
+    const std::string label = element->label.empty() ? element->id : "'" + element->label + "'";
+    return "ui_control " + action + " on " + element->id + " " +
+           std::string("(") + element->kind + " " + element->role + " " + label + ") via " +
+           result.how + ": " + result.detail;
+}
+
+std::string HostToolExecutor::app_dir() const {
+    if (const char* env = getenv("WANYI_APP_KNOWLEDGE_DIR"); env != nullptr && *env != '\0') {
+        return env;
+    }
+    if (!home_.empty()) return (std::filesystem::path(home_) / ".wanyi-host" / "apps").string();
+    return app_knowledge_dir();
+}
+
+void HostToolExecutor::learn_after_ui_action(const UiElement& clicked, bool navigation) {
+    (void)navigation;
+    if (last_ui_.shot.width <= 0 || last_ui_.elements.empty()) return;
+    const std::string app =
+        !ui_app_.empty() ? ui_app_ : (last_ui_.shot.window.empty() ? std::string() : last_ui_.shot.window);
+    if (app.empty()) return;
+    const std::string dir = app_dir();
+    AppNote note;
+    load_app_note(dir, app, note);
+    if (note.app.empty()) note.app = app;
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char when[32];
+    std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
+    char today[16];
+    std::strftime(today, sizeof(today), "%Y-%m-%d", &local);
+    // The click belongs to the level currently shown. A navigation click also
+    // arms ui_pending_child_; the next ui_inspect creates/refreshes the child
+    // level when the view changed (handled there).
+    record_click(note, ui_path_, clicked, last_ui_.shot, when, today);
+    save_app_note(dir, note);
+}
+
+std::string HostToolExecutor::run_app_knowledge(const std::string& args) {
+    const std::string arg = trim(args);
+    const std::string dir = app_dir();
+    if (arg.empty() || arg == "list") {
+        const std::string list = list_app_knowledge(dir);
+        return list.empty() ? "(no app knowledge yet; use ui_inspect + ui_control first)" : list;
+    }
+    if (arg.rfind("search ", 0) == 0) {
+        const std::string query = trim(arg.substr(7));
+        // search <query> or search <app> | <query>
+        std::string app;
+        std::string term = query;
+        const std::size_t bar = query.find('|');
+        if (bar != std::string::npos) {
+            app = trim(query.substr(0, bar));
+            term = trim(query.substr(bar + 1));
+        }
+        const std::string found = search_app_knowledge(dir, app, term, 20);
+        return found.empty() ? "no matching app knowledge" : found;
+    }
+    if (arg.rfind("show ", 0) == 0) {
+        const std::string app = trim(arg.substr(5));
+        AppNote note;
+        load_app_note(dir, app, note);
+        if (note.levels.empty()) return "no app knowledge for '" + app + "'";
+        std::string out = note.app + " (" + std::to_string(note.levels.size()) + " levels)";
+        for (const AppLevelNote& level : note.levels) {
+            out += "\n[" + (level.path.empty() ? "/" : path_join(level.path)) + "] " +
+                   std::to_string(level.elements.size()) + " elements";
+            for (const AppElementNote& e : level.elements) {
+                if (out.size() > Text{}.capacity() - 48) break;
+                out += "\n  " + e.kind + " " + e.role + ": " + e.label;
+            }
+        }
+        return out;
+    }
+    return "usage: app_knowledge [list | show <app> | search [<app> |] <query>]";
 }
 
 std::string HostToolExecutor::run_camera() {
@@ -784,6 +1006,12 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
     }
     if (request.name.equals(kUiInspectTool)) {
         return run_ui_inspect(args);
+    }
+    if (request.name.equals(kUiControlTool)) {
+        return run_ui_control(args);
+    }
+    if (request.name.equals(kAppKnowledgeTool)) {
+        return run_app_knowledge(args);
     }
     if (request.name.equals(kCameraTool)) {
         return run_camera();

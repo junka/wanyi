@@ -117,8 +117,12 @@ struct LocationReading {
 // One element found by inspect_ui: what it is (readable text, editable field
 // or button-like control), its role from the accessibility tree or the vision
 // fallback, and its rectangle in the captured image's pixel space (the same
-// space desktop_control accepts and screenshot reports).
+// space desktop_control accepts and screenshot reports). `id` is the stable
+// handle used by the ui_control tool ("e1", "e2", ...) to act on this
+// element without re-sending coordinates; it is only valid until the next
+// inspect_ui/screenshot/scroll changes the layout.
 struct UiElement {
+    std::string id;     // "e1", "e2", ... assigned by the executor
     std::string kind;   // "readable" | "editable" | "button"
     std::string role;   // a11y role (push button, entry, static...) or rect/field/text
     int x = 0;
@@ -128,6 +132,9 @@ struct UiElement {
     std::string flags;  // F focused, D disabled, C checked (a11y only; may be empty)
     std::string label;  // visible text / accessible name, clipped
     bool focused() const noexcept { return flags.find('F') != std::string::npos; }
+    bool disabled() const noexcept { return flags.find('D') != std::string::npos; }
+    int center_x() const noexcept { return x + width / 2; }
+    int center_y() const noexcept { return y + height / 2; }
 };
 
 // Result of inspect_ui: the elements and the capture they refer to. `shot`
@@ -140,6 +147,34 @@ struct UiSnapshot {
     ScreenShot shot;
     std::string error;
     bool ok() const noexcept { return error.empty() && !elements.empty(); }
+};
+
+// Semantic UI action on an element from the last inspect_ui (see
+// UiActionResult): the platform tries the element's accessibility action
+// first (AT-SPI do_action / grab_focus / set_text_contents), then falls back
+// to a synthesized pointer/keyboard action at its center, so canvas/webview
+// UIs without a11y still work. The executor fills the element and target
+// from its last ui_inspect and maps image coordinates to screen pixels.
+//   action: "click" | "right_click" | "double_click" | "activate" |
+//           "focus" | "set_text" | "type"
+// `text` is the new text (set_text/type).
+struct UiActionResult {
+    bool ok = false;
+    std::string how;    // "accessibility" | "pointer" | "keyboard"
+    std::string detail; // e.g. "do_action click" or "pointer click at 100,200"
+    std::string error;
+};
+
+struct UiActionRequest {
+    UiElement element;   // x/y/width/height in screen pixels (executor-mapped)
+    // What inspect_ui inspected, for matching the element in the a11y tree
+    // and raising/focusing the window before a pointer fallback.
+    std::string window;      // title/id; empty for full screen
+    std::string window_id;   // X11 window id, when known
+    int pid = 0;
+    int x = 0, y = 0, width = 0, height = 0;  // inspected source rect on screen
+    std::string action;
+    std::string text;
 };
 
 class IOsPrimitives {
@@ -180,6 +215,17 @@ public:
     virtual std::string desktop_input(const std::string& command) const {
         (void)command;
         return "desktop control unsupported on this platform";
+    }
+    // Semantic UI action on an element from the last inspect_ui (see
+    // UiActionResult): the platform tries the element's accessibility action
+    // first, then falls back to pointer/keyboard input at its center. The
+    // request carries screen-pixel coordinates (the executor mapped them from
+    // the inspected image). Defaults report unsupported.
+    virtual bool ui_action(const UiActionRequest& request, UiActionResult& out) const {
+        (void)request;
+        out = UiActionResult{};
+        out.error = "semantic UI actions unsupported on this platform";
+        return false;
     }
 
     // Camera capture (fixed-placement device): one frame from the default
@@ -257,6 +303,7 @@ public:
     std::string messaging(const std::string& command) const override;
     bool capture_screen(const std::string& target, ScreenShot& out) const override;
     bool inspect_ui(const std::string& target, UiSnapshot& out) const override;
+    bool ui_action(const UiActionRequest& request, UiActionResult& out) const override;
     bool capture_camera(CameraFrame& out) const override;
     std::string desktop_input(const std::string& command) const override;
     LocationReading location_reading() const override;
