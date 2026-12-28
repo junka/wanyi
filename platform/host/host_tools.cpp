@@ -453,6 +453,9 @@ std::string HostToolExecutor::run_screenshot(const std::string& args) {
     if (!shot.window.empty()) {
         mapping = " (window '" + shot.window + "' at screen " +
                   std::to_string(shot.origin_x) + "," + std::to_string(shot.origin_y) + ")";
+    } else if (shot.origin_x != 0 || shot.origin_y != 0) {
+        mapping = " (region at screen " + std::to_string(shot.origin_x) + "," +
+                  std::to_string(shot.origin_y) + ")";
     }
     return "screenshot captured" + mapping + " (" + std::to_string(shot.width) + "x" +
            std::to_string(shot.height) + ", source " + std::to_string(shot.screen_width) +
@@ -794,7 +797,8 @@ std::string HostToolExecutor::run_desktop_control(const std::string& args) const
     std::string command = trim(args);
     if (command.empty()) {
         return "usage: desktop_control move x y | click x y [right|double] | drag x1 y1 x2 y2 | "
-               "scroll up|down [n] | type <text> | key <name>";
+               "scroll [x y] up|down|left|right [n] | type <text> | key <name> | "
+               "keydown|keyup <key>";
     }
     const auto scale_numbers = [this](std::string& text, std::size_t count) {
         if (!last_shot_.ok()) return;
@@ -827,6 +831,17 @@ std::string HostToolExecutor::run_desktop_control(const std::string& args) const
         scale_numbers(command, 2);
     } else if (command.rfind("drag ", 0) == 0) {
         scale_numbers(command, 4);
+    } else if (command.rfind("scroll ", 0) == 0) {
+        // scroll [x y] direction [n]: only x,y are coordinates; the direction
+        // and the repeat count are words/plain numbers and stay untouched.
+        std::istringstream is(command);
+        std::string action, first;
+        is >> action >> first;
+        char* end = nullptr;
+        (void)std::strtod(first.c_str(), &end);
+        if (!first.empty() && end != first.c_str() && *end == '\0' && last_shot_.ok()) {
+            scale_numbers(command, 2);
+        }
     }
     return os_->desktop_input(command);
 }

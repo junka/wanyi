@@ -516,7 +516,12 @@ bool test_skills() {
         prompt::boundary_prompt(host_capabilities()), index);
     ok = expect(sys.find("`screenshot` tool") != std::string::npos &&
                     sys.find("`camera` tool") != std::string::npos &&
-                    sys.find("`ui_inspect`") != std::string::npos,
+                    sys.find("`ui_inspect`") != std::string::npos &&
+                    sys.find("monitor <name>") != std::string::npos &&
+                    sys.find("region x y w h") != std::string::npos &&
+                    sys.find("`native`") != std::string::npos &&
+                    sys.find("open_url") != std::string::npos &&
+                    sys.find("system_action") != std::string::npos,
                 "the system prompt names the screenshot, ui_inspect and camera visual triggers") && ok;
     ok = expect(sys.find("Linux desktop") != std::string::npos &&
                     sys.find("How to work:") != std::string::npos &&
@@ -780,6 +785,13 @@ bool test_os_primitives() {
                     run_tool(tools, kSystemActionTool, "lock") == "done" &&
                     fake.last_call == "action lock",
                 "open_url and system_action dispatch to the OS backend") && ok;
+    ok = expect(run_tool(tools, kOpenUrlTool, "/tmp/report.pdf") == "opened" &&
+                    fake.last_call == "open /tmp/report.pdf" &&
+                    run_tool(tools, kSystemActionTool, "volume get") == "done" &&
+                    fake.last_call == "action volume get" &&
+                    run_tool(tools, kSystemActionTool, "brightness set 40") == "done" &&
+                    fake.last_call == "action brightness set 40",
+                "open_url forwards local paths and system_action forwards get/set") && ok;
     // Apps: list_apps/launch_app dispatch through os_lookup apps and the
     // launch_app tool.
     struct AppOs final : FakeOs {
@@ -1028,6 +1040,77 @@ bool test_os_primitives() {
                     vision.last_screenshot().window.empty() &&
                     vision.screenshot_seq() == 3,
                 "an empty target captures the full screen") && ok;
+    // Screenshot targets: monitor/region/native are forwarded to the OS
+    // primitive; a region capture sets the screen origin for coordinate mapping.
+    struct RegionOs final : FakeOs {
+        bool capture_screen(const std::string& target, ScreenShot& out) const override {
+            last_call = "shot " + target;
+            out = ScreenShot{};
+            if (target == "monitor missing") {
+                out.error = "no monitor matching 'missing'";
+                return false;
+            }
+            out.width = 640;
+            out.height = 480;
+            out.screen_width = 1280;
+            out.screen_height = 960;
+            out.origin_x = 40;
+            out.origin_y = 80;
+            out.base64 = "RRRR";
+            return true;
+        }
+        bool inspect_ui(const std::string& target, UiSnapshot& out) const override {
+            out = UiSnapshot{};
+            out.target = target;
+            out.source = "accessibility";
+            out.shot = ScreenShot{};
+            out.shot.width = 640; out.shot.height = 480;
+            out.shot.screen_width = 1280; out.shot.screen_height = 960;
+            out.shot.origin_x = 40; out.shot.origin_y = 80;
+            out.shot.base64 = "SSSS";
+            UiElement e; e.kind = "button"; e.role = "push button"; e.label = "OK";
+            e.x = 10; e.y = 10; e.width = 40; e.height = 20;
+            out.elements.push_back(e);
+            return true;
+        }
+        std::string desktop_input(const std::string& command) const override {
+            last_call = "input " + command;
+            return "done";
+        }
+    } region_os;
+    HostToolExecutor region_tools(root.string());
+    region_tools.set_os(&region_os);
+    const std::string region_shot = run_tool(region_tools, kScreenshotTool, "monitor eDP-1");
+    ok = expect(region_shot.find("region at screen 40,80") != std::string::npos &&
+                    region_os.last_call == "shot monitor eDP-1" &&
+                    region_tools.last_screenshot().origin_x == 40 &&
+                    region_tools.screenshot_seq() == 1,
+                "screenshot forwards monitor/region/native targets and reports a region origin") &&
+         ok;
+    run_tool(region_tools, kScreenshotTool, "region 10 20 300 200 native");
+    ok = expect(region_os.last_call == "shot region 10 20 300 200 native",
+                "region and native tokens reach the OS capture primitive") && ok;
+    ok = expect(run_tool(region_tools, kScreenshotTool, "monitor missing").find("no monitor") !=
+                    std::string::npos,
+                "an unknown monitor target reports the OS error") && ok;
+    ok = expect(run_tool(region_tools, kDesktopControlTool, "click 100 50") == "done" &&
+                    region_os.last_call == "input click 240 180",
+                "region capture origin is included in desktop_control mapping") && ok;
+    ok = expect(run_tool(region_tools, kDesktopControlTool, "scroll 100 50 down 2") == "done" &&
+                    region_os.last_call == "input scroll 240 180 down 2",
+                "scroll coordinates scale like click coordinates") && ok;
+    ok = expect(run_tool(region_tools, kDesktopControlTool, "scroll down 4") == "done" &&
+                    region_os.last_call == "input scroll down 4",
+                "scroll without coordinates passes the direction and count through") && ok;
+    ok = expect(run_tool(region_tools, kDesktopControlTool, "keydown shift") == "done" &&
+                    region_os.last_call == "input keydown shift" &&
+                    run_tool(region_tools, kDesktopControlTool, "keyup shift") == "done" &&
+                    region_os.last_call == "input keyup shift",
+                "keydown and keyup dispatch to the OS backend") && ok;
+    const std::string region_usage = run_tool(region_tools, kDesktopControlTool, "");
+    ok = expect(region_usage.find("keydown|keyup") != std::string::npos &&
+                    region_usage.find("scroll [x y]") != std::string::npos,
+                "desktop_control usage names scroll coordinates and keydown/keyup") && ok;
     // UI inspection: elements come with kinds, flags, labels and image-space
     // coordinates; the capture is kept for the image block and coordinate
     // mapping just like screenshot.

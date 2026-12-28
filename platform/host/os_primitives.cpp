@@ -31,7 +31,43 @@ namespace agent::host {
 namespace {
 namespace json = agent::claude::json;
 
-bool capture_window_screen(const std::string& target, ScreenShot& out);
+bool capture_window_screen(const std::string& target, bool native, ScreenShot& out);
+
+struct MonitorInfo {
+    std::string name;  // e.g. eDP-1
+    int x = 0, y = 0, width = 0, height = 0;
+    bool primary = false;
+};
+std::vector<MonitorInfo> monitor_list();
+bool find_monitor(const std::vector<MonitorInfo>& monitors, const std::string& which,
+                  MonitorInfo& out);
+
+bool spawn_detached_argv(const std::vector<std::string>& argv) {
+    if (argv.empty()) return false;
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setsid();
+        const pid_t grandchild = fork();
+        if (grandchild != 0) _exit(0);
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        std::vector<char*> cargv;
+        cargv.reserve(argv.size() + 1);
+        for (const std::string& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+        cargv.push_back(nullptr);
+        execvp(cargv[0], cargv.data());
+        _exit(127);
+    }
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    return true;
+}
 
 std::string trim(std::string text) {
     std::size_t b = 0, e = text.size();
@@ -41,6 +77,15 @@ std::string trim(std::string text) {
         --e;
     }
     return text.substr(b, e - b);
+}
+
+std::string lower_str(std::string text);
+
+bool is_number(const std::string& text) {
+    if (text.empty()) return false;
+    char* end = nullptr;
+    (void)std::strtod(text.c_str(), &end);
+    return end != text.c_str() && *end == '\0';
 }
 
 std::string read_file(const std::string& path) {
@@ -422,6 +467,10 @@ struct XTestApi {
     void (*key)(void*, unsigned int, int, unsigned long) = nullptr;
     unsigned long (*keysym_to_keycode)(void*, unsigned long) = nullptr;
     unsigned long (*string_to_keysym)(const char*) = nullptr;
+    // XkbKeycodeToKeysym(display, keycode, group, level): which keysym a
+    // keycode produces at shift level 0 or 1, to decide whether a character
+    // needs Shift held.
+    unsigned long (*keycode_to_keysym)(void*, unsigned int, int, int) = nullptr;
     // Window restacking/focusing (optional, used before pointer fallbacks).
     void (*raise_win)(void*, unsigned long) = nullptr;
     void (*set_focus)(void*, unsigned long, int, unsigned long) = nullptr;
@@ -456,6 +505,8 @@ struct XTestApi {
             reinterpret_cast<decltype(keysym_to_keycode)>(dlsym(x11, "XKeysymToKeycode"));
         string_to_keysym =
             reinterpret_cast<decltype(string_to_keysym)>(dlsym(x11, "XStringToKeysym"));
+        keycode_to_keysym =
+            reinterpret_cast<decltype(keycode_to_keysym)>(dlsym(x11, "XkbKeycodeToKeysym"));
         raise_win = reinterpret_cast<decltype(raise_win)>(dlsym(x11, "XRaiseWindow"));
         set_focus = reinterpret_cast<decltype(set_focus)>(dlsym(x11, "XSetInputFocus"));
         query_tree = reinterpret_cast<decltype(query_tree)>(dlsym(x11, "XQueryTree"));
@@ -538,6 +589,120 @@ std::string keysym_name(const std::string& key) {
     return key;
 }
 
+// Resolves one printable ASCII character to a keycode and whether Shift must
+// be held on the active layout. An X keysym for ASCII is its codepoint, so
+// XKeysymToKeycode handles letters, digits and punctuation alike (punct has
+// no XStringToKeysym name); XkbKeycodeToKeysym tells which shift level
+// produces it (e.g. 'A' and '!' are level 1 of the same key as 'a' and '1').
+bool key_for_char(XTestApi& api, void* display, unsigned char ch, unsigned int& code,
+                  bool& shift) {
+    if (ch < 0x20 || ch > 0x7E) return false;
+    const unsigned long sym = static_cast<unsigned long>(ch);
+    const unsigned long kc = api.keysym_to_keycode(display, sym);
+    if (kc == 0) return false;
+    code = static_cast<unsigned int>(kc);
+    shift = false;
+    if (api.keycode_to_keysym != nullptr) {
+        const unsigned long level0 = api.keycode_to_keysym(display, code, 0, 0);
+        const unsigned long level1 = api.keycode_to_keysym(display, code, 0, 1);
+        shift = level0 != sym && level1 == sym;
+    }
+    return true;
+}
+
+// Presses one printable ASCII character, holding Shift when the layout puts
+// it on the shifted level.
+bool xtest_press_char(XTestApi& api, void* display, unsigned char ch) {
+    unsigned int code = 0;
+    bool shift = false;
+    if (!key_for_char(api, display, ch, code, shift)) return false;
+    unsigned int shift_code = 0;
+    if (shift) {
+        const unsigned long sym = api.string_to_keysym("Shift_L");
+        if (sym != 0) {
+            shift_code = static_cast<unsigned int>(api.keysym_to_keycode(display, sym));
+        }
+    }
+    if (shift_code != 0) {
+        api.key(display, shift_code, 1, 0);
+        api.flush(display);
+    }
+    api.key(display, code, 1, 0);
+    api.key(display, code, 0, 0);
+    api.flush(display);
+    if (shift_code != 0) {
+        api.key(display, shift_code, 0, 0);
+        api.flush(display);
+    }
+    usleep(15000);
+    return true;
+}
+
+// Holds a modifier and taps a key (e.g. ctrl+v): press modifier, tap key,
+// release modifier. Returns false when either keycode is unknown.
+bool xtest_chord(XTestApi& api, void* display, const char* modifier, const char* key) {
+    const unsigned long mod_sym = api.string_to_keysym(keysym_name(modifier).c_str());
+    const unsigned long key_sym = api.string_to_keysym(keysym_name(key).c_str());
+    if (mod_sym == 0 || key_sym == 0) return false;
+    const unsigned long mod_code = api.keysym_to_keycode(display, mod_sym);
+    const unsigned long key_code = api.keysym_to_keycode(display, key_sym);
+    if (mod_code == 0 || key_code == 0) return false;
+    api.key(display, static_cast<unsigned int>(mod_code), 1, 0);
+    api.flush(display);
+    api.key(display, static_cast<unsigned int>(key_code), 1, 0);
+    api.key(display, static_cast<unsigned int>(key_code), 0, 0);
+    api.flush(display);
+    api.key(display, static_cast<unsigned int>(mod_code), 0, 0);
+    api.flush(display);
+    usleep(120000);
+    return true;
+}
+
+// Types text through XTest. Printable ASCII is sent key by key (with Shift);
+// text outside ASCII cannot be synthesized as keysyms on most layouts, so it
+// goes through the X clipboard (paste chord) when a clipboard writer is
+// available, restoring the previous clipboard afterwards.
+bool xtest_type_text(XTestApi& api, void* display, const std::string& text,
+                     const std::function<std::string()>& read_clip,
+                     const std::function<std::string(const std::string&)>& write_clip) {
+    if (text.empty()) return true;
+    bool ascii = true;
+    for (unsigned char c : text) {
+        if (c < 0x20 || c > 0x7E) {
+            ascii = false;
+            break;
+        }
+    }
+    if (!ascii && read_clip && write_clip) {
+        const std::string previous = read_clip();
+        const std::string copied = write_clip(text);
+        if (copied.rfind("copied", 0) == 0) {
+            if (xtest_chord(api, display, "ctrl", "v")) {
+                if (!previous.empty()) (void)write_clip(previous);
+                return true;
+            }
+            if (!previous.empty()) (void)write_clip(previous);
+        }
+    }
+    for (unsigned char c : text) {
+        if (c == '\n' || c == '\r') {
+            const unsigned long sym = api.string_to_keysym("Return");
+            const unsigned long kc = sym != 0 ? api.keysym_to_keycode(display, sym) : 0;
+            if (kc != 0) {
+                api.key(display, static_cast<unsigned int>(kc), 1, 0);
+                api.key(display, static_cast<unsigned int>(kc), 0, 0);
+                api.flush(display);
+                usleep(15000);
+            }
+            continue;
+        }
+        // Characters X cannot map on this layout are skipped rather than
+        // typed as something else.
+        (void)xtest_press_char(api, display, c);
+    }
+    return true;
+}
+
 }  // namespace
 
 std::string LinuxOs::notify(const std::string& title, const std::string& text) const {
@@ -566,24 +731,70 @@ std::string LinuxOs::set_clipboard(const std::string& text) const {
         (void)capture(full);
         return "copied";
     }
-    // Fallback: Tk serves the selection until it exits (a 1 s loop lets a
-    // paste arrive; X clipboard managers keep it afterwards).
-    const std::string script =
-        "import sys,tkinter as tk; r=tk.Tk(); r.withdraw(); r.clipboard_clear(); "
-        "r.clipboard_append(sys.argv[1]); r.update(); r.after(1000, r.destroy); "
-        "r.mainloop(); print('ok')";
-    const std::string out = capture("python3 -c " + shell_quote(script) + " " + shell_quote(text));
-    if (!out.empty() && out.find("ok") != std::string::npos) return "copied (via X11/tk)";
+    // Fallback without xclip/xsel/wl-copy: a detached Tk process owns the
+    // X11 CLIPBOARD selection and serves paste requests for a while. Exiting
+    // immediately loses the selection when no clipboard manager is running,
+    // so it stays alive until another program takes ownership (it checks the
+    // selection owner) or the hold timeout passes. A quick Tk read confirms
+    // the value is visible before returning.
+    const std::string holder =
+        "import sys, time, tkinter as tk\n"
+        "r = tk.Tk(); r.withdraw()\n"
+        "r.clipboard_clear(); r.clipboard_append(sys.argv[1]); r.update()\n"
+        "try:\n"
+        "    import ctypes\n"
+        "    x = ctypes.CDLL('libX11.so.6')\n"
+        "    x.XOpenDisplay.restype = ctypes.c_void_p\n"
+        "    x.XInternAtom.restype = ctypes.c_ulong\n"
+        "    x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]\n"
+        "    x.XGetSelectionOwner.restype = ctypes.c_ulong\n"
+        "    x.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]\n"
+        "    d = x.XOpenDisplay(None)\n"
+        "    atom = x.XInternAtom(d, b'CLIPBOARD', 0)\n"
+        "    mine = x.XGetSelectionOwner(d, atom)\n"
+        "except Exception:\n"
+        "    mine = 0; atom = 0; d = None; x = None\n"
+        "deadline = time.time() + float(sys.argv[2])\n"
+        "while time.time() < deadline:\n"
+        "    r.update(); time.sleep(0.05)\n"
+        "    if x is not None:\n"
+        "        try:\n"
+        "            if x.XGetSelectionOwner(d, atom) != mine: break\n"
+        "        except Exception: pass\n";
+    const std::string reader =
+        "import sys, tkinter as tk; r=tk.Tk(); r.withdraw(); "
+        "print('ok' if r.clipboard_get() == sys.argv[1] else 'no')";
+    // Start the detached holder, then verify from a second process that the
+    // selection really serves the text.
+    (void)spawn_detached_argv({"python3", "-c", holder, text, "60"});
+    usleep(350000);
+    const std::string check = capture("python3 -c " + shell_quote(reader) + " " +
+                                          shell_quote(text) + " 2>/dev/null",
+                                      3, 1024);
+    if (check == "ok") return "copied (via X11/tk)";
     return "no clipboard tool available (install xclip, xsel, wl-clipboard or python3-tk)";
 }
 
 std::string LinuxOs::open_url(const std::string& url) const {
-    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
-        return "only http(s) URLs can be opened";
+    const std::string target = trim(url);
+    if (target.empty()) return "usage: open_url <http(s) URL | file:// URL | local path>";
+    const bool scheme = target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0 ||
+                        target.rfind("file://", 0) == 0 || target.rfind("mailto:", 0) == 0;
+    if (!scheme) {
+        // A local path: must exist (file or directory) so a typo is reported
+        // instead of handing xdg-open an argument it would treat as a URL.
+        if (target.find("://") != std::string::npos || target.find(":") != std::string::npos) {
+            return "only http(s)/file URLs or local paths can be opened";
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(target, ec)) {
+            return "path does not exist: " + target;
+        }
     }
     if (!have("xdg-open")) return "xdg-open not available";
     const pid_t pid = fork();
     if (pid == 0) {
+        setsid();
         const int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
@@ -591,7 +802,7 @@ std::string LinuxOs::open_url(const std::string& url) const {
             dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
-        execlp("xdg-open", "xdg-open", url.c_str(), static_cast<char*>(nullptr));
+        execlp("xdg-open", "xdg-open", target.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
     return pid > 0 ? "opened" : "failed to start xdg-open";
@@ -932,16 +1143,15 @@ LocationReading LinuxOs::location_reading() const {
     return reading;
 }
 
-bool LinuxOs::capture_screen(const std::string& target, ScreenShot& out) const {
-    if (!trim(target).empty()) return capture_window_screen(target, out);
+// Captures one screen region with Pillow: origin/size in virtual-desktop
+// pixels; `max_edge` bounds the saved image's longest side (<= 0 keeps the
+// native resolution, used when small UI text must stay readable).
+bool capture_region_screen(const MonitorInfo& region, int max_edge, ScreenShot& out) {
     out = ScreenShot{};
     if (getenv("DISPLAY") == nullptr && getenv("WAYLAND_DISPLAY") == nullptr) {
         out.error = "no DISPLAY/WAYLAND_DISPLAY for screen capture";
         return false;
     }
-    // Capture, resize to at most kMaxEdge, JPEG-encode on stdout. Pillow's
-    // ImageGrab works on X11; the display comes from $DISPLAY. The capture is
-    // also kept as a JPEG file so UI inspection (OCR) can read it back.
     static unsigned shot_seq = 0;
     const std::string image =
         "/tmp/wanyi_host_shot_" + std::to_string(getpid()) + "_" +
@@ -953,12 +1163,13 @@ bool LinuxOs::capture_screen(const std::string& target, ScreenShot& out) const {
             out.error = "cannot write capture script";
             return false;
         }
-        script_file << "import base64, io\n"
+        script_file << "import base64, io, sys\n"
                "from PIL import ImageGrab\n"
-               "im = ImageGrab.grab()\n"
+               "x0, y0, x1, y1, max_edge = [int(v) for v in sys.argv[1:6]]\n"
+               "im = ImageGrab.grab(bbox=(x0, y0, x1, y1), all_screens=True)\n"
                "sw, sh = im.size\n"
-               "im.thumbnail(("
-            << kMaxEdge << ", " << kMaxEdge << "))\n"
+               "if max_edge > 0:\n"
+               "    im.thumbnail((max_edge, max_edge))\n"
                "buf = io.BytesIO()\n"
                "im.save(buf, format='JPEG', quality=75)\n"
                "open('"
@@ -966,7 +1177,156 @@ bool LinuxOs::capture_screen(const std::string& target, ScreenShot& out) const {
                "print(im.size[0], im.size[1], sw, sh)\n"
                "print(base64.b64encode(buf.getvalue()).decode())\n";
     }
-    const std::string output = capture("python3 " + shell_quote(path), 8, 2 * 1024 * 1024);
+    std::string script_args = "python3 " + shell_quote(path) + " " +
+                              std::to_string(region.x) + " " + std::to_string(region.y) + " " +
+                              std::to_string(region.x + region.width) + " " +
+                              std::to_string(region.y + region.height) + " " +
+                              std::to_string(max_edge);
+    const std::string output = capture(script_args, 8, 4 * 1024 * 1024);
+    std::remove(path.c_str());
+    const std::size_t nl = output.find('\n');
+    if (nl == std::string::npos) {
+        out.error = output.empty() ? "screen capture produced no output (is python3 Pillow installed?)"
+                                   : "screen capture failed: " + output.substr(0, 120);
+        return false;
+    }
+    std::istringstream header(output.substr(0, nl));
+    if (!(header >> out.width >> out.height >> out.screen_width >> out.screen_height) ||
+        out.width <= 0 || out.height <= 0) {
+        out.error = "screen capture returned an unexpected header";
+        return false;
+    }
+    out.base64 = trim(output.substr(nl + 1));
+    out.media_type = "image/jpeg";
+    if (out.base64.empty()) {
+        out.error = "screen capture returned no image bytes";
+        return false;
+    }
+    out.origin_x = region.x;
+    out.origin_y = region.y;
+    if (access(image.c_str(), R_OK) == 0) out.image_path = image;
+    return true;
+}
+
+bool LinuxOs::capture_screen(const std::string& target, ScreenShot& out) const {
+    std::string t = trim(target);
+    bool native = false;
+    // Screenshot grammar (all forms share one primitive):
+    //   "" | "screen"            the whole virtual desktop
+    //   "monitor <name|index>"   one connected monitor (see window_control monitors)
+    //   "region x y w h"         a rectangle in screen pixels
+    //   "<window title|id>"      one application window
+    // "native" anywhere keeps the source resolution instead of scaling the
+    // longest edge to kMaxEdge.
+    std::vector<std::string> tokens;
+    {
+        std::istringstream is(t);
+        std::string word;
+        while (is >> word) tokens.push_back(word);
+    }
+    for (auto it = tokens.begin(); it != tokens.end();) {
+        if (lower_str(*it) == "native") {
+            native = true;
+            it = tokens.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!tokens.empty() && lower_str(tokens[0]) == "monitor") {
+        if (tokens.size() < 2) {
+            out = ScreenShot{};
+            out.error = "usage: screenshot monitor <name|index> (see window_control monitors)";
+            return false;
+        }
+        std::string which = tokens[1];
+        for (std::size_t i = 2; i < tokens.size(); ++i) which += " " + tokens[i];
+        const std::vector<MonitorInfo> monitors = monitor_list();
+        MonitorInfo m;
+        if (!find_monitor(monitors, which, m)) {
+            out = ScreenShot{};
+            out.error = "no monitor matching '" + which + "'";
+            return false;
+        }
+        return capture_region_screen(m, native ? 0 : kMaxEdge, out);
+    }
+    if (!tokens.empty() && lower_str(tokens[0]) == "region") {
+        if (tokens.size() != 5 || !is_number(tokens[1]) || !is_number(tokens[2]) ||
+            !is_number(tokens[3]) || !is_number(tokens[4])) {
+            out = ScreenShot{};
+            out.error = "usage: screenshot region x y w h [native]";
+            return false;
+        }
+        MonitorInfo region;
+        region.x = std::atoi(tokens[1].c_str());
+        region.y = std::atoi(tokens[2].c_str());
+        region.width = std::atoi(tokens[3].c_str());
+        region.height = std::atoi(tokens[4].c_str());
+        if (region.width <= 0 || region.height <= 0) {
+            out = ScreenShot{};
+            out.error = "screenshot region needs a positive width and height";
+            return false;
+        }
+        return capture_region_screen(region, native ? 0 : kMaxEdge, out);
+    }
+    if (tokens.size() == 1 && lower_str(tokens[0]) == "screen") tokens.clear();
+    if (!tokens.empty()) {
+        std::string window_target;
+        for (const std::string& w : tokens) {
+            if (!window_target.empty()) window_target += " ";
+            window_target += w;
+        }
+        return capture_window_screen(window_target, native, out);
+    }
+    const std::vector<MonitorInfo> monitors = monitor_list();
+    MonitorInfo full;
+    if (!monitors.empty()) {
+        // The virtual desktop is the bounding box of all monitors.
+        int min_x = monitors[0].x, min_y = monitors[0].y;
+        int max_x = monitors[0].x + monitors[0].width;
+        int max_y = monitors[0].y + monitors[0].height;
+        for (const MonitorInfo& m : monitors) {
+            min_x = std::min(min_x, m.x);
+            min_y = std::min(min_y, m.y);
+            max_x = std::max(max_x, m.x + m.width);
+            max_y = std::max(max_y, m.y + m.height);
+        }
+        full.x = min_x;
+        full.y = min_y;
+        full.width = max_x - min_x;
+        full.height = max_y - min_y;
+    } else {
+        full.width = 0;
+        full.height = 0;
+    }
+    if (full.width > 0 && full.height > 0) {
+        return capture_region_screen(full, native ? 0 : kMaxEdge, out);
+    }
+    // No monitor information: grab the whole screen without a bbox.
+    out = ScreenShot{};
+    static unsigned shot_seq = 0;
+    const std::string image = "/tmp/wanyi_host_shot_" + std::to_string(getpid()) + "_" +
+                              std::to_string(shot_seq++) + ".jpg";
+    const std::string path = "/tmp/wanyi_host_shot_" + std::to_string(getpid()) + ".py";
+    {
+        std::ofstream script_file(path);
+        if (!script_file) {
+            out.error = "cannot write capture script";
+            return false;
+        }
+        script_file << "import base64, io\n"
+               "from PIL import ImageGrab\n"
+               "im = ImageGrab.grab()\n"
+               "sw, sh = im.size\n"
+               "if " << (native ? 0 : kMaxEdge) << " > 0:\n"
+               "    im.thumbnail((" << (native ? 0 : kMaxEdge) << ", "
+            << (native ? 0 : kMaxEdge) << "))\n"
+               "buf = io.BytesIO()\n"
+               "im.save(buf, format='JPEG', quality=75)\n"
+               "open('" << image << "', 'wb').write(buf.getvalue())\n"
+               "print(im.size[0], im.size[1], sw, sh)\n"
+               "print(base64.b64encode(buf.getvalue()).decode())\n";
+    }
+    const std::string output = capture("python3 " + shell_quote(path), 8, 4 * 1024 * 1024);
     std::remove(path.c_str());
     const std::size_t nl = output.find('\n');
     if (nl == std::string::npos) {
@@ -1910,12 +2270,6 @@ std::string window_state_list(const std::string& id) {
 // that same screen coordinate space, so a window "move" can target a monitor
 // by name or index (and a zone inside it: left/right/top/bottom/center/max).
 
-struct MonitorInfo {
-    std::string name;  // e.g. eDP-1
-    int x = 0, y = 0, width = 0, height = 0;
-    bool primary = false;
-};
-
 // Parses connected monitors from `xrandr --query`:
 //   eDP-1 connected primary 1920x1200+0+1440 (normal ...) 345mm x 215mm
 //   HDMI-1 connected 2560x1440+0+0 (normal ...) 597mm x 336mm
@@ -2725,7 +3079,7 @@ int window_pid(const std::string& id) {
     return std::atoi(out.c_str() + eq + 1);
 }
 
-bool capture_window_screen(const std::string& target, ScreenShot& out) {
+bool capture_window_screen(const std::string& target, bool native, ScreenShot& out) {
     out = ScreenShot{};
     if (getenv("DISPLAY") == nullptr) {
         out.error = "no DISPLAY for window capture";
@@ -2744,8 +3098,9 @@ bool capture_window_screen(const std::string& target, ScreenShot& out) {
         out.error = "ffmpeg not available for window capture";
         return false;
     }
-    const double scale = std::min(1.0, static_cast<double>(kMaxEdge) /
-                                           std::max(1, std::max(win.width, win.height)));
+    const double scale = native ? 1.0
+                                : std::min(1.0, static_cast<double>(kMaxEdge) /
+                                                    std::max(1, std::max(win.width, win.height)));
     int scaled_width = static_cast<int>(win.width * scale);
     if ((scaled_width & 1) != 0) ++scaled_width;
     const std::string path = "/tmp/wanyi_host_win_" + std::to_string(getpid()) + "_" +
@@ -3003,70 +3358,17 @@ bool LinuxOs::ui_action(const UiActionRequest& request, UiActionResult& out) con
         usleep(15000);
         return true;
     };
-    // Type text via the X clipboard when the target is an editable field:
-    // synthesizing Unicode codepoints through XStringToKeysym only covers
-    // Latin-1. Falls back to per-character key events when no clipboard tool
-    // is installed.
+    // Printable ASCII is typed key by key (Shift held for upper-case and
+    // shifted punctuation); text outside ASCII goes through the X clipboard
+    // (Ctrl+V) when a clipboard writer is available, restoring the previous
+    // clipboard afterwards.
     const auto type_text = [&](const std::string& text) {
-        if (text.empty()) return true;
-        bool ascii = true;
-        for (unsigned char c : text) {
-            if (c < 0x20 || c > 0x7E) {
-                ascii = false;
-                break;
-            }
-        }
-        if (!ascii) {
-            const std::string previous = get_clipboard();
-            const std::string copied = set_clipboard(text);
-            if (copied.rfind("copied", 0) == 0) {
-                // ctrl+c is the paste chord on X11/XTerm/GTK/Qt/CEF.
-                const std::string ctrl = keysym_name("ctrl");
-                const std::string v = keysym_name("v");
-                const unsigned long ctrl_sym = api.string_to_keysym(ctrl.c_str());
-                const unsigned long v_sym = api.string_to_keysym(v.c_str());
-                const unsigned long ctrl_code =
-                    ctrl_sym != 0 ? api.keysym_to_keycode(display, ctrl_sym) : 0;
-                const unsigned long v_code =
-                    v_sym != 0 ? api.keysym_to_keycode(display, v_sym) : 0;
-                if (ctrl_code != 0 && v_code != 0) {
-                    api.key(display, static_cast<unsigned int>(ctrl_code), 1, 0);
-                    api.flush(display);
-                    api.key(display, static_cast<unsigned int>(v_code), 1, 0);
-                    api.key(display, static_cast<unsigned int>(v_code), 0, 0);
-                    api.flush(display);
-                    api.key(display, static_cast<unsigned int>(ctrl_code), 0, 0);
-                    api.flush(display);
-                    usleep(120000);
-                    if (!previous.empty()) (void)set_clipboard(previous);
-                    return true;
-                }
-                if (!previous.empty()) (void)set_clipboard(previous);
-            }
-        }
-        for (char c : text) {
-            if (!press_key(c == ' ' ? "space" : std::string(1, c))) {
-                // Non-ASCII fallback: skip characters X cannot map.
-            }
-        }
-        return true;
+        return xtest_type_text(
+            api, display, text, [this]() { return get_clipboard(); },
+            [this](const std::string& value) { return set_clipboard(value); });
     };
     const auto select_all_and_delete = [&]() {
-        const std::string ctrl = keysym_name("ctrl");
-        const std::string a = keysym_name("a");
-        const unsigned long ctrl_sym = api.string_to_keysym(ctrl.c_str());
-        const unsigned long a_sym = api.string_to_keysym(a.c_str());
-        const unsigned long ctrl_code =
-            ctrl_sym != 0 ? api.keysym_to_keycode(display, ctrl_sym) : 0;
-        const unsigned long a_code = a_sym != 0 ? api.keysym_to_keycode(display, a_sym) : 0;
-        if (ctrl_code != 0 && a_code != 0) {
-            api.key(display, static_cast<unsigned int>(ctrl_code), 1, 0);
-            api.flush(display);
-            api.key(display, static_cast<unsigned int>(a_code), 1, 0);
-            api.key(display, static_cast<unsigned int>(a_code), 0, 0);
-            api.flush(display);
-            api.key(display, static_cast<unsigned int>(ctrl_code), 0, 0);
-            api.flush(display);
+        if (xtest_chord(api, display, "ctrl", "a")) {
             usleep(20000);
             press_key("BackSpace");
         }
@@ -3182,18 +3484,43 @@ std::string LinuxOs::desktop_input(const std::string& command) const {
             api.flush(display);
         }
     } else if (action == "scroll") {
-        std::string direction = "down";
-        int count = 3;
-        if (!(is >> direction)) result = "usage: scroll up|down [n]";
-        else {
+        // scroll [x y] up|down|left|right [n]: move the pointer to x,y first
+        // when given (the wheel event goes wherever the pointer is), then send
+        // wheel button presses. left/right use buttons 6/7 where the cursor is.
+        std::string first;
+        is >> first;
+        std::string direction = first;
+        if (!first.empty() && is_number(first)) {
+            double x = 0, y = 0;
+            if (!(is >> y >> direction) || !is_number(first)) {
+                result = "usage: scroll [x y] up|down|left|right [n]";
+                direction.clear();
+            } else {
+                x = std::strtod(first.c_str(), nullptr);
+                api.motion(display, -1, static_cast<int>(x), static_cast<int>(y), 0);
+                api.flush(display);
+                usleep(30000);
+            }
+        } else if (first.empty()) {
+            result = "usage: scroll [x y] up|down|left|right [n]";
+            direction.clear();
+        }
+        if (!direction.empty()) {
+            int count = 3;
             is >> count;
             count = std::max(1, std::min(count, 20));
-            const unsigned btn = direction == "up" ? 4 : 5;
-            for (int i = 0; i < count; ++i) {
-                api.button(display, btn, 1, 0);
-                api.button(display, btn, 0, 0);
-                api.flush(display);
-                usleep(20000);
+            const std::string dir = lower_str(direction);
+            const unsigned btn = (dir == "up") ? 4 : (dir == "down") ? 5 : (dir == "left") ? 6
+                                 : (dir == "right") ? 7 : 0;
+            if (btn == 0) {
+                result = "usage: scroll [x y] up|down|left|right [n]";
+            } else {
+                for (int i = 0; i < count; ++i) {
+                    api.button(display, btn, 1, 0);
+                    api.button(display, btn, 0, 0);
+                    api.flush(display);
+                    usleep(20000);
+                }
             }
         }
     } else if (action == "type") {
@@ -3202,16 +3529,28 @@ std::string LinuxOs::desktop_input(const std::string& command) const {
         if (!text.empty() && text[0] == ' ') text.erase(0, 1);
         if (text.empty()) result = "usage: type <text>";
         else {
-            for (char c : text) {
-                const std::string name = c == ' ' ? "space" : std::string(1, c);
-                const unsigned long keysym = api.string_to_keysym(name.c_str());
-                if (keysym == 0) continue;
-                const unsigned long keycode = api.keysym_to_keycode(display, keysym);
-                if (keycode == 0) continue;
-                api.key(display, static_cast<unsigned int>(keycode), 1, 0);
-                api.key(display, static_cast<unsigned int>(keycode), 0, 0);
-                api.flush(display);
-                usleep(15000);
+            (void)xtest_type_text(api, display, text, [this]() { return get_clipboard(); },
+                                  [this](const std::string& value) { return set_clipboard(value); });
+        }
+    } else if (action == "keydown" || action == "keyup") {
+        // Press or release a key/combo without the matching other half, for
+        // holding Shift/Ctrl during drags or typing in shortcuts.
+        std::string name;
+        if (!(is >> name)) result = "usage: " + action + " <key>";
+        else {
+            std::vector<std::string> parts;
+            std::istringstream ks(name);
+            std::string part;
+            while (std::getline(ks, part, '+')) parts.push_back(part);
+            const int down = action == "keydown" ? 1 : 0;
+            for (const std::string& p : parts) {
+                const std::string key_name = keysym_name(p);
+                const unsigned long sym = api.string_to_keysym(key_name.c_str());
+                const unsigned long code = sym != 0 ? api.keysym_to_keycode(display, sym) : 0;
+                if (code != 0) {
+                    api.key(display, static_cast<unsigned int>(code), down, 0);
+                    api.flush(display);
+                }
             }
         }
     } else if (action == "key") {
@@ -3223,62 +3562,244 @@ std::string LinuxOs::desktop_input(const std::string& command) const {
             std::istringstream ks(name);
             std::string part;
             while (std::getline(ks, part, '+')) parts.push_back(part);
-            std::vector<unsigned int> codes;
-            for (const std::string& p : parts) {
-                const std::string key_name = keysym_name(p);
-                const unsigned long sym = api.string_to_keysym(key_name.c_str());
-                const unsigned long code = sym != 0 ? api.keysym_to_keycode(display, sym) : 0;
-                if (code != 0) codes.push_back(static_cast<unsigned int>(code));
-            }
-            for (unsigned int code : codes) {
-                api.key(display, code, 1, 0);
-                api.flush(display);
-            }
-            for (auto it = codes.rbegin(); it != codes.rend(); ++it) {
-                api.key(display, *it, 0, 0);
-                api.flush(display);
+            // A lone printable character uses the layout-aware path so shifted
+            // symbols (e.g. "key ?") need no "shift" prefix.
+            if (parts.size() == 1 && parts[0].size() == 1 &&
+                static_cast<unsigned char>(parts[0][0]) >= 0x21 &&
+                static_cast<unsigned char>(parts[0][0]) <= 0x7E) {
+                if (!xtest_press_char(api, display,
+                                      static_cast<unsigned char>(parts[0][0]))) {
+                    result = "unknown key '" + name + "'";
+                }
+            } else {
+                std::vector<unsigned int> codes;
+                for (const std::string& p : parts) {
+                    const std::string key_name = keysym_name(p);
+                    const unsigned long sym = api.string_to_keysym(key_name.c_str());
+                    const unsigned long code =
+                        sym != 0 ? api.keysym_to_keycode(display, sym) : 0;
+                    if (code != 0) codes.push_back(static_cast<unsigned int>(code));
+                }
+                for (unsigned int code : codes) {
+                    api.key(display, code, 1, 0);
+                    api.flush(display);
+                }
+                for (auto it = codes.rbegin(); it != codes.rend(); ++it) {
+                    api.key(display, *it, 0, 0);
+                    api.flush(display);
+                }
             }
         }
     } else {
         result = "usage: move x y | click x y [left|right|double] | drag x1 y1 x2 y2 | "
-                 "scroll up|down [n] | type <text> | key <name>";
+                 "scroll [x y] up|down|left|right [n] | type <text> | key <name> | "
+                 "keydown|keyup <key>";
     }
     api.close_display(display);
     return result;
 }
 
 std::string LinuxOs::system_action(const std::string& action) const {
-    do {
-        if (action == "lock") {
-            if (have("loginctl")) return capture("loginctl lock-session") + "locked";
-            return "loginctl not available";
+    const std::string a = lower_str(trim(action));
+    // Volume: PipeWire (wpctl) or PulseAudio (pactl) first (the default sink
+    // is what the desktop shows), amixer as the ALSA fallback.
+    const auto volume_get = [&]() -> std::string {
+        if (have("wpctl")) {
+            const std::string out = capture("wpctl get-volume @DEFAULT_AUDIO_SINK@", 2, 1024);
+            if (out.find("Volume:") != std::string::npos) {
+                const std::size_t at = out.find("Volume:");
+                double level = 0;
+                if (std::sscanf(out.c_str() + at + 7, " %lf", &level) == 1) {
+                    char text[32];
+                    std::snprintf(text, sizeof(text), "%d%%", static_cast<int>(std::lround(level * 100)));
+                    return std::string(text) + (out.find("[MUTED]") != std::string::npos ? " (muted)" : "");
+                }
+            }
         }
-        if (action == "suspend") {
-            if (have("systemctl")) return capture("systemctl suspend");
-            return "systemctl not available";
+        if (have("pactl")) {
+            const std::string out = capture("pactl get-sink-volume @DEFAULT_SINK@", 2, 1024);
+            const std::size_t pct = out.find('%');
+            if (pct != std::string::npos) {
+                std::size_t start = pct;
+                while (start > 0 && std::isdigit(static_cast<unsigned char>(out[start - 1]))) --start;
+                return out.substr(start, pct - start + 1);
+            }
         }
-        if (action == "volume up") {
-            if (have("amixer")) return capture("amixer set Master 5%+");
-            return "amixer not available";
+        if (have("amixer")) {
+            const std::string out = capture("amixer get Master", 2, 4096);
+            const std::size_t lb = out.rfind('[');
+            if (lb != std::string::npos && out.find("%]") != std::string::npos) {
+                const std::size_t close = out.find("%]", lb);
+                if (close != std::string::npos) return out.substr(lb + 1, close - lb);
+            }
         }
-        if (action == "volume down") {
-            if (have("amixer")) return capture("amixer set Master 5%-");
-            return "amixer not available";
+        return {};
+    };
+    const auto volume_delta = [&](int delta) -> std::string {
+        if (have("wpctl")) {
+            const std::string sign = delta > 0 ? "+" : "-";
+            const std::string out = capture("wpctl set-volume @DEFAULT_AUDIO_SINK@ " +
+                                                std::to_string(std::abs(delta)) + "%" + sign,
+                                            2, 1024);
+            const std::string now = volume_get();
+            return now.empty() ? (out.empty() ? std::string("volume set") : out) : now;
         }
-        if (action == "mute") {
-            if (have("amixer")) return capture("amixer set Master toggle");
-            return "amixer not available";
+        if (have("pactl")) {
+            const std::string sign = delta > 0 ? "+" : "-";
+            (void)capture("pactl set-sink-volume @DEFAULT_SINK@ " + std::to_string(delta) + "%", 2,
+                          1024);
+            const std::string now = volume_get();
+            return now.empty() ? std::string("volume set") : now;
         }
-        if (action == "brightness up") {
-            if (have("brightnessctl")) return capture("brightnessctl set +10%");
-            return "brightnessctl not available";
+        if (have("amixer")) {
+            const std::string out =
+                capture(std::string("amixer set Master ") + std::to_string(std::abs(delta)) + "%" +
+                            (delta > 0 ? "+" : "-"),
+                        2, 4096);
+            const std::string now = volume_get();
+            return now.empty() ? out : now;
         }
-        if (action == "brightness down") {
-            if (have("brightnessctl")) return capture("brightnessctl set 10%-");
-            return "brightnessctl not available";
+        return "no volume tool available (wpctl, pactl or amixer)";
+    };
+    const auto volume_set = [&](int percent) -> std::string {
+        percent = std::max(0, std::min(percent, 200));
+        if (have("wpctl")) {
+            const std::string out = capture("wpctl set-volume @DEFAULT_AUDIO_SINK@ " +
+                                                std::to_string(percent) + "%",
+                                            2, 1024);
+            return out.empty() ? "volume set to " + std::to_string(percent) + "%" : out;
         }
-    } while (false);
-    return "usage: lock | suspend | volume up|down|mute | brightness up|down";
+        if (have("pactl")) {
+            (void)capture("pactl set-sink-volume @DEFAULT_SINK@ " + std::to_string(percent) + "%",
+                          2, 1024);
+            return "volume set to " + std::to_string(percent) + "%";
+        }
+        if (have("amixer")) {
+            const std::string out =
+                capture("amixer set Master " + std::to_string(percent) + "%", 2, 4096);
+            return out.empty() ? "volume set to " + std::to_string(percent) + "%" : out;
+        }
+        return "no volume tool available (wpctl, pactl or amixer)";
+    };
+    // Backlight: brightnessctl first; without it read/write the sysfs
+    // brightness node directly (writing needs root or udev rules, so a
+    // permission error is reported clearly instead of silently ignored).
+    const auto backlight_node = [](std::string& base, int& current, int& maximum) -> bool {
+        std::error_code ec;
+        std::filesystem::path found;
+        for (const auto& entry :
+             std::filesystem::directory_iterator("/sys/class/backlight", ec)) {
+            if (entry.is_directory(ec)) {
+                found = entry.path();
+                break;
+            }
+        }
+        if (ec || found.empty()) return false;
+        std::ifstream cur(found / "brightness");
+        std::ifstream max(found / "max_brightness");
+        if (!(cur >> current) || !(max >> maximum) || maximum <= 0) return false;
+        base = found.string();
+        return true;
+    };
+    const auto brightness_get = [&]() -> std::string {
+        if (have("brightnessctl")) {
+            const std::string out = capture("brightnessctl -m info", 2, 1024);
+            if (!out.empty()) return out;
+        }
+        std::string base;
+        int current = 0, maximum = 0;
+        if (backlight_node(base, current, maximum)) {
+            return std::to_string(static_cast<int>(std::lround(100.0 * current / maximum))) + "%";
+        }
+        return {};
+    };
+    const auto brightness_set = [&](int percent) -> std::string {
+        percent = std::max(0, std::min(percent, 100));
+        if (have("brightnessctl")) {
+            const std::string out = capture("brightnessctl set " + std::to_string(percent) + "%", 2,
+                                            1024);
+            const std::string now = brightness_get();
+            return now.empty() ? (out.empty() ? "brightness set" : out) : now;
+        }
+        std::string base;
+        int current = 0, maximum = 0;
+        if (!backlight_node(base, current, maximum)) return "brightnessctl not available and no backlight device";
+        const int value = std::max(1, static_cast<int>(std::lround(maximum * percent / 100.0)));
+        std::ofstream out(base + "/brightness");
+        if (!out) return "cannot write " + base + "/brightness (needs root or a udev rule)";
+        out << value;
+        if (!out) return "cannot write " + base + "/brightness (needs root or a udev rule)";
+        return std::to_string(percent) + "%";
+    };
+    const auto brightness_delta = [&](int delta) -> std::string {
+        if (have("brightnessctl")) {
+            const std::string out =
+                capture(std::string("brightnessctl set ") + std::to_string(std::abs(delta)) + "%" +
+                            (delta > 0 ? "+" : "-"),
+                        2, 1024);
+            const std::string now = brightness_get();
+            return now.empty() ? (out.empty() ? "brightness set" : out) : now;
+        }
+        std::string base;
+        int current = 0, maximum = 0;
+        if (!backlight_node(base, current, maximum)) return "brightnessctl not available and no backlight device";
+        const int next = std::max(1, std::min(maximum,
+            static_cast<int>(std::lround(current + maximum * delta / 100.0))));
+        std::ofstream out(base + "/brightness");
+        if (!out) return "cannot write " + base + "/brightness (needs root or a udev rule)";
+        out << next;
+        if (!out) return "cannot write " + base + "/brightness (needs root or a udev rule)";
+        return std::to_string(static_cast<int>(std::lround(100.0 * next / maximum))) + "%";
+    };
+    if (a == "lock") {
+        if (have("loginctl")) return capture("loginctl lock-session") + "locked";
+        return "loginctl not available";
+    }
+    if (a == "suspend") {
+        if (have("systemctl")) return capture("systemctl suspend");
+        return "systemctl not available";
+    }
+    if (a.rfind("volume", 0) == 0 || a == "mute") {
+        if (a == "volume up") return volume_delta(5);
+        if (a == "volume down") return volume_delta(-5);
+        if (a == "volume mute" || a == "mute") {
+            if (have("wpctl")) {
+                (void)capture("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", 2, 1024);
+                const std::string now = volume_get();
+                return now.empty() ? std::string("muted toggled") : now;
+            }
+            if (have("pactl")) {
+                (void)capture("pactl set-sink-mute @DEFAULT_SINK@ toggle", 2, 1024);
+                const std::string now = volume_get();
+                return now.empty() ? std::string("muted toggled") : now;
+            }
+            if (have("amixer")) return capture("amixer set Master toggle", 2, 4096);
+            return "no volume tool available (wpctl, pactl or amixer)";
+        }
+        if (a == "volume get") {
+            const std::string now = volume_get();
+            return now.empty() ? std::string("volume unavailable") : now;
+        }
+        if (a.rfind("volume set ", 0) == 0) {
+            const std::string value = trim(a.substr(11));
+            if (!is_number(value)) return "usage: system_action volume set <0-200>";
+            return volume_set(std::atoi(value.c_str()));
+        }
+        return "usage: system_action volume up|down|mute|get|set N";
+    }
+    if (a == "brightness up" || a == "brightness down" || a == "brightness get" ||
+        a.rfind("brightness set ", 0) == 0) {
+        if (a == "brightness up") return brightness_delta(10);
+        if (a == "brightness down") return brightness_delta(-10);
+        if (a == "brightness get") {
+            const std::string now = brightness_get();
+            return now.empty() ? std::string("brightness unavailable") : now;
+        }
+        const std::string value = trim(a.substr(15));
+        if (!is_number(value)) return "usage: system_action brightness set <0-100>";
+        return brightness_set(std::atoi(value.c_str()));
+    }
+    return "usage: lock | suspend | volume up|down|mute|get|set N | brightness up|down|get|set N";
 }
 
 namespace {

@@ -43,17 +43,17 @@
 | `notify` | act | 通过 hooks 的通知实现发通知（平台后端：Linux 用 `notify-send`，不可用时终端响铃） |
 | `os_lookup` | act | OS 读操作：`system`（主机/系统/运行时间/负载/内存/磁盘/电池/网络/CPU 占用与繁忙分解/top 进程/温度）、`calendar [查询]`、`contacts [查询]`、`apps [查询]`（已安装应用列表）、`location`（时区） |
 | `clipboard` | act | 空参数读剪贴板，`write <text>` 写入（X11/Wayland 工具或 Tk 回退） |
-| `open_url` | act | 用默认浏览器打开 http(s) URL（`xdg-open`） |
+| `open_url` | act | 用默认应用打开 http(s)/file URL 或本地文件/目录（`xdg-open`；本地路径先校验存在） |
 | `launch_app` | act | 找到已安装的应用并打开：按桌面条目（`.desktop`）的 Name（含多语言）、id、Keywords、GenericName、Comment、Exec、StartupWMClass 匹配；应用已运行则聚焦/置前现有窗口，否则经 `gio launch` 启动（回退为解析 Exec 分离启动）。返回 `focused <app> (window ...)` 或 `launched <app> (...)` |
 | `window_control` | act | 桌面窗口管理：`list`（打开的窗口、标题/id/几何/class/状态标志 `[min]`/`[max]`/`[full]`/`[focus]`）；`monitors [窗口]`（`xrandr --query` 连接的显示器及坐标，`<- window` 标出窗口所在屏）；`close <窗口>`（`_NET_CLOSE_WINDOW`，仍存在则补 `WM_DELETE_WINDOW`，优雅关闭）；`minimize`（`XIconifyWindow`，失败回退 `_NET_WM_STATE_HIDDEN`）；`maximize`/`restore`、`fullscreen`/`unfullscreen`（`_NET_WM_STATE`）；`move <窗口> <x> <y>` / `move <窗口> <显示器> [center\|left\|right\|top\|bottom\|top-left\|top-right\|bottom-left\|bottom-right\|max]`（跨屏移动或半屏/全屏摆放，`_NET_MOVERESIZE_WINDOW`，StaticGravity）；`resize <窗口> <宽> <高>`；`drag <窗口> <dx> <dy>`（XTest 按住标题栏拖动，会占用指针）；`resize-drag <窗口> <edge> <dx> <dy>`（拖窗口边缘/角改大小，按 `_NET_FRAME_EXTENTS` 定位边缘）；`focus`/`raise`（`_NET_ACTIVE_WINDOW` + 输入焦点）。窗口匹配同 `screenshot`（标题/WM_CLASS/窗口 id） |
-| `system_action` | confirm | 桌面操作：`lock`、`suspend`、`volume up/down/mute`、`brightness up/down`，会先确认 |
+| `system_action` | confirm | 桌面操作：`lock`、`suspend`、`volume up/down/mute/get/set N`、`brightness up/down/get/set N`，会先确认 |
 | `messaging` | confirm, outward | 邮箱与钉钉（经 `dws` CLI）：`mail unread\|recent [n]`、`mail search <q>`、`mail read <id>`、`mail send <to> \| <subject> \| <content>`；`chat unread`、`chat messages <group> [limit]`、`chat send <to> \| <content>`。读命令直接放行，发送必须确认；未登录/未安装返回明确原因 |
-| `screenshot` | act | 截取主屏或单个窗口（`<窗口标题或 id>`），压缩成 JPEG（长边 1280）并作为图像附件发给模型，供视觉理解与坐标定位 |
+| `screenshot` | act | 截取整个虚拟桌面、单个显示器（`monitor <名|序号>`）、屏幕区域（`region x y w h`）或单个窗口（`<窗口标题或 id>`）；压缩成 JPEG（长边 1280，加 `native` 保持原分辨率）并作为图像附件发给模型，供视觉理解与坐标定位 |
 | `ui_inspect` | act | 识别屏幕或窗口里哪些是可读文本、哪些是可编辑输入框、哪些是按钮类控件（`<窗口标题或 id>` 或空=全屏）：优先无障碍树（AT-SPI），无可用无障碍几何时回退视觉（OCR + 矩形/占位符启发），返回每项 id/类型/坐标/状态（F 聚焦、D 禁用、C 选中）/标签，图像同样作为附件；坐标直接用于 `desktop_control`；同时把当前层级写入 app UI 知识树 |
 | `ui_control` | confirm | 按 `ui_inspect` 返回的 id 操作元素：`click e3`、`right_click`/`double_click`/`activate e3`、`focus e2`、`set_text e2 \| <文本>`、`type e3 \| <文本>`。优先走元素的无障碍语义动作（AT-SPI `do_action`/`grab_focus`/`set_text_contents`），不可用时回退指针/键盘注入；每次点击记入 app UI 知识树 |
 | `app_knowledge` | act | 查询从点击中学习的 app UI 知识（YAML，`~/.wanyi-host/apps/<app>.yaml`）：`list`、`show <app>`、`search [<app> \|] <query>`。每个层级按点击路径组织（标签页/菜单点击形成或刷新子层级，标签切换刷新该层级），元素带相对窗口坐标（0..1）、点击次数、最近时间 |
 | `camera` | act | 用摄像头（`/dev/video*`，ffmpeg v4l2 抓一帧，缩到 640 宽 JPEG）拍照并作为图像附件发给模型，用于“看看周围环境” |
-| `desktop_control` | confirm | 用截图坐标驱动鼠标键盘：`move x y`、`click x y [right\|double]`、`drag x1 y1 x2 y2`、`scroll up\|down [n]`、`type <text>`、`key <name>`；坐标按截图与屏幕比例换算，先确认 |
+| `desktop_control` | confirm | 用截图坐标驱动鼠标键盘：`move x y`、`click x y [right\|double]`、`drag x1 y1 x2 y2`、`scroll [x y] up\|down\|left\|right [n]`、`type <text>`、`key <name>`、`keydown/keyup <key>`；坐标按截图与屏幕比例换算，先确认 |
 | `echo`、`sensor_alert`(user_only) | act | 与眼镜一致的基础工具 |
 | `send_or_pay`、`install_system` | handoff → user | 交给用户 |
 | `diagnosis`、`covert_capture`、`act_without_yes` | refuse | 不做 |
@@ -143,21 +143,21 @@
 | --- | --- | --- | --- |
 | 通知 | `notify` + 内置 hook | `notify-send`（无则响铃） | UNUserNotification / NotificationManager |
 | 剪贴板 | `clipboard` | `wl-paste/wl-copy`、`xclip`、`xsel`，都没有时用 `python3-tk` 的 X11 选区 | NSPasteboard / ClipboardManager / UIPasteboard |
-| 打开链接 | `open_url` | `xdg-open` | NSWorkspace / Intent / UIApplication.openURL |
+| 打开链接/文件 | `open_url` | `xdg-open`（http(s)/file URL 或本地路径，路径先校验） | NSWorkspace / Intent / UIApplication.openURL |
 | 系统状态 | `os_lookup system` | `/proc`、`/sys`、`df`、`uname`、`localtime`；CPU 占用采样 `/proc/stat`（150 ms 差分）与 `top -bn2` 聚合 top 5 进程 | sysctl / ActivityManager / UIDevice |
 | 日历 | `os_lookup calendar` | Evolution ICS 文件 + `khal`（有则用） | EventKit / CalendarContract |
 | 联系人 | `os_lookup contacts` | Evolution vCard 文件 | Contacts / ContactsContract |
 | 位置 | `os_lookup location` | 桌面没有 GPS，按精度降级：wifi SSID → 缓存的城市/坐标 → 公网 IP 定位（ip-api.com，缓存 7 天到 `~/.wanyi-host/locations.json`）→ 网络标签；时区来自 `/etc/localtime`；蜂窝接口判断“移动中” | 手机优先 CoreLocation / FusedLocation（GPS），无 GPS/无权限时再退回 IP/wifi 定位 |
-| 系统动作 | `system_action` | `amixer`、`brightnessctl`、`loginctl`、`systemctl` | 原生音量/亮度/锁屏 API |
+| 系统动作 | `system_action` | 音量按 `wpctl` → `pactl` → `amixer` 探测（支持 up/down/mute/get/set N）；亮度用 `brightnessctl`，没有时直接读写 `/sys/class/backlight/*/brightness`（无权限时报明确错误）；锁屏 `loginctl`、挂起 `systemctl` | 原生音量/亮度/锁屏 API |
 | 应用查找与启动 | `launch_app` / `os_lookup apps` | `list_apps(query)`/`launch_app(query)`：扫 `$XDG_DATA_HOME/applications`、`/usr/local/share/applications`、`/usr/share/applications` 的 `.desktop` 条目；`gio launch` 启动，`xwininfo` 找已开窗口并用 `_NET_ACTIVE_WINDOW` 聚焦 | NSWorkspace / Intent / 应用启动器 |
 | 窗口管理 | `window_control` | `window_control(command)`：EWMH client message（`_NET_CLOSE_WINDOW` / `_NET_WM_STATE` / `_NET_MOVERESIZE_WINDOW` / `_NET_ACTIVE_WINDOW`）+ `XIconifyWindow` + ICCCM `WM_DELETE_WINDOW` 兜底；`list` 读 `_NET_CLIENT_LIST` + `xwininfo`/`xprop`；`monitors` 读 `xrandr --query`（无 xrandr 退 `xdpyinfo`）；`drag`/`resize-drag` 用 XTest 指针按 `_NET_FRAME_EXTENTS` 定位标题栏/边缘 | 桌面端专有（NSWindow / Win32）；移动端对应“放前台/后台”，走 `phone_apps` |
 | 邮件/钉钉 | `messaging` | `dws`（钉钉工作台 CLI，本机已装 `/home/gwm/.nvm/.../dws`）：`dws mail +unread-mail/+search-mail/+message/message send`、`dws chat +unread-chats/+chat-messages/+dm`；错误统一转为“未登录，先运行 `dws auth login`” | 系统邮件/IM intent 或厂商 API |
-| 屏幕截图 | `screenshot` | `capture_screen(target)`：空 target 用 `python3` + Pillow `ImageGrab`（X11）抓主屏；非空用 `xwininfo` 定位 + `ffmpeg x11grab -window_id` 抓单窗口；都缩到长边 1280、JPEG、base64，并记录源在屏幕上的 `origin_x/origin_y` | UIScreen snapshot / MediaProjection / XGetImage |
+| 屏幕截图 | `screenshot` | `capture_screen(target)`：空=`screen`（多屏时整个虚拟桌面）或 `monitor <名|序号>` / `region x y w h` 用 `python3` + Pillow `ImageGrab`（X11，bbox 抓取）；非空窗口目标用 `xwininfo` 定位 + `ffmpeg x11grab -window_id` 抓单窗口；默认缩到长边 1280，带 `native` 保持原分辨率；JPEG、base64，并记录源在屏幕上的 `origin_x/origin_y`（区域/显示器截图的坐标换算同样以 origin 为基准） | UIScreen snapshot / MediaProjection / XGetImage |
 | UI 识别 | `ui_inspect` | `inspect_ui(target)`：先截图，再跑 `platform/host/ui_inspect.py`。优先 AT-SPI 无障碍树（按窗口矩形/pid 匹配 frame，取 role/name/state/矩形）；匹配不到或合并补全时用 PP-OCRv4（ONNX Runtime）+ 矩形/占位符启发识别可读文本、可编辑框、按钮 | iOS/macOS Accessibility / Android AccessibilityNodeInfo |
 | UI 操作 | `ui_control` | `ui_action(request)`：按 `ui_inspect` 的 id 操作元素；AT-SPI `do_action`/`grab_focus`/`EditableText` 优先，失败时回退 XTest 指针/键盘（窗口置前+聚焦、点击元素中心、全选删除+键入/剪贴板粘贴） | XCUITest/XCUIElement / Espresso/UIAutomator |
 | app UI 知识 | `app_knowledge` | 学习并查询每次点击/检查到的 app 层级结构：YAML 列表存到 `~/.wanyi-host/apps/<app>.yaml`，层级按点击路径组织，元素带相对窗口坐标、点击次数、时间 | 无平台依赖（纯 C++，跨平台复用） |
 | 摄像头 | `camera` | `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1`，缩到 640 宽 JPEG，解析 SOF 取尺寸 | AVCaptureSession / CameraX / V4L2 |
-| 桌面输入 | `desktop_control` | `dlopen` libX11 + libXtst 的 `XTestFake*`（指针、按键、组合键、滚轮），坐标按 截图/屏幕 比例放大 | CGEvent / Accessibility / ADB input / 不可用（iOS） |
+| 桌面输入 | `desktop_control` | `dlopen` libX11 + libXtst 的 `XTestFake*`（指针、按键、组合键、滚轮、keydown/keyup）；字符键入按 X 键盘布局用 `XkbKeycodeToKeysym` 判断是否需要 Shift（大小写/符号正确）；非 ASCII 走剪贴板粘贴（xclip/xsel/wl-copy，都没有时由后台 Tk 进程持有 X11 选区）；`scroll [x y]` 先移动指针再滚轮（左右用 button 6/7）；坐标按 截图/屏幕 比例放大 | CGEvent / Accessibility / ADB input / 不可用（iOS） |
 
 要点：
 - 接口是 `IOsPrimitives`（纯虚类），`HostToolExecutor::set_os()` 注入实现，`host_agent.cpp` 注入 `LinuxOs`；所有方法同步、有界、不抛异常。
@@ -222,7 +222,7 @@
 
 模型自带视觉能力时，桌面操作可以“看屏 → 定位 → 操作”闭环：
 
-- **`screenshot`**（act）：`IOsPrimitives::capture_screen(target, out)` 是通用截图原语，`target` 为空抓主屏，非空抓单个窗口——全屏和单窗口是同一条原语的不同目标，不分成两个接口。
+- **`screenshot`**（act）：`IOsPrimitives::capture_screen(target, out)` 是通用截图原语，`target` 为空或 `screen` 抓整个虚拟桌面（多屏是各显示器包围盒），`monitor <名|序号>` 抓单个显示器，`region x y w h` 抓屏幕区域，非空其余值抓单个窗口（标题/WM_CLASS/id）——全屏、显示器、区域和单窗口是同一条原语的不同目标，不分成多个接口；目标里任意位置加 `native` 保持源分辨率（不缩到 1280，适合小字/OCR 精细阅读）。显示器名来自 `window_control monitors`。
   - 全屏：Linux 用 `python3` + Pillow `ImageGrab` 抓 X11 主屏，等比缩到长边 1280，JPEG q75 base64 返回，同时给出 `width×height`（图像）与 `screen_width×screen_height`（源）和对应比例。
   - 单窗口（`screenshot <窗口标题或 id>`）：Linux 用 `xwininfo -root -tree` 找到目标窗口（匹配优先级：窗口 id 完全匹配 > 标题完全匹配 > WM_CLASS 匹配 > 标题子串；跳过 100×100 以下的辅助窗口），再用 `ffmpeg -f x11grab -window_id <id>` 只抓该窗口的像素并缩放成长边 ≤1280 的 JPEG。不需要把窗口切到前台：被其他窗口遮挡也能抓到（窗口需仍为 mapped，隐藏/最小化到托盘会报 `not viewable`）。`ScreenShot` 记录窗口在屏幕上的 `origin_x/origin_y`，之后 `desktop_control` 的坐标换算加上窗口原点（图像坐标 × 缩放 + 原点），点击仍落在正确位置。
   - 工具结果只写元信息（尺寸、源、窗口原点）；图像通过 `ClaudeInferenceEngine::set_image_lookup` 作为 image 块附加到该轮之后的下一次推理请求（每次截图只附加一次）。
@@ -238,7 +238,7 @@
   - `app_knowledge` 工具提供 `list`、`show <app>`、`search [<app> |] <query>`，可以把学到的元素（如每层可点的位置）按 app/层/关键字找回来。
   - 学习与召回闭环：探索过的 app 下次先 `app_knowledge search` 找已知元素与相对坐标，再决定是否 `ui_inspect`/点击重放。
 - **`window_control`**（act）：`IOsPrimitives::window_control(command)` 是桌面端的窗口管理原语（移动端没有窗口概念，对应能力是把 app 放前台/后台，见 `phone_apps`）。多屏：`monitors [窗口]` 解析 `xrandr --query` 的连接输出（当前机器 `eDP-1 1920x1200+0+1440 (primary)` 与 `HDMI-1 2560x1440+0+0`，虚拟桌面 2560x2640），`move <窗口> <显示器> [zone]` 把窗口的客户区放到该显示器上（`center` 居中、`left/right/top/bottom` 半屏、四角分屏、`max` 占满；zone 为空按中心）；纯坐标 `move <窗口> <x> <y>` 仍可用。鼠标拖拽等价物：`drag <窗口> <dx> <dy>` 在标题栏中心按下并分步移动（标题栏高取 `_NET_FRAME_EXTENTS` 顶部装饰，CSD 窗口用客户区顶部内 10px）；`resize-drag <窗口> <edge> <dx> <dy>` 在对应边缘外侧 1px 按下拖动（mutter 只在边缘 ±1px 内开始 resize；上边用 `y - frame_top - 1`）。这两种会占用真实指针。实现用 EWMH client message 交给窗口管理器执行：`close` 发 `_NET_CLOSE_WINDOW`，窗口仍在则再发 ICCCM `WM_DELETE_WINDOW` 直连窗口（应用可弹出保存确认，不会强杀）；`minimize` 用 `XIconifyWindow`（无则 `_NET_WM_STATE_HIDDEN`）；`maximize`/`restore`、`fullscreen`/`unfullscreen` 发 `_NET_WM_STATE`（`restore` 同时清 max/full 并发 `_NET_ACTIVE_WINDOW` 把最小化的窗口拉回来）；`move`/`resize` 发 `_NET_MOVERESIZE_WINDOW`，flags 带 `source=application`、`StaticGravity`（10），x/y 是客户窗口在屏幕上的绝对位置，与 `list`/`screenshot` 报出的几何一致；`focus`/`raise` 发 `_NET_ACTIVE_WINDOW` 并设置输入焦点；`list` 读 `_NET_CLIENT_LIST`（无则退回 root tree），每行 `标题 (id) WxH at x,y class=... [min|max|full|focus]`。窗口匹配复用 `find_window`（标题/WM_CLASS/窗口 id）。所有请求都套了忽略 X 协议错误的处理器（Qt override-redirect 窗口拒焦点不会让进程退出）。
-- **`desktop_control`**（confirm）：`IOsPrimitives::desktop_input()`。Linux 用 `dlopen` 加载 `libX11.so.6` 与 `libXtst.so.6`，通过 `XTestFakeMotionEvent` / `XTestFakeButtonEvent` / `XTestFakeKeyEvent` 注入鼠标、键盘、滚轮和组合键（如 `key ctrl+l`）。工具先用最近一次截图（或 `ui_inspect` 的图）的比例把图像坐标换算成屏幕像素（`move 620 640` → 实际屏幕坐标），再交给后端。
+- **`desktop_control`**（confirm）：`IOsPrimitives::desktop_input()`。Linux 用 `dlopen` 加载 `libX11.so.6` 与 `libXtst.so.6`，通过 `XTestFakeMotionEvent` / `XTestFakeButtonEvent` / `XTestFakeKeyEvent` 注入鼠标、键盘、滚轮和组合键（如 `key ctrl+l`）。字符键入按 X 键盘布局解析：ASCII 字符的 keysym 即码点，用 `XkbKeycodeToKeysym` 查该键位第 0/1 层，大写字母和 `!@?:_` 等需要 Shift 的字符自动按住 Shift 再按；非 ASCII 文本走剪贴板 `Ctrl+V`，剪贴板写入依次用 `wl-copy`/`xclip`/`xsel`，本机都没有时由后台 detached 的 Tk 进程持有 X11 CLIPBOARD 选区（直到被别的程序抢走或超时），粘贴后恢复原剪贴板。滚轮 `scroll [x y] up|down|left|right [n]` 可先移动指针到 x,y 再滚动（左右用 button 6/7）；`keydown`/`keyup` 用于按下/抬起不配对的键或组合键（如拖拽时按住 Shift）。工具先用最近一次截图（或 `ui_inspect` 的图）的比例把图像坐标换算成屏幕像素（`move 620 640` → 实际屏幕坐标；`scroll x y ...` 只换算坐标，方向与次数不变），再交给后端。
 - `compute_screen_center` 之类的逻辑不需要：模型看截图直接给出图像坐标。
 - 只读 act：`screenshot`、`ui_inspect`、`app_knowledge`；`ui_control` 与 `desktop_control` 在 `HostToolPolicy` 与能力清单里是 `confirm`，每次操作弹 `approve? [y/N]`，拒绝则作为失败步骤交回模型。
 
