@@ -98,6 +98,7 @@ add_library(agent_link
     platform/link/phone_agent.cpp
     platform/link/phone_context.cpp
     platform/link/phone_lookup.cpp
+    platform/link/phone_apps.cpp
     platform/link/ancs.cpp
     platform/link/ancs_session.cpp
     platform/link/notify_filter.cpp

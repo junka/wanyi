@@ -93,6 +93,7 @@ public:
     const char* failure_detail() const noexcept;
 
     void set_lookup(IPhoneLookup* lookup) { lookup_ = lookup; }
+    void set_apps(IPhoneApps* apps) { apps_ = apps; }
     void set_preprocessor(PhonePreprocessor pre) { preprocessor_ = std::move(pre); }
     // No on-device model: every request goes to the cloud engine (when one is
     // configured). A phone that only forwards work and waits.
@@ -143,6 +144,7 @@ private:
     IPhoneSensors* context_ = nullptr;
     ITaskRouter* router_ = nullptr;
     IPhoneLookup* lookup_ = nullptr;
+    IPhoneApps* apps_ = nullptr;
     PhonePreprocessor preprocessor_;
     bool cloud_only_ = false;
     Note note_;

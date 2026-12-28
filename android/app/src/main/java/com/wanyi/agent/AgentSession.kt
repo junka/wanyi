@@ -402,6 +402,10 @@ class AgentSession(
         engine?.setPhoneLookup(provider)
     }
 
+    fun setPhoneApps(provider: PhoneAppsProvider) {
+        engine?.setPhoneApps(provider)
+    }
+
     override fun onCleared() {
         // The listener must stop using the engine before the handle is freed.
         NotificationSource.connect(null)

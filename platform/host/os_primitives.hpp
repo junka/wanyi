@@ -228,6 +228,27 @@ public:
         return false;
     }
 
+    // Desktop window management for an application window (`target` is a
+    // window title substring, WM_CLASS or X11 window id, same matching as
+    // screenshot). Commands:
+    //   list
+    //   close <target>                 ask the app to close (WM_DELETE_WINDOW)
+    //   minimize <target>              iconify
+    //   maximize <target>              maximize (both directions)
+    //   restore <target>               unmaximize / unminimize / leave fullscreen
+    //   fullscreen <target> | unfullscreen <target>
+    //   move <target> <x> <y>          move the frame's top-left to screen x,y
+    //   resize <target> <width> <height>
+    //   focus <target> | raise <target>  bring to front and give focus
+    // Returns a short result line, or an error naming what failed. On mobile
+    // surfaces the equivalent of window management is putting an app in the
+    // foreground or background (a platform lifecycle action, not this one).
+    // Defaults report unsupported.
+    virtual std::string window_control(const std::string& command) const {
+        (void)command;
+        return "window control unsupported on this platform";
+    }
+
     // Camera capture (fixed-placement device): one frame from the default
     // camera, downscaled JPEG. Defaults report unsupported; a platform without
     // a camera (or with a denied camera permission) says so.
@@ -265,6 +286,26 @@ public:
     // Local contacts matching `query`; returns "name: org / phone" lines.
     virtual std::string contacts_lookup(const std::string& query) const = 0;
 
+    // Finds installed applications matching `query` by their desktop-entry
+    // metadata (name in any locale, desktop id, generic name, keywords,
+    // comment, Exec/StartupWMClass). Returns concise lines
+    // "name [id] (exec)" or empty when nothing matches. Empty query lists the
+    // launchable apps.
+    virtual std::string list_apps(const std::string& query) const {
+        (void)query;
+        return {};
+    }
+    // Starts the application matching `query` (same matching as list_apps):
+    // if a window of that app is already open, focuses/raises it instead of
+    // starting a second copy; otherwise launches the desktop entry
+    // (`gio launch <id>.desktop`, or the parsed Exec as a fallback) detached
+    // from the agent. Returns a short result line ("launched 钉钉 (pid 1234)"
+    // or "focused 钉钉 (window 0x...)"), or an error naming why.
+    virtual std::string launch_app(const std::string& query) const {
+        (void)query;
+        return "application launching unsupported on this platform";
+    }
+
     // Location/timezone hint. Returns "timezone: ..." and, when a provider
     // (GeoClue/geoclue CLI) is configured, coordinates.
     virtual std::string location() const = 0;
@@ -298,12 +339,15 @@ public:
     std::string system_info(SystemStatus* status = nullptr) const override;
     std::string calendar_lookup(const std::string& query) const override;
     std::string contacts_lookup(const std::string& query) const override;
+    std::string list_apps(const std::string& query) const override;
+    std::string launch_app(const std::string& query) const override;
     std::string location() const override;
     std::string system_action(const std::string& action) const override;
     std::string messaging(const std::string& command) const override;
     bool capture_screen(const std::string& target, ScreenShot& out) const override;
     bool inspect_ui(const std::string& target, UiSnapshot& out) const override;
     bool ui_action(const UiActionRequest& request, UiActionResult& out) const override;
+    std::string window_control(const std::string& command) const override;
     bool capture_camera(CameraFrame& out) const override;
     std::string desktop_input(const std::string& command) const override;
     LocationReading location_reading() const override;

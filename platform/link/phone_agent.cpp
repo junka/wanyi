@@ -165,6 +165,7 @@ IInferenceEngine& PhoneAgent::engine_for(Job& job) {
                 cloud ? *cloud_ : local_, *context_,
                 [this](const std::string& what) { note(what); });
             wrapper->set_lookup(lookup_);
+            wrapper->set_apps(apps_);
         }
         return *wrapper;
     }

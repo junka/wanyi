@@ -844,8 +844,10 @@ std::string HostToolExecutor::run_os_lookup(const std::string& args) const {
     if (source.empty() || source == "system") return os_->system_info();
     if (source == "calendar") return os_->calendar_lookup(rest);
     if (source == "contacts") return os_->contacts_lookup(rest);
+    if (source == "apps") return os_->list_apps(rest);
     if (source == "location" || source == "time") return os_->location();
-    return "usage: os_lookup system | calendar [query] | contacts [query] | location";
+    return "usage: os_lookup system | calendar [query] | contacts [query] | apps [query] | "
+           "location";
 }
 
 std::string HostToolExecutor::run_clipboard(const std::string& args) const {
@@ -992,6 +994,14 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
     if (request.name.equals(kOpenUrlTool)) {
         if (os_ == nullptr) return "OS primitives unavailable on this platform";
         return os_->open_url(trim(args));
+    }
+    if (request.name.equals(kLaunchAppTool)) {
+        if (os_ == nullptr) return "OS primitives unavailable on this platform";
+        return os_->launch_app(trim(args));
+    }
+    if (request.name.equals(kWindowControlTool)) {
+        if (os_ == nullptr) return "OS primitives unavailable on this platform";
+        return os_->window_control(trim(args));
     }
     if (request.name.equals(kSystemActionTool)) {
         if (os_ == nullptr) return "OS primitives unavailable on this platform";

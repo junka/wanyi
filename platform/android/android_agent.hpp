@@ -27,6 +27,7 @@
 #include "link_endpoint.hpp"
 #include "nav_link.hpp"
 #include "map_service.hpp"
+#include "phone_apps.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
 #include "phone_notice.hpp"
@@ -224,6 +225,8 @@ public:
     // corresponding phone tools for the glasses).
     void set_phone_sensors(link::IPhoneSensors* sensors) noexcept { sensors_ = sensors; }
     void set_phone_lookup(link::IPhoneLookup* lookup) noexcept { lookup_ = lookup; }
+    // App foreground/background control (phone_apps): open an app / go home.
+    void set_phone_apps(link::IPhoneApps* apps) noexcept { apps_ = apps; }
     // The maps tool (map_service.hpp). Unlike the other two it is owned by the
     // caller and driven by the core thread: the facade only calls its call()
     // (via the executor) and its pump() (in pump_link). Null disables the tool.
@@ -317,6 +320,7 @@ private:
     Callbacks callbacks_;
     link::IPhoneSensors* sensors_ = nullptr;
     link::IPhoneLookup* lookup_ = nullptr;
+    link::IPhoneApps* apps_ = nullptr;
     link::PhoneMapsTool* maps_ = nullptr;
     std::string backend_description_;
     std::string router_description_;

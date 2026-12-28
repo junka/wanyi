@@ -62,6 +62,7 @@ final class NativeAgent {
 
     static native void nativeSetPhoneSensors(long handle, PhoneSensorsProvider provider);
     static native void nativeSetPhoneLookup(long handle, PhoneLookupProvider provider);
+    static native void nativeSetPhoneApps(long handle, PhoneAppsProvider provider);
 
     /**
      * Installs the maps providers for {@code phone_maps} (one per SDK; either

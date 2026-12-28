@@ -257,6 +257,14 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneLookup
 
 /*
  * Class:     com_wanyi_agent_NativeAgent
+ * Method:    nativeSetPhoneApps
+ * Signature: (JLcom/wanyi/agent/PhoneAppsProvider;)V
+ */
+JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneApps
+  (JNIEnv *, jclass, jlong, jobject);
+
+/*
+ * Class:     com_wanyi_agent_NativeAgent
  * Method:    nativeSetPhoneMaps
  * Signature: (JLcom/wanyi/agent/PhoneMapsProvider;Lcom/wanyi/agent/PhoneMapsProvider;)V
  */

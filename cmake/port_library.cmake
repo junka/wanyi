@@ -46,6 +46,7 @@ set(WANYI_PORT_LINK_SOURCES
     ${WANYI_ROOT}/platform/link/pairing_store.cpp
     ${WANYI_ROOT}/platform/link/phone_context.cpp
     ${WANYI_ROOT}/platform/link/phone_lookup.cpp
+    ${WANYI_ROOT}/platform/link/phone_apps.cpp
     ${WANYI_ROOT}/platform/link/ancs.cpp
     ${WANYI_ROOT}/platform/link/ancs_session.cpp
     ${WANYI_ROOT}/platform/link/notify_filter.cpp

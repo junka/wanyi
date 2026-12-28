@@ -131,6 +131,14 @@ bool JsonPhoneSensors::parse(const std::string& text, std::string& error) {
             contacts_.push_back({text_of(e, "name"), text_of(e, "org"), text_of(e, "phone")});
         }
     }
+    // Optional: apps the simulated phone can bring to the foreground.
+    apps_.clear();
+    if (const json::Value* list = root.get("apps"); list != nullptr && list->kind == json::Value::Kind::array) {
+        for (const json::Value& e : list->array) {
+            const std::string name = text_of(e, "name");
+            if (!name.empty()) apps_.push_back(name);
+        }
+    }
     // Optional: now playing, today's health, places near the keep.
     music_ = link::PhoneMusic{};
     has_music_ = false;
@@ -262,5 +270,39 @@ link::LookupAccess JsonPhoneSensors::nearby(const std::string& text, std::size_t
     }
     return link::LookupAccess::ok;
 }
+
+bool JsonPhoneSensors::foreground(const std::string& name, std::string& error) {
+    std::string target = name;
+    while (!target.empty() && (target.front() == ' ' || target.front() == '\t')) target.erase(0, 1);
+    while (!target.empty() && (target.back() == ' ' || target.back() == '\t')) target.pop_back();
+    if (target.empty()) {
+        error = "缺少应用名";
+        return false;
+    }
+    if (target.find("://") == std::string::npos && !apps_.empty()) {
+        bool known = false;
+        for (const std::string& app : apps_) {
+            if (lower(app) == lower(target)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            error = "不认识的应用：" + target;
+            return false;
+        }
+    }
+    last_foreground_ = target;
+    backgrounded_ = false;
+    return true;
+}
+
+bool JsonPhoneSensors::background(std::string& error) {
+    (void)error;
+    backgrounded_ = true;
+    return true;
+}
+
+std::vector<std::string> JsonPhoneSensors::apps() { return apps_; }
 
 }  // namespace agent::glasses

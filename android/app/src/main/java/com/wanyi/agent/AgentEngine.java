@@ -373,6 +373,11 @@ public final class AgentEngine implements AutoCloseable {
         NativeAgent.nativeSetPhoneLookup(handle, provider);
     }
 
+    /** Installs the app foreground/background provider for phone_apps. */
+    public void setPhoneApps(PhoneAppsProvider provider) {
+        NativeAgent.nativeSetPhoneApps(handle, provider);
+    }
+
     /**
      * Installs the maps providers for the {@code phone_maps} tool: the AMap
      * adapter for mainland China and the Google Maps adapter elsewhere (either

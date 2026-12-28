@@ -2,6 +2,7 @@
 
 #include "agent/agent_core.hpp"
 #include "map_service.hpp"
+#include "phone_apps.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
 #include "boundary_prompt.hpp"
@@ -103,6 +104,10 @@ constexpr Capability kPhone[] = {
     // Plans a route on the phone and sends it to the glasses' navigation view.
     {kPhoneMapsTool, B::act, E::read, false, false, kPhoneMapsDescription, kPhoneMapsHint,
      "the glasses are navigating to the destination (the route is drawn there)", nullptr},
+    // App foreground/background (open an app, go home): the phone's
+    // equivalent of desktop window management.
+    {kPhoneAppsTool, B::act, E::local, false, false, kPhoneAppsDescription, kPhoneAppsHint,
+     "the named app is in the foreground, or the agent's app is in the background", nullptr},
     kRemember,
     kInvalidate,
     kHandoffPay,

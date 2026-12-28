@@ -979,6 +979,7 @@ int main(int argc, char** argv) {
                 log(sim_ptr != nullptr ? sim_ptr->now() : 0, "手机", line);
             });
         phone_sim->set_lookup(&phone_sensors);  // calendar / reminders / contacts from the JSON
+        phone_sim->set_apps(&phone_sensors);    // open an app / go home from the JSON apps list
         backends.phone = phone_sim.get();
         backends.phone_up = [] { return true; };
         log(0, "手机", "仿真手机：" + phone_path + (phone_cloud ? "，模型用云端引擎" : "，模型用本地桩（--cloud 接真模型）"));

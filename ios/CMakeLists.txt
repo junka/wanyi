@@ -49,6 +49,7 @@ add_library(agent_ios STATIC
     ${AGENT_ROOT}/platform/link/pairing_store.cpp
     ${AGENT_ROOT}/platform/link/phone_context.cpp
     ${AGENT_ROOT}/platform/link/phone_lookup.cpp
+    ${AGENT_ROOT}/platform/link/phone_apps.cpp
     ${AGENT_ROOT}/platform/link/ancs.cpp
     ${AGENT_ROOT}/platform/link/ancs_session.cpp
     ${AGENT_ROOT}/platform/link/notify_filter.cpp
@@ -64,6 +65,7 @@ add_library(agent_ios STATIC
     AgentBridge/AGTAgent.mm
     AgentBridge/AGTPhoneSensors.mm
     AgentBridge/AGTPhoneLookup.mm
+    AgentBridge/AGTPhoneApps.mm
     AgentBridge/AGTPhoneMaps.mm
 )
 target_include_directories(agent_ios PUBLIC

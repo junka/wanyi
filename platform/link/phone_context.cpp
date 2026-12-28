@@ -171,6 +171,7 @@ bool PhoneContextEngine::submit(const InferenceRequest& request, RequestId& id) 
           "place | motion | altitude | time | coords | all");
     if (lookup_ != nullptr) offer(kPhoneLookupTool, kPhoneLookupDescription, kPhoneLookupHint);
     if (maps_ != nullptr) offer(kPhoneMapsTool, kPhoneMapsDescription, kPhoneMapsHint);
+    if (apps_ != nullptr) offer(kPhoneAppsTool, kPhoneAppsDescription, kPhoneAppsHint);
     if (!inner_.submit(r, slot->inner)) return false;
     next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
     slot->id = next_id_;
@@ -188,8 +189,9 @@ PollStatus PhoneContextEngine::poll(RequestId id, AgentDecision& decision) noexc
     const bool sensors_call = std::strcmp(d.tool_name.c_str(), kPhoneSensorsTool) == 0;
     const bool lookup_call = lookup_ != nullptr && std::strcmp(d.tool_name.c_str(), kPhoneLookupTool) == 0;
     const bool maps_call = maps_ != nullptr && std::strcmp(d.tool_name.c_str(), kPhoneMapsTool) == 0;
+    const bool apps_call = apps_ != nullptr && std::strcmp(d.tool_name.c_str(), kPhoneAppsTool) == 0;
     if (status == PollStatus::ready && d.kind == DecisionKind::call_tool &&
-        (sensors_call || lookup_call || maps_call)) {
+        (sensors_call || lookup_call || maps_call || apps_call)) {
         // Answer it here and ask the model again; the glasses never see it.
         InferenceRequest& r = slot->request;
         if (r.steps.count < r.steps.items.size()) {
@@ -206,6 +208,8 @@ PollStatus PhoneContextEngine::poll(RequestId id, AgentDecision& decision) noexc
                 if (result.empty()) result = "手机没有可用的传感器数据";
             } else if (maps_call) {
                 result = maps_->call(args, step.result.capacity());
+            } else if (apps_call) {
+                result = run_phone_apps(*apps_, args, step.result.capacity());
             } else {
                 result = run_phone_lookup(*lookup_, args, step.result.capacity());
             }

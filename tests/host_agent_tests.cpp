@@ -780,6 +780,127 @@ bool test_os_primitives() {
                     run_tool(tools, kSystemActionTool, "lock") == "done" &&
                     fake.last_call == "action lock",
                 "open_url and system_action dispatch to the OS backend") && ok;
+    // Apps: list_apps/launch_app dispatch through os_lookup apps and the
+    // launch_app tool.
+    struct AppOs final : FakeOs {
+        std::string list_apps(const std::string& q) const override {
+            last_call = "apps " + q;
+            return "Demo App [demo] (demo-exec)";
+        }
+        std::string launch_app(const std::string& q) const override {
+            last_call = "launch " + q;
+            return "launched Demo App (demo, pid 7)";
+        }
+        std::string window_control(const std::string& command) const override {
+            last_call = "window " + command;
+            return "window handled: " + command;
+        }
+    } apps_os;
+    HostToolExecutor app_tools(root.string());
+    app_tools.set_os(&apps_os);
+    ok = expect(run_tool(app_tools, kOsLookupTool, "apps demo").find("Demo App") !=
+                        std::string::npos &&
+                    apps_os.last_call == "apps demo",
+                "os_lookup apps dispatches to the app catalog") && ok;
+    ok = expect(run_tool(app_tools, kLaunchAppTool, "demo").find("launched Demo App") !=
+                        std::string::npos &&
+                    apps_os.last_call == "launch demo",
+                "launch_app dispatches to the OS backend") && ok;
+    ok = expect(run_tool(app_tools, kWindowControlTool, "minimize Demo").find("window handled") !=
+                        std::string::npos &&
+                    apps_os.last_call == "window minimize Demo",
+                "window_control dispatches to the OS backend") && ok;
+    HostToolPolicy app_policy(host_capabilities());
+    ToolRequest app_request;
+    app_request.name.assign(kLaunchAppTool);
+    app_request.args.assign("demo");
+    ok = expect(app_policy.check(app_request, ToolOrigin::model) == ToolVerdict::allow,
+                "launch_app is a local act tool (allowed like open_url)") && ok;
+    app_request.name.assign(kWindowControlTool);
+    app_request.args.assign("close Demo");
+    ok = expect(app_policy.check(app_request, ToolOrigin::model) == ToolVerdict::allow,
+                "window_control is an act tool (allowed)") && ok;
+    // LinuxOs desktop-entry catalog: reads .desktop files from
+    // $XDG_DATA_HOME/applications and matches localized names, ids, keywords
+    // and exec basenames.
+    {
+        const fs::path data = root / "xdg_data";
+        fs::create_directories(data / "applications", ec);
+        {
+            std::ofstream out(data / "applications" / "demo-app.desktop");
+            out << "[Desktop Entry]\nType=Application\nName=Demo Viewer\n"
+                << "Name[zh_CN]=演示查看器\nExec=/usr/bin/demo-viewer %F\n"
+                << "Keywords=viewer;demo;\nStartupWMClass=DemoViewer\n";
+        }
+        {
+            std::ofstream out(data / "applications" / "hidden-app.desktop");
+            out << "[Desktop Entry]\nType=Application\nName=Hidden App\nNoDisplay=true\n"
+                << "Exec=hidden\n";
+        }
+        {
+            std::ofstream out(data / "applications" / "broken.desktop");
+            out << "[Desktop Entry]\nType=Application\nName=No Exec\n";
+        }
+        const std::string old_home = getenv("XDG_DATA_HOME") != nullptr ? getenv("XDG_DATA_HOME") : "";
+        const std::string old_dirs = getenv("XDG_DATA_DIRS") != nullptr ? getenv("XDG_DATA_DIRS") : "";
+        setenv("XDG_DATA_HOME", data.string().c_str(), 1);
+        setenv("XDG_DATA_DIRS", (root / "no_sys_apps").string().c_str(), 1);
+        LinuxOs desktop_os(root.string());
+        const std::string by_name = desktop_os.list_apps("demo viewer");
+        const std::string by_zh = desktop_os.list_apps("演示");
+        const std::string by_keyword = desktop_os.list_apps("viewer");
+        const std::string by_exec = desktop_os.list_apps("demo-viewer");
+        const std::string hidden = desktop_os.list_apps("hidden");
+        ok = expect(by_name.find("Demo Viewer [demo-app]") != std::string::npos &&
+                        by_zh.find("Demo Viewer [demo-app]") != std::string::npos &&
+                        by_keyword.find("demo-app") != std::string::npos &&
+                        by_exec.find("demo-app") != std::string::npos &&
+                        hidden.empty() &&
+                        desktop_os.list_apps("").find("demo-app") != std::string::npos,
+                    "list_apps matches desktop entries by name, localized name, keyword and "
+                    "exec, skips NoDisplay and entries without Exec") && ok;
+            // window_control argument validation (no window / action checks).
+        ok = expect(desktop_os.window_control("bogus").find("unknown window_control action") !=
+                        std::string::npos &&
+                        desktop_os.window_control("move oneword").find("usage:") !=
+                            std::string::npos &&
+                        desktop_os.window_control("resize Demo 0 10").find("no window matching") !=
+                            std::string::npos &&
+                        desktop_os.window_control("drag Demo 10").find("usage:") !=
+                            std::string::npos &&
+                        desktop_os.window_control("resize-drag Demo middle 10 10")
+                                .find("no window matching") != std::string::npos &&
+                        desktop_os.window_control("resize-drag Demo right 10")
+                                .find("usage:") != std::string::npos,
+                    "window_control reports unknown actions and missing geometry") && ok;
+    const std::string missing = desktop_os.launch_app("no-such-app-xyz");
+        ok = expect(missing.find("no installed app matches") != std::string::npos,
+                    "launch_app reports an unknown app clearly") && ok;
+        // A launched app's Exec is stripped of field codes and run detached:
+        // the desktop entry here writes a marker file via sh -c.
+        {
+            const fs::path marker = root / "launched.txt";
+            {
+                std::ofstream out(data / "applications" / "marker-app.desktop");
+                out << "[Desktop Entry]\nType=Application\nName=Marker App\n"
+                    << "Exec=/bin/sh -c \"echo ran > " << marker.string() << "\"\n";
+            }
+            // Launch via the Exec fallback: clear PATH so `have("gio")` is
+            // false and the parsed Exec runs detached (absolute /bin/sh).
+            const std::string old_path = getenv("PATH") != nullptr ? getenv("PATH") : "";
+            setenv("PATH", "/nonexistent_bin_only", 1);
+            const std::string launched = desktop_os.launch_app("marker");
+            setenv("PATH", old_path.c_str(), 1);
+            usleep(400000);
+            ok = expect(launched.find("launched Marker App") != std::string::npos &&
+                            fs::exists(marker),
+                        "launch_app falls back to the parsed Exec when gio is unavailable") && ok;
+        }
+        if (old_home.empty()) unsetenv("XDG_DATA_HOME");
+        else setenv("XDG_DATA_HOME", old_home.c_str(), 1);
+        if (old_dirs.empty()) unsetenv("XDG_DATA_DIRS");
+        else setenv("XDG_DATA_DIRS", old_dirs.c_str(), 1);
+    }
     // Screen capture: the executor keeps the last shot for the next request's
     // image block and for coordinate scaling into desktop_control.
     struct ShotOs final : FakeOs {

@@ -23,6 +23,7 @@
 // the model asks for them explicitly (phone_sensors "coords").
 
 #include "agent/platform.hpp"
+#include "phone_apps.hpp"
 #include "phone_lookup.hpp"
 
 #include <array>
@@ -119,6 +120,9 @@ public:
     // Also offer phone_maps (map_service.hpp); nullptr turns it off. The tool
     // owns the async route work; the phone's loop must call its pump().
     void set_maps(PhoneMapsTool* maps) { maps_ = maps; }
+    // Also offer phone_apps (platform app foreground/background); nullptr
+    // turns it off.
+    void set_apps(IPhoneApps* apps) { apps_ = apps; }
 
     std::uint32_t phone_tool_calls() const { return phone_tool_calls_; }
 
@@ -135,6 +139,7 @@ private:
     IPhoneSensors& sensors_;
     IPhoneLookup* lookup_ = nullptr;
     PhoneMapsTool* maps_ = nullptr;
+    IPhoneApps* apps_ = nullptr;
     Note note_;
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;

@@ -1,5 +1,6 @@
 #import "AGTAgent.h"
 #import "AGTPhoneLookup.h"
+#import "AGTPhoneApps.h"
 #import "AGTPhoneMaps.h"
 #import "AGTPhoneSensors.h"
 
@@ -19,6 +20,7 @@
 #include "notify_filter.hpp"
 #include "workout_link.hpp"
 #include "pairing_store.hpp"
+#include "phone_apps.hpp"
 #include "phone_context.hpp"
 #include "sqlite_store.hpp"
 
@@ -494,6 +496,10 @@ private:
             }
             if (request.name.equals(agent::link::kPhoneLookupTool)) {
                 result = agent::link::run_phone_lookup(agent::apple::shared_phone_lookup(), args, Text{}.capacity());
+                return true;
+            }
+            if (request.name.equals(agent::link::kPhoneAppsTool)) {
+                result = agent::link::run_phone_apps(agent::apple::shared_phone_apps(), args, Text{}.capacity());
                 return true;
             }
             if (request.name.equals("copy_to_clipboard")) {
@@ -1217,6 +1223,7 @@ struct AGTEngine final : IAgentOutput, IAgentTracer {
         // Start the sensors with the link, so the first request already has a
         // place (iOS asks for permission now, not mid-request).
         engine->serve_context->set_lookup(&agent::apple::shared_phone_lookup());
+        engine->serve_context->set_apps(&agent::apple::shared_phone_apps());
         if (engine->maps_tool) engine->serve_context->set_maps(engine->maps_tool.get());
         agent::link::PhoneSnapshot warmup;
         agent::apple::shared_phone_sensors().read(warmup);

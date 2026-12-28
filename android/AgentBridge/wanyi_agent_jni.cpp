@@ -16,6 +16,7 @@
 
 #include "android_agent.hpp"
 #include "map_service.hpp"
+#include "phone_apps.hpp"
 #include "phone_context.hpp"
 #include "phone_lookup.hpp"
 
@@ -55,12 +56,14 @@ struct Handle {
     Listener listener;
     jobject phoneSensors = nullptr;  // global ref; owned by this handle
     jobject phoneLookup = nullptr;
+    jobject phoneApps = nullptr;
     jobject phoneMapsAmap = nullptr;    // PhoneMapsProvider (AMap), or null
     jobject phoneMapsGoogle = nullptr;  // PhoneMapsProvider (Google), or null
     // The adapters the agent holds raw pointers to; they must outlive it, so
     // the handle owns them and clears the agent's pointer before destruction.
     std::unique_ptr<agent::link::IPhoneSensors> sensorsAdapter;
     std::unique_ptr<agent::link::IPhoneLookup> lookupAdapter;
+    std::unique_ptr<agent::link::IPhoneApps> appsAdapter;
     // Maps: two IMapProviders, the MapService over them, and the tool the
     // facade drives (its pump() runs on the core thread).
     std::unique_ptr<agent::link::IMapProvider> amapAdapter;
@@ -194,11 +197,13 @@ Handle::~Handle() {
     if (agent) {
         agent->set_phone_sensors(nullptr);
         agent->set_phone_lookup(nullptr);
+        agent->set_phone_apps(nullptr);
         agent->set_phone_maps(nullptr);
         agent->stop();
     }
     sensorsAdapter.reset();
     lookupAdapter.reset();
+    appsAdapter.reset();
     mapsTool.reset();
     mapService.reset();
     amapAdapter.reset();
@@ -217,6 +222,10 @@ Handle::~Handle() {
         if (phoneLookup != nullptr) {
             env.get()->DeleteGlobalRef(phoneLookup);
             phoneLookup = nullptr;
+        }
+        if (phoneApps != nullptr) {
+            env.get()->DeleteGlobalRef(phoneApps);
+            phoneApps = nullptr;
         }
         if (phoneMapsAmap != nullptr) {
             env.get()->DeleteGlobalRef(phoneMapsAmap);
@@ -1305,6 +1314,125 @@ JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneLookup(
     }
     h->lookupAdapter = std::make_unique<KotlinPhoneLookup>(h->listener.vm, h->phoneLookup);
     h->agent->set_phone_lookup(h->lookupAdapter.get());
+}
+
+// IPhoneApps over a Kotlin/Java provider (PhoneAppsProvider): open an app by
+// name, send this app to the background, list openable apps.
+class KotlinPhoneApps final : public agent::link::IPhoneApps {
+public:
+    KotlinPhoneApps(JavaVM* vm, jobject provider) : vm_(vm), provider_(provider) {}
+
+    bool foreground(const std::string& name, std::string& error) override {
+        Env env(vm_);
+        JNIEnv* e = env.get();
+        if (e == nullptr || provider_ == nullptr) {
+            error = "app control unavailable";
+            return false;
+        }
+        jclass cls = e->GetObjectClass(provider_);
+        jmethodID call = method(e, cls, "openApp", "(Ljava/lang/String;)Ljava/lang/String;");
+        e->DeleteLocalRef(cls);
+        if (call == nullptr) {
+            error = "app control unavailable";
+            return false;
+        }
+        jstring arg = to_java(e, name);
+        auto result = static_cast<jstring>(e->CallObjectMethod(provider_, call, arg));
+        if (arg != nullptr) e->DeleteLocalRef(arg);
+        if (e->ExceptionCheck()) {
+            e->ExceptionClear();
+            error = "app control failed";
+            return false;
+        }
+        error = to_std(e, result);
+        if (result != nullptr) e->DeleteLocalRef(result);
+        return error.empty();
+    }
+
+    bool background(std::string& error) override {
+        Env env(vm_);
+        JNIEnv* e = env.get();
+        if (e == nullptr || provider_ == nullptr) {
+            error = "app control unavailable";
+            return false;
+        }
+        jclass cls = e->GetObjectClass(provider_);
+        jmethodID call = method(e, cls, "background", "()Ljava/lang/String;");
+        e->DeleteLocalRef(cls);
+        if (call == nullptr) {
+            error = "background unavailable";
+            return false;
+        }
+        auto result = static_cast<jstring>(e->CallObjectMethod(provider_, call));
+        if (e->ExceptionCheck()) {
+            e->ExceptionClear();
+            error = "background failed";
+            return false;
+        }
+        error = to_std(e, result);
+        if (result != nullptr) e->DeleteLocalRef(result);
+        return error.empty();
+    }
+
+    std::vector<std::string> apps() override {
+        std::vector<std::string> out;
+        Env env(vm_);
+        JNIEnv* e = env.get();
+        if (e == nullptr || provider_ == nullptr) return out;
+        jclass cls = e->GetObjectClass(provider_);
+        jmethodID call = method(e, cls, "listApps", "()[Ljava/lang/String;");
+        e->DeleteLocalRef(cls);
+        if (call == nullptr) return out;
+        auto rows = static_cast<jobjectArray>(e->CallObjectMethod(provider_, call));
+        if (e->ExceptionCheck() || rows == nullptr) {
+            e->ExceptionClear();
+            return out;
+        }
+        const jsize n = e->GetArrayLength(rows);
+        for (jsize i = 0; i < n; ++i) {
+            jstring item = static_cast<jstring>(e->GetObjectArrayElement(rows, i));
+            std::string text = to_std(e, item);
+            if (item != nullptr) e->DeleteLocalRef(item);
+            if (!text.empty()) out.push_back(std::move(text));
+        }
+        e->DeleteLocalRef(rows);
+        return out;
+    }
+
+    void release(JNIEnv* env) {
+        if (provider_ != nullptr && env != nullptr) env->DeleteGlobalRef(provider_);
+        provider_ = nullptr;
+    }
+
+private:
+    JavaVM* vm_ = nullptr;
+    jobject provider_ = nullptr;
+};
+
+JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneApps(
+    JNIEnv* env, jclass, jlong handle, jobject provider) {
+    Handle* h = from(handle);
+    if (h == nullptr || env == nullptr) {
+        return;
+    }
+    h->agent->set_phone_apps(nullptr);
+    if (h->appsAdapter != nullptr) {
+        static_cast<KotlinPhoneApps*>(h->appsAdapter.get())->release(env);
+    }
+    h->appsAdapter.reset();
+    if (h->phoneApps != nullptr) {
+        env->DeleteGlobalRef(h->phoneApps);
+        h->phoneApps = nullptr;
+    }
+    if (provider == nullptr) {
+        return;
+    }
+    h->phoneApps = env->NewGlobalRef(provider);
+    if (h->phoneApps == nullptr) {
+        return;
+    }
+    h->appsAdapter = std::make_unique<KotlinPhoneApps>(h->listener.vm, h->phoneApps);
+    h->agent->set_phone_apps(h->appsAdapter.get());
 }
 
 JNIEXPORT void JNICALL Java_com_wanyi_agent_NativeAgent_nativeSetPhoneMaps(

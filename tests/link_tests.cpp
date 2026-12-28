@@ -2336,11 +2336,12 @@ bool test_capability_lists() {
     // by default.
     agent::ToolCatalog phone;
     agent::build_tool_catalog(link::phone_capabilities(), phone);
-    ok = expect(phone.count == 7 && phone.items[0].name.equals(link::kCurrentTimeTool) &&
+    ok = expect(phone.count == 8 && phone.items[0].name.equals(link::kCurrentTimeTool) &&
                     phone.items[1].name.equals(link::kPhoneLookupTool) &&
                     phone.items[5].name.equals(link::kPhoneSensorsTool) &&
-                    phone.items[6].name.equals(link::kPhoneMapsTool),
-                "the phone catalog keeps its tools and order, plus phone_maps") && ok;
+                    phone.items[6].name.equals(link::kPhoneMapsTool) &&
+                    phone.items[7].name.equals(link::kPhoneAppsTool),
+                "the phone catalog keeps its tools and order, plus phone_maps and phone_apps") && ok;
     agent::CapabilityPolicy policy(link::phone_capabilities());
     agent::ToolRequest clip;
     clip.name.assign(link::kClipboardTool);
@@ -2524,6 +2525,130 @@ bool test_mock_map() {
     return ok;
 }
 
+// phone_apps: parse the argument, run against a fake app provider, offer and
+// answer it inside PhoneContextEngine, and check the capability list entry.
+class FakePhoneApps final : public link::IPhoneApps {
+public:
+    std::vector<std::string> known{"微信", "钉钉", "设置"};
+    std::string last_opened;
+    bool backgrounded = false;
+    bool fail_open = false;
+    bool foreground(const std::string& name, std::string& error) override {
+        if (fail_open) {
+            error = "未安装";
+            return false;
+        }
+        for (const std::string& app : known) {
+            if (app == name) {
+                last_opened = name;
+                backgrounded = false;
+                return true;
+            }
+        }
+        error = "不认识的应用：" + name;
+        return false;
+    }
+    bool background(std::string& error) override {
+        (void)error;
+        backgrounded = true;
+        return true;
+    }
+    std::vector<std::string> apps() override { return known; }
+};
+
+class AppsEngine final : public IInferenceEngine {
+public:
+    bool submit(const InferenceRequest& request, RequestId& id) noexcept override {
+        seen.push_back(request);
+        id = static_cast<RequestId>(seen.size());
+        return true;
+    }
+    PollStatus poll(RequestId id, AgentDecision& decision) noexcept override {
+        decision = AgentDecision{};
+        const InferenceRequest& r = seen[id - 1];
+        if (r.steps.count == 0) {
+            decision.kind = DecisionKind::call_tool;
+            decision.tool_name.assign("phone_apps");
+            decision.tool_args.assign("open 微信");
+        } else {
+            decision.kind = DecisionKind::reply;
+            decision.text.assign("已打开微信");
+        }
+        return PollStatus::ready;
+    }
+    void cancel(RequestId) noexcept override {}
+    std::vector<InferenceRequest> seen;
+};
+
+bool test_phone_apps() {
+    using link::AppsAction;
+    link::AppsQuery q = link::parse_apps_arg("open 微信");
+    bool ok = expect_s(q.action == AppsAction::open && q.name == "微信", "open <app>");
+    q = link::parse_apps_arg("打开 钉钉");
+    ok = expect_s(q.action == AppsAction::open && q.name == "钉钉", "打开 <应用>") && ok;
+    q = link::parse_apps_arg("background");
+    ok = expect_s(q.action == AppsAction::background, "background") && ok;
+    q = link::parse_apps_arg("回到桌面");
+    ok = expect_s(q.action == AppsAction::background, "回到桌面") && ok;
+    q = link::parse_apps_arg("list");
+    ok = expect_s(q.action == AppsAction::list, "list") && ok;
+    ok = expect_s(link::parse_apps_arg("").action == AppsAction::none &&
+                    link::parse_apps_arg("blah").action == AppsAction::none,
+                "unknown/empty argument") && ok;
+
+    FakePhoneApps apps;
+    const std::size_t cap = Text{}.capacity();
+    std::string r = link::run_phone_apps(apps, "open 微信", cap);
+    ok = expect_s(r.find("微信") != std::string::npos && apps.last_opened == "微信", r) && ok;
+    r = link::run_phone_apps(apps, "open 不存在", cap);
+    ok = expect_s(r.find("无法切到前台") != std::string::npos && r.find("不认识") != std::string::npos, r) && ok;
+    apps.fail_open = true;
+    r = link::run_phone_apps(apps, "open 微信", cap);
+    ok = expect_s(r.find("无法切到前台") != std::string::npos && r.find("未安装") != std::string::npos, r) && ok;
+    apps.fail_open = false;
+    r = link::run_phone_apps(apps, "background", cap);
+    ok = expect_s(r == "已退到后台" && apps.backgrounded, r) && ok;
+    r = link::run_phone_apps(apps, "list", cap);
+    ok = expect_s(r.find("微信") != std::string::npos && r.find("钉钉") != std::string::npos, r) && ok;
+    ok = expect_s(link::run_phone_apps(apps, "", cap).find("用法") == 0, "usage") && ok;
+    ok = expect_s(std::strlen(link::kPhoneAppsDescription) < kToolDescriptionCapacity &&
+                    std::strlen(link::kPhoneAppsHint) < kToolArgHintCapacity,
+                "phone_apps description and hint fit the catalog") && ok;
+
+    // Glasses requests: phone_apps offered next to the glasses' tools and
+    // answered on the phone (never reaches the glasses).
+    FakePhoneSensors sensors;
+    AppsEngine inner;
+    link::PhoneContextEngine engine(inner, sensors);
+    engine.set_apps(&apps);
+    InferenceRequest request;
+    request.event.text.assign("帮我打开微信");
+    RequestId id = 0;
+    AgentDecision d;
+    ok = expect_s(engine.submit(request, id) && engine.poll(id, d) == PollStatus::pending,
+                  "phone_apps runs on the phone") && ok;
+    bool offered = false;
+    for (std::size_t i = 0; i < inner.seen[0].tools.count; ++i) {
+        offered = offered || std::string(inner.seen[0].tools.items[i].name.c_str()) == "phone_apps";
+    }
+    ok = expect_s(offered, "phone_apps is offered to the model") && ok;
+    ok = expect_s(inner.seen.size() == 2 && apps.last_opened == "微信" &&
+                    std::string(inner.seen[1].steps.items[0].result.c_str()).find("微信") != std::string::npos,
+                "the app call is answered on the phone and the result goes back") && ok;
+    ok = expect_s(engine.poll(id, d) == PollStatus::ready && std::string(d.text.c_str()) == "已打开微信",
+                  "the reply goes to the glasses") && ok;
+
+    // The phone capability list: phone_apps is an act tool, allowed.
+    agent::ToolCatalog phone;
+    agent::build_tool_catalog(link::phone_capabilities(), phone);
+    agent::CapabilityPolicy policy(link::phone_capabilities());
+    agent::ToolRequest req;
+    req.name.assign(link::kPhoneAppsTool);
+    ok = expect_s(policy.check(req, agent::ToolOrigin::model) == agent::ToolVerdict::allow,
+                  "phone_apps is an act tool (allowed)") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_crypto();
     ok = test_noise() && ok;
@@ -2538,6 +2663,7 @@ int main() {
     ok = test_phone_context() && ok;
     ok = test_phone_context_continuation() && ok;
     ok = test_phone_lookup() && ok;
+    ok = test_phone_apps() && ok;
     ok = test_phone_agent() && ok;
     ok = test_phone_agent_cloud_context() && ok;
     ok = test_ancs() && ok;

@@ -242,6 +242,7 @@ public:
     }
 
     void set_lookup(link::IPhoneLookup* lookup) noexcept { lookup_ = lookup; }
+    void set_apps(link::IPhoneApps* apps) noexcept { apps_ = apps; }
     void set_sensors(link::IPhoneSensors* sensors) noexcept { sensors_ = sensors; }
     void set_maps(link::PhoneMapsTool* maps) noexcept { maps_ = maps; }
 
@@ -306,6 +307,14 @@ private:
             result = link::run_phone_lookup(*lookup_, args, Text{}.capacity());
             return true;
         }
+        if (request.name.equals(link::kPhoneAppsTool)) {
+            if (apps_ == nullptr) {
+                result = "phone app control unavailable on this device";
+                return true;
+            }
+            result = link::run_phone_apps(*apps_, args, Text{}.capacity());
+            return true;
+        }
         if (request.name.equals(link::kPhoneMapsTool)) {
             if (maps_ == nullptr) {
                 result = "phone maps unavailable on this device";
@@ -368,6 +377,7 @@ private:
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;
     link::IPhoneLookup* lookup_ = nullptr;
+    link::IPhoneApps* apps_ = nullptr;
     link::IPhoneSensors* sensors_ = nullptr;
     // The maps tool owns its own async work; the executor only forwards the
     // model's call. Its pump() runs on the core thread (pump_link).
@@ -851,6 +861,7 @@ bool AndroidAgent::start(std::string& error) {
 #endif
 
     impl.tools.set_lookup(lookup_);
+    impl.tools.set_apps(apps_);
     impl.tools.set_sensors(sensors_);
     impl.tools.set_maps(maps_);
     impl.maps = maps_;
@@ -1066,6 +1077,7 @@ bool AndroidAgent::start(std::string& error) {
                 sensors_ != nullptr ? *sensors_ : impl.null_sensors,
                 [](const std::string& what) { (void)what; });
             impl.serve_context->set_lookup(lookup_);
+            impl.serve_context->set_apps(apps_);
             impl.serve_context->set_maps(maps_);
             impl.service = std::make_unique<link::LinkService>(
                 *impl.link, *impl.serve_router, *impl.serve_context, impl.serve_error,

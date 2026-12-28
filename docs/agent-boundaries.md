@@ -79,6 +79,7 @@
 | echo | act | read | 文字已显示 |
 | sensor_alert | act，user_only | local | 告警已显示 |
 | phone_sensors | act | read | 回复用了读数 |
+| phone_apps | act | local | 指定应用在前台，或本应用已退到后台 |
 | remember_fact / invalidate_fact | act，builtin | local | 下一轮的受保护事实里有它 / 没有了 |
 | 付款、转账、打开扫到的链接 | handoff → user | | 用眼镜扫码，8 秒内轻触或说“确认”，由手机 App 完成 |
 | 新建或修改日程、提醒、联系人 | handoff → user | | 说清标题、时间、地点，用户在手机上点一下保存 |

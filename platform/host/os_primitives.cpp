@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -431,6 +432,14 @@ struct XTestApi {
     int (*send_event)(void*, unsigned long, int, long, void*) = nullptr;
     unsigned long (*intern_atom)(void*, const char*, int) = nullptr;
     int (*free_mem)(void*) = nullptr;
+    // XSetErrorHandler: Xlib's default handler exits the process on protocol
+    // errors (e.g. XSetInputFocus on an override-redirect window); install a
+    // no-op handler for the duration of a best-effort activation.
+    void* (*set_error_handler)(void*) = nullptr;
+    // Returns a pointer to a static no-op error handler function.
+    // Minimizing (ICCCM WM_CHANGE_STATE): XIconifyWindow needs the screen.
+    int (*default_screen)(void*) = nullptr;
+    int (*iconify_window)(void*, unsigned long, int) = nullptr;
 
     bool load() {
         if (x11 != nullptr) return true;
@@ -453,6 +462,10 @@ struct XTestApi {
         send_event = reinterpret_cast<decltype(send_event)>(dlsym(x11, "XSendEvent"));
         intern_atom = reinterpret_cast<decltype(intern_atom)>(dlsym(x11, "XInternAtom"));
         free_mem = reinterpret_cast<decltype(free_mem)>(dlsym(x11, "XFree"));
+        set_error_handler =
+            reinterpret_cast<decltype(set_error_handler)>(dlsym(x11, "XSetErrorHandler"));
+        default_screen = reinterpret_cast<decltype(default_screen)>(dlsym(x11, "XDefaultScreen"));
+        iconify_window = reinterpret_cast<decltype(iconify_window)>(dlsym(x11, "XIconifyWindow"));
         return usable();
     }
     bool usable() const {
@@ -470,6 +483,24 @@ XTestApi& xtest_api() {
         (void)api.load();
     }
     return api;
+}
+
+// Xlib protocol-error handler that ignores everything: used around
+// best-effort focus/activate calls so a BadMatch (e.g. XSetInputFocus on an
+// override-redirect Qt window) does not terminate the process.
+int ignore_x_error(void*, void*) { return 0; }
+
+// Installs the no-op handler and returns the previous one (nullptr when the
+// symbol is unavailable), so the caller can restore it.
+void* push_ignore_x_errors(XTestApi& api) {
+    if (api.set_error_handler == nullptr) return nullptr;
+    return api.set_error_handler(reinterpret_cast<void*>(&ignore_x_error));
+}
+
+void pop_x_errors(XTestApi& api, void* previous) {
+    if (api.set_error_handler != nullptr && previous != nullptr) {
+        (void)api.set_error_handler(previous);
+    }
 }
 
 std::string read_binary(const std::string& path) {
@@ -1225,6 +1256,1439 @@ void base64_string(const std::string& bytes, std::string& out, std::size_t max_b
 }
 
 }  // namespace
+
+// --- Installed applications (desktop entries) -------------------------------
+//
+// Finds apps from XDG desktop entries and starts them. A desktop entry is a
+// .ini file ([Desktop Entry] Name/Exec/Keywords/...); the same entry's name,
+// id, keywords, comment, Exec and StartupWMClass are matched so the model can
+// say "open DingTalk" / "打开浏览器" in any language the entry describes.
+// Launching uses `gio launch <file>` (handles Terminal=true, %F/%U, working
+// directory) and falls back to running the parsed Exec detached.
+
+namespace {
+
+struct DesktopEntry {
+    std::string id;          // file name without .desktop, e.g. com.alibabainc.dingtalk
+    std::string path;        // full .desktop path
+    std::string name;        // display Name (locale-preferred)
+    std::string name_default;
+    std::vector<std::string> names;   // Name, localized Name[xx], GenericName
+    std::vector<std::string> keywords; // Keywords= (semicolon-separated)
+    std::string comment;
+    std::string exec;
+    std::string wm_class;
+    std::string try_exec;
+    bool terminal = false;
+    bool hidden = false;
+    bool no_display = false;
+    bool is_application = true;
+};
+
+std::string unescape_desktop(std::string text) {
+    // Desktop Entry spec string escapes (\s \n \t \r \\).
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+            const char n = text[i + 1];
+            if (n == 's') out += ' ';
+            else if (n == 'n') out += '\n';
+            else if (n == 't') out += '\t';
+            else if (n == 'r') out += '\r';
+            else if (n == '\\') out += '\\';
+            else out += n;
+            ++i;
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
+}
+
+bool parse_desktop_entry(const std::string& path, const std::string& id, DesktopEntry& out) {
+    std::ifstream in(path);
+    if (!in) return false;
+    out = DesktopEntry{};
+    out.path = path;
+    out.id = id;
+    bool in_main = false;
+    bool saw_type = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string t = trim(line);
+        if (t.empty() || t[0] == '#') continue;
+        if (t.front() == '[' && t.back() == ']') {
+            in_main = t == "[Desktop Entry]";
+            continue;
+        }
+        if (!in_main) continue;
+        const std::size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(t.substr(0, eq));
+        const std::string value = unescape_desktop(trim(t.substr(eq + 1)));
+        // Locale suffix: prefer zh_CN/en, but collect all names for matching.
+        if (key.rfind("Name[", 0) == 0) {
+            if (!value.empty()) out.names.push_back(value);
+        } else if (key == "Name") {
+            out.name_default = value;
+        } else if (key == "GenericName") {
+            if (!value.empty()) out.names.push_back(value);
+        } else if (key.rfind("GenericName[", 0) == 0) {
+            if (!value.empty()) out.names.push_back(value);
+        } else if (key == "Keywords") {
+            std::istringstream ks(value);
+            std::string k;
+            while (std::getline(ks, k, ';')) {
+                k = trim(k);
+                if (!k.empty()) out.keywords.push_back(k);
+            }
+        } else if (key.rfind("Keywords[", 0) == 0) {
+            std::istringstream ks(value);
+            std::string k;
+            while (std::getline(ks, k, ';')) {
+                k = trim(k);
+                if (!k.empty()) out.keywords.push_back(k);
+            }
+        } else if (key == "Comment") {
+            out.comment = value;
+        } else if (key == "Exec") {
+            out.exec = value;
+        } else if (key == "StartupWMClass") {
+            out.wm_class = value;
+        } else if (key == "TryExec") {
+            out.try_exec = value;
+        } else if (key == "Terminal") {
+            out.terminal = value == "true";
+        } else if (key == "Hidden") {
+            out.hidden = value == "true";
+        } else if (key == "NoDisplay") {
+            out.no_display = value == "true";
+        } else if (key == "Type") {
+            saw_type = true;
+            out.is_application = value == "Application";
+        }
+    }
+    if (!saw_type) out.is_application = true;
+    if (out.name.empty()) out.name = out.name_default;
+    // Pick a locale-preferred name: zh_CN/zh when the entry has one, else
+    // the default Name.
+    const char* lang = getenv("LANG");
+    const bool prefer_zh = lang != nullptr && std::string(lang).rfind("zh", 0) == 0;
+    std::ifstream in2(path);
+    std::string preferred;
+    bool in2_main = false;
+    while (std::getline(in2, line)) {
+        const std::string t = trim(line);
+        if (t.rfind("[Desktop Entry]", 0) == 0) {
+            in2_main = true;
+            continue;
+        }
+        if (t.empty() || t[0] == '[') {
+            if (t.rfind("[Desktop Action", 0) != 0) in2_main = false;
+            continue;
+        }
+        if (!in2_main) continue;
+        if (prefer_zh) {
+            if (t.rfind("Name[zh_CN]=", 0) == 0) preferred = unescape_desktop(trim(t.substr(12)));
+            else if (preferred.empty() && t.rfind("Name[zh]=", 0) == 0)
+                preferred = unescape_desktop(trim(t.substr(9)));
+        } else {
+            if (t.rfind("Name[en_US]=", 0) == 0) preferred = unescape_desktop(trim(t.substr(12)));
+            else if (t.rfind("Name[en]=", 0) == 0) preferred = unescape_desktop(trim(t.substr(9)));
+            else if (preferred.empty() && t.rfind("Name[en_GB]=", 0) == 0)
+                preferred = unescape_desktop(trim(t.substr(12)));
+        }
+    }
+    if (!preferred.empty()) out.name = preferred;
+    if (out.name.empty()) out.name = out.id;
+    if (!out.name_default.empty() && out.name_default != out.name) {
+        // Keep the default in the searchable set too.
+        out.names.push_back(out.name_default);
+    }
+    return !out.exec.empty();
+}
+
+// Collects entries from the standard application directories. $HOME/.local
+// and /usr/local win on duplicate ids (later overrides earlier), matching
+// XDG_DATA_DIRS precedence.
+std::vector<DesktopEntry> load_desktop_entries(const std::string& home) {
+    std::vector<std::string> dirs;
+    const char* data_home = getenv("XDG_DATA_HOME");
+    if (data_home != nullptr && *data_home != '\0') {
+        dirs.push_back(std::string(data_home) + "/applications");
+    } else if (!home.empty()) {
+        dirs.push_back(home + "/.local/share/applications");
+    }
+    const char* data_dirs = getenv("XDG_DATA_DIRS");
+    const std::string sys = (data_dirs != nullptr && *data_dirs != '\0')
+                                ? std::string(data_dirs)
+                                : std::string("/usr/local/share:/usr/share");
+    std::istringstream ds(sys);
+    std::string dir;
+    while (std::getline(ds, dir, ':')) {
+        if (!dir.empty()) dirs.push_back(dir + "/applications");
+    }
+    std::vector<DesktopEntry> entries;
+    std::vector<std::string> seen;
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
+        std::error_code ec;
+        std::vector<std::filesystem::path> files;
+        for (std::filesystem::directory_iterator fit(*it, ec), end; !ec && fit != end;
+             fit.increment(ec)) {
+            if (!fit->is_regular_file(ec)) continue;
+            if (fit->path().extension() != ".desktop") continue;
+            files.push_back(fit->path());
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& file : files) {
+            const std::string id = file.stem().string();
+            DesktopEntry entry;
+            if (!parse_desktop_entry(file.string(), id, entry)) continue;
+            if (!entry.is_application || entry.hidden) continue;
+            // A higher-priority directory's entry overrides a duplicate id.
+            bool replaced = false;
+            for (DesktopEntry& have : entries) {
+                if (have.id == id) {
+                    have = entry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) entries.push_back(std::move(entry));
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const DesktopEntry& a, const DesktopEntry& b) {
+        return lower_str(a.name) < lower_str(b.name);
+    });
+    return entries;
+}
+
+// Scores how well an entry matches a query: 0 = no match. Higher is better.
+int match_desktop_entry(const DesktopEntry& e, const std::string& query) {
+    const std::string needle = lower_str(trim(query));
+    if (needle.empty()) return 0;
+    int score = 0;
+    const auto consider = [&](const std::string& hay, int weight) {
+        if (hay.empty()) return;
+        const std::string h = lower_str(hay);
+        if (h == needle) score = std::max(score, weight * 3);
+        else if (h.find(needle) == 0) score = std::max(score, weight * 2);
+        else if (h.find(needle) != std::string::npos) score = std::max(score, weight);
+    };
+    consider(e.id, 10);
+    consider(e.name, 10);
+    consider(e.name_default, 9);
+    for (const std::string& n : e.names) consider(n, 6);
+    for (const std::string& k : e.keywords) consider(k, 4);
+    consider(e.comment, 2);
+    consider(e.wm_class, 8);
+    // Also compare the executable basename (e.g. "dingtalk" for
+    // /opt/.../Elevator.sh? no; but "gnome-terminal" for Terminal).
+    if (!e.exec.empty()) {
+        std::string exe = e.exec;
+        if (exe.front() == '"') {
+            const std::size_t q = exe.find('"', 1);
+            exe = q == std::string::npos ? exe.substr(1) : exe.substr(1, q - 1);
+        } else {
+            const std::size_t sp = exe.find(' ');
+            if (sp != std::string::npos) exe = exe.substr(0, sp);
+        }
+        const std::size_t slash = exe.rfind('/');
+        if (slash != std::string::npos) exe = exe.substr(slash + 1);
+        consider(exe, 5);
+    }
+    return score;
+}
+
+// Best desktop entry for a query (highest score; ties keep alphabetical
+// order). Returns false when nothing matches.
+bool find_desktop_entry(const std::vector<DesktopEntry>& entries, const std::string& query,
+                        DesktopEntry& out) {
+    int best = 0;
+    for (const DesktopEntry& e : entries) {
+        const int score = match_desktop_entry(e, query);
+        if (score > best) {
+            best = score;
+            out = e;
+        }
+    }
+    return best > 0;
+}
+
+// Runs an Exec command line detached from the agent (double-fork so the
+// child is reparented and survives the agent): argv split respecting quotes,
+// then execvp. Field codes (%f %F %u %U etc.) are removed because there is no
+// file/URL argument.
+bool spawn_detached(const std::string& command, pid_t& pid_out, std::string& error) {
+    std::vector<std::string> args;
+    std::string cur;
+    bool in_quote = false;
+    bool has_token = false;
+    for (char c : command) {
+        if (c == '"') {
+            in_quote = !in_quote;
+            has_token = true;
+        } else if (!in_quote && (c == ' ' || c == '\t')) {
+            if (has_token) {
+                args.push_back(cur);
+                cur.clear();
+                has_token = false;
+            }
+        } else {
+            cur += c;
+            has_token = true;
+        }
+    }
+    if (has_token) args.push_back(cur);
+    // Drop field codes and empty tokens; the first token is the program.
+    std::vector<std::string> argv;
+    for (const std::string& a : args) {
+        if (a.empty() || a[0] == '%') continue;
+        argv.push_back(a);
+    }
+    if (argv.empty()) {
+        error = "desktop entry has no runnable Exec";
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        error = "fork failed";
+        return false;
+    }
+    if (pid == 0) {
+        // Detach from the controlling terminal so the app survives the agent;
+        // keep DISPLAY/WAYLAND_DISPLAY and the rest of the environment.
+        setsid();
+        const pid_t grandchild = fork();
+        if (grandchild != 0) _exit(0);
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        std::vector<char*> cargv;
+        for (std::string& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+        cargv.push_back(nullptr);
+        execvp(cargv[0], cargv.data());
+        _exit(127);
+    }
+    // Reap the intermediate child so it does not stay a zombie.
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    pid_out = pid;
+    return true;
+}
+
+// Raises/activates the top-level window for an X11 window id (same logic as
+// the ui_action pointer fallback).
+void activate_window_by_id(const std::string& window_id) {
+    if (window_id.empty()) return;
+    XTestApi& api = xtest_api();
+    if (!api.load()) return;
+    const char* display_env = getenv("DISPLAY");
+    if (display_env == nullptr) return;
+    void* display = api.open_display(display_env);
+    if (display == nullptr) return;
+    // Activation is best-effort: a Qt app's override-redirect window rejects
+    // XSetInputFocus with BadMatch, so silence Xlib's terminating handler for
+    // the duration of these requests.
+    void* previous_handler = push_ignore_x_errors(api);
+    const unsigned long wid = std::strtoul(window_id.c_str(), nullptr, 0);
+    unsigned long top = wid;
+    if (api.query_tree != nullptr) {
+        for (int depth = 0; depth < 8; ++depth) {
+            unsigned long root = 0, parent = 0;
+            unsigned long* children = nullptr;
+            unsigned int count = 0;
+            if (!api.query_tree(display, top, &root, &parent, &children, &count)) break;
+            if (children != nullptr && api.free_mem != nullptr) api.free_mem(children);
+            if (parent == 0 || parent == root) break;
+            top = parent;
+        }
+    }
+    if (api.raise_win != nullptr) api.raise_win(display, top);
+    if (api.send_event != nullptr && api.intern_atom != nullptr) {
+        unsigned long root = 0, parent = 0;
+        unsigned long* children = nullptr;
+        unsigned int count = 0;
+        const bool got = api.query_tree(display, wid, &root, &parent, &children, &count);
+        if (got && children != nullptr && api.free_mem != nullptr) api.free_mem(children);
+        const unsigned long atom =
+            api.intern_atom(display, "_NET_ACTIVE_WINDOW", 0);
+        if (got && atom != 0 && root != 0) {
+            XClientMessageEventLayout ev{};
+            ev.type = 33;
+            ev.display = display;
+            ev.window = wid;
+            ev.message_type = atom;
+            ev.format = 32;
+            ev.data[0] = 1;
+            ev.data[1] = 0;
+            const long mask = (1L << 20) | (1L << 19);
+            (void)api.send_event(display, root, 0, mask, &ev);
+        }
+    }
+    if (api.set_focus != nullptr) api.set_focus(display, wid, 2, 0);
+    if (api.flush != nullptr) api.flush(display);
+    pop_x_errors(api, previous_handler);
+    usleep(60000);
+}
+
+// Finds an already-open window for a desktop entry: by StartupWMClass (when
+// set), the desktop id, or the entry name. Skips mutter frame wrappers and
+// only accepts a viewable window (Qt/CEF apps often keep full-screen unmapped
+// helper windows whose title or WM_CLASS would otherwise match first).
+bool find_window_for_entry(const DesktopEntry& entry, WindowInfo& out) {
+    std::vector<std::string> probes;
+    if (!entry.wm_class.empty()) probes.push_back(entry.wm_class);
+    // Desktop id is often the WM_CLASS (com.alibabainc.dingtalk).
+    probes.push_back(entry.id);
+    // Executable basename (e.g. code, google-chrome).
+    if (!entry.exec.empty()) {
+        std::string exe = entry.exec;
+        const std::size_t sp = exe.find(' ');
+        if (sp != std::string::npos) exe = exe.substr(0, sp);
+        const std::size_t slash = exe.rfind('/');
+        if (slash != std::string::npos) exe = exe.substr(slash + 1);
+        if (!exe.empty()) probes.push_back(exe);
+    }
+    if (!entry.name.empty()) probes.push_back(entry.name);
+    for (const std::string& probe : probes) {
+        WindowInfo candidate;
+        if (find_window(probe, candidate) && candidate.viewable) {
+            out = candidate;
+            return true;
+        }
+        // The first match for a probe may be an unmapped helper; try the
+        // other probes, and if none works keep the first viewable match found
+        // by scanning all probes again with the viewable filter.
+    }
+    // Fallback: scan every viewable top-level window for any probe.
+    if (getenv("DISPLAY") == nullptr) return false;
+    const std::string tree = capture("xwininfo -root -tree", 3, 256 * 1024);
+    if (tree.empty()) return false;
+    std::istringstream lines(tree);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::size_t id_pos = line.find("0x");
+        if (id_pos == std::string::npos || id_pos > 8) continue;
+        const std::size_t id_end = line.find(' ', id_pos);
+        if (id_end == std::string::npos) continue;
+        const std::string id = line.substr(id_pos, id_end - id_pos);
+        const std::size_t quote1 = line.find('"', id_end);
+        const std::size_t quote2 = quote1 == std::string::npos
+                                       ? std::string::npos
+                                       : line.find('"', quote1 + 1);
+        std::string title;
+        if (quote1 != std::string::npos && quote2 != std::string::npos) {
+            title = line.substr(quote1 + 1, quote2 - quote1 - 1);
+        }
+        const std::size_t paren = line.find('(', quote2 == std::string::npos ? 0 : quote2);
+        std::string classes;
+        if (paren != std::string::npos) {
+            const std::size_t p2 = line.find(')', paren);
+            classes = lower_str(line.substr(paren, p2 == std::string::npos
+                                                       ? std::string::npos
+                                                       : p2 - paren));
+        }
+        if (classes.find("mutter-x11-frames") != std::string::npos) continue;
+        bool matches = false;
+        const std::string title_l = lower_str(title);
+        for (const std::string& probe : probes) {
+            const std::string p = lower_str(probe);
+            if (!p.empty() &&
+                ((!title_l.empty() && title_l.find(p) != std::string::npos) ||
+                 classes.find(p) != std::string::npos)) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches) continue;
+        const std::string info = capture("xwininfo -id " + shell_quote(id), 3, 16 * 1024);
+        bool viewable = false;
+        int x = 0, y = 0, w = 0, h = 0;
+        std::istringstream is(info);
+        std::string row;
+        while (std::getline(is, row)) {
+            int a = 0, b = 0;
+            if (row.find("Map State:") != std::string::npos) {
+                viewable = row.find("IsViewable") != std::string::npos;
+            } else if (row.find("Absolute upper-left X:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &a) == 1) {
+                x = a;
+            } else if (row.find("Absolute upper-left Y:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &b) == 1) {
+                y = b;
+            } else if (row.find("Width:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &a) == 1) {
+                w = a;
+            } else if (row.find("Height:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &b) == 1) {
+                h = b;
+            }
+        }
+        if (!viewable || w <= 0 || h <= 0 || w * h < 100 * 100) continue;
+        out = WindowInfo{};
+        out.id = id;
+        out.title = title;
+        out.wm_class = classes;
+        out.x = x;
+        out.y = y;
+        out.width = w;
+        out.height = h;
+        out.viewable = true;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+std::string LinuxOs::list_apps(const std::string& query) const {
+    const std::string home =
+        home_.empty() ? (getenv("HOME") != nullptr ? getenv("HOME") : "") : home_;
+    const std::vector<DesktopEntry> entries = load_desktop_entries(home);
+    const std::string needle = lower_str(trim(query));
+    std::string out;
+    std::size_t count = 0;
+    for (const DesktopEntry& e : entries) {
+        if (e.no_display) continue;
+        if (!needle.empty() && match_desktop_entry(e, needle) == 0) continue;
+        if (count >= 30) {
+            out += "\n... (more apps)";
+            break;
+        }
+        out += (out.empty() ? "" : "\n") + e.name + " [" + e.id + "] (" + e.exec + ")";
+        ++count;
+    }
+    return out;
+}
+
+std::string LinuxOs::launch_app(const std::string& query) const {
+    const std::string q = trim(query);
+    if (q.empty()) return "usage: launch_app <app name>";
+    const std::string home =
+        home_.empty() ? (getenv("HOME") != nullptr ? getenv("HOME") : "") : home_;
+    const std::vector<DesktopEntry> entries = load_desktop_entries(home);
+    DesktopEntry entry;
+    if (!find_desktop_entry(entries, q, entry)) {
+        return "no installed app matches '" + q + "' (try `os_lookup apps` to list them)";
+    }
+    // Already running: focus the existing window instead of starting a
+    // second instance (the usual expectation when an assistant is asked to
+    // "open" an app that is already open).
+    WindowInfo window;
+    if (find_window_for_entry(entry, window)) {
+        activate_window_by_id(window.id);
+        return "focused " + entry.name + " (window " + window.title + " " + window.id + ")";
+    }
+    // Launch through gio (honours Terminal=true, field codes, working
+    // directory, DBus activation); fall back to the Exec line detached.
+    // gio's stdout/stderr go to a file, not to our pipe: the launched app
+    // inherits those fds and would otherwise keep the pipe open, blocking
+    // capture() until the app exits.
+    if (have("gio")) {
+        const std::string log = "/tmp/wanyi_gio_" + std::to_string(getpid()) + ".log";
+        const std::string cmd = "timeout 8 gio launch " + shell_quote(entry.path) + " >" +
+                                shell_quote(log) + " 2>&1";
+        (void)capture(cmd, 10, 4096);
+        const std::string output = read_file(log);
+        std::remove(log.c_str());
+        if (output.empty()) {
+            // gio returns silently on success; give it a moment to map a
+            // window so the caller can immediately screenshot/inspect.
+            usleep(400000);
+            WindowInfo now;
+            const bool opened = find_window_for_entry(entry, now);
+            return "launched " + entry.name + " (" + entry.id + ")" +
+                   (opened ? " window " + now.title : "");
+        }
+        // Non-empty output is gio's error report; fall through to Exec.
+    }
+    pid_t pid = 0;
+    std::string error;
+    if (!spawn_detached(entry.exec, pid, error)) {
+        return "cannot launch " + entry.name + ": " + error;
+    }
+    usleep(300000);
+    WindowInfo now;
+    const bool opened = find_window_for_entry(entry, now);
+    char pid_text[32];
+    std::snprintf(pid_text, sizeof(pid_text), "%ld", static_cast<long>(pid));
+    return std::string("launched ") + entry.name + " (" + entry.id + ", pid " + pid_text + ")" +
+           (opened ? " window " + now.title : "");
+}
+
+// --- Window management (EWMH / ICCCM) ---------------------------------------
+//
+// close / minimize / maximize / restore / fullscreen / move / resize / focus
+// for a top-level application window, picked by the same matching as
+// screenshot/window capture. Uses EWMH client messages to the root window so
+// the window manager performs the action (keeps its bookkeeping and frame);
+// falls back to Xlib window operations where a WM has no EWMH support.
+
+namespace {
+
+// Sends one EWMH client message to the root window (SubstructureRedirect |
+// SubstructureNotify). Returns false when Xlib or the display is unavailable.
+bool send_root_message(XTestApi& api, void* display, unsigned long wid, const char* type,
+                       const long* data, std::size_t count) {
+    if (api.send_event == nullptr || api.intern_atom == nullptr || api.query_tree == nullptr) {
+        return false;
+    }
+    unsigned long root = 0, parent = 0;
+    unsigned long* children = nullptr;
+    unsigned int child_count = 0;
+    const bool got = api.query_tree(display, wid, &root, &parent, &children, &child_count);
+    if (got && children != nullptr && api.free_mem != nullptr) api.free_mem(children);
+    if (!got || root == 0) return false;
+    const unsigned long atom = api.intern_atom(display, type, 0);
+    if (atom == 0) return false;
+    XClientMessageEventLayout ev{};
+    ev.type = 33;  // ClientMessage
+    ev.display = display;
+    ev.window = wid;
+    ev.message_type = atom;
+    ev.format = 32;
+    for (std::size_t i = 0; i < count && i < 5; ++i) ev.data[i] = data[i];
+    const long mask = (1L << 20) | (1L << 19);  // SubstructureRedirect | Notify
+    (void)api.send_event(display, root, 0, mask, &ev);
+    if (api.flush != nullptr) api.flush(display);
+    return true;
+}
+
+// Sends a client message directly to a window (ICCCM, e.g. WM_PROTOCOLS /
+// WM_DELETE_WINDOW) rather than through the root window.
+bool send_window_message(XTestApi& api, void* display, unsigned long wid, const char* type,
+                         const long* data, std::size_t count) {
+    if (api.send_event == nullptr || api.intern_atom == nullptr) return false;
+    const unsigned long atom = api.intern_atom(display, type, 0);
+    if (atom == 0) return false;
+    XClientMessageEventLayout ev{};
+    ev.type = 33;
+    ev.display = display;
+    ev.window = wid;
+    ev.message_type = atom;
+    ev.format = 32;
+    for (std::size_t i = 0; i < count && i < 5; ++i) ev.data[i] = data[i];
+    (void)api.send_event(display, wid, 0, 0, &ev);
+    if (api.flush != nullptr) api.flush(display);
+    return true;
+}
+
+// Adds/removes the two maximize atoms and/or fullscreen on a window.
+bool set_state_atoms(XTestApi& api, void* display, unsigned long wid, bool add,
+                     const char* first, const char* second) {
+    const long action = add ? 1 : 0;  // _NET_WM_STATE_ADD / REMOVE
+    const long p1 = first != nullptr && *first != '\0'
+                        ? static_cast<long>(api.intern_atom(display, first, 0))
+                        : 0;
+    const long p2 = second != nullptr && *second != '\0'
+                        ? static_cast<long>(api.intern_atom(display, second, 0))
+                        : 0;
+    const long data[5] = {action, p1, p2, 1 /* source: application */, 0};
+    return send_root_message(api, display, wid, "_NET_WM_STATE", data, 5);
+}
+
+// Reads _NET_WM_STATE of a window as a comma-separated state list.
+std::string window_state_list(const std::string& id) {
+    const std::string out = capture("xprop -id " + shell_quote(id) + " _NET_WM_STATE", 2, 4096);
+    const std::size_t eq = out.find('=');
+    if (eq == std::string::npos) return {};
+    return trim(out.substr(eq + 1));
+}
+
+// --- Monitors and multi-screen geometry ------------------------------------
+//
+// One X screen can span several monitors (Xinerama/RandR); `xrandr --query`
+// lists the connected outputs with their absolute screen rectangles (the
+// virtual desktop is their bounding box, e.g. 2560x2640 for a 2560x1440 above
+// a 1920x1200 in the current layout). The window manager places windows in
+// that same screen coordinate space, so a window "move" can target a monitor
+// by name or index (and a zone inside it: left/right/top/bottom/center/max).
+
+struct MonitorInfo {
+    std::string name;  // e.g. eDP-1
+    int x = 0, y = 0, width = 0, height = 0;
+    bool primary = false;
+};
+
+// Parses connected monitors from `xrandr --query`:
+//   eDP-1 connected primary 1920x1200+0+1440 (normal ...) 345mm x 215mm
+//   HDMI-1 connected 2560x1440+0+0 (normal ...) 597mm x 336mm
+// Falls back to the root window size when xrandr is unavailable.
+std::vector<MonitorInfo> monitor_list() {
+    std::vector<MonitorInfo> monitors;
+    const std::string query = capture("xrandr --query 2>/dev/null", 3, 32 * 1024);
+    if (!query.empty()) {
+        std::istringstream lines(query);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.find(" connected") == std::string::npos) continue;
+            std::istringstream is(line);
+            MonitorInfo m;
+            if (!(is >> m.name)) continue;
+            // "connected" or "connected primary", then WxH+X+Y.
+            std::string word;
+            while (is >> word) {
+                if (word.find('x') != std::string::npos &&
+                    word.find('+') != std::string::npos) {
+                    int w = 0, h = 0, x = 0, y = 0;
+                    if (std::sscanf(word.c_str(), "%dx%d+%d+%d", &w, &h, &x, &y) == 4 &&
+                        w > 0 && h > 0) {
+                        m.width = w;
+                        m.height = h;
+                        m.x = x;
+                        m.y = y;
+                        monitors.push_back(m);
+                    }
+                    break;
+                }
+                if (word == "primary") {
+                    // "primary" appears before the geometry token.
+                    // Mark after the geometry is parsed: fix up on push below.
+                }
+            }
+        }
+        // Primary is the output flagged "primary" (between name and geometry).
+        std::istringstream lines2(query);
+        while (std::getline(lines2, line)) {
+            if (line.find(" connected primary") == std::string::npos) continue;
+            std::istringstream is(line);
+            std::string name;
+            if (!(is >> name)) continue;
+            for (MonitorInfo& m : monitors) {
+                if (m.name == name) m.primary = true;
+            }
+        }
+    }
+    if (monitors.empty()) {
+        const std::string dims = capture("xdpyinfo 2>/dev/null | grep dimensions", 2, 1024);
+        int w = 0, h = 0;
+        const std::size_t at = dims.find("dimensions:");
+        if (at != std::string::npos &&
+            std::sscanf(dims.c_str() + at + 11, " %d x %d", &w, &h) == 2 && w > 0 && h > 0) {
+            MonitorInfo m;
+            m.name = "screen0";
+            m.width = w;
+            m.height = h;
+            m.primary = true;
+            monitors.push_back(m);
+        }
+    }
+    return monitors;
+}
+
+// Finds a monitor by name (exact, case-insensitive), 1-based index ("1") or
+// "primary" / "main" / empty for the primary (or first) monitor.
+bool find_monitor(const std::vector<MonitorInfo>& monitors, const std::string& which,
+                  MonitorInfo& out) {
+    if (monitors.empty()) return false;
+    const std::string key = lower_str(trim(which));
+    if (key.empty() || key == "primary" || key == "main" || key == "0") {
+        for (const MonitorInfo& m : monitors) {
+            if (m.primary) {
+                out = m;
+                return true;
+            }
+        }
+        out = monitors[0];
+        return true;
+    }
+    for (const MonitorInfo& m : monitors) {
+        if (lower_str(m.name) == key) {
+            out = m;
+            return true;
+        }
+    }
+    char* end = nullptr;
+    const long index = std::strtol(key.c_str(), &end, 10);
+    if (end != key.c_str() && *end == '\0' && index >= 1 &&
+        static_cast<std::size_t>(index) <= monitors.size()) {
+        out = monitors[static_cast<std::size_t>(index - 1)];
+        return true;
+    }
+    // Allow the output prefix without the connector number ("HDMI" -> HDMI-1).
+    for (const MonitorInfo& m : monitors) {
+        if (lower_str(m.name).find(key) != std::string::npos) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string format_monitors(const std::vector<MonitorInfo>& monitors, const WindowInfo* win) {
+    if (monitors.empty()) return "(no monitors detected)";
+    std::string out;
+    for (const MonitorInfo& m : monitors) {
+        if (!out.empty()) out += "\n";
+        out += m.name + " " + std::to_string(m.width) + "x" + std::to_string(m.height) + "+" +
+               std::to_string(m.x) + "+" + std::to_string(m.y);
+        if (m.primary) out += " (primary)";
+        if (win != nullptr) {
+            // Which monitor the window's center currently lies in.
+            const int cx = win->x + win->width / 2;
+            const int cy = win->y + win->height / 2;
+            if (cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height) {
+                out += " <- window";
+            }
+        }
+    }
+    return out;
+}
+
+// Computes the target rectangle for placing a window on a monitor with a zone:
+//   max / full     whole monitor    left / half-l   left half
+//   right / half-r right half       top               top half
+//   bottom         bottom half      center            same size, centered
+//   (empty)        keep size, centered on the monitor
+struct PlaceRect {
+    int x = 0, y = 0, width = 0, height = 0;
+    bool resize = false;  // false: keep the window's current width/height
+};
+
+PlaceRect place_on_monitor(const MonitorInfo& m, const std::string& zone, int win_w, int win_h) {
+    const std::string z = lower_str(trim(zone));
+    PlaceRect r;
+    r.width = win_w;
+    r.height = win_h;
+    if (z == "max" || z == "full" || z == "maximize") {
+        r.x = m.x;
+        r.y = m.y;
+        r.width = m.width;
+        r.height = m.height;
+        r.resize = true;
+    } else if (z == "left" || z == "half-l" || z == "left-half") {
+        r.x = m.x;
+        r.y = m.y;
+        r.width = m.width / 2;
+        r.height = m.height;
+        r.resize = true;
+    } else if (z == "right" || z == "half-r" || z == "right-half") {
+        r.x = m.x + m.width / 2;
+        r.y = m.y;
+        r.width = m.width - m.width / 2;
+        r.height = m.height;
+        r.resize = true;
+    } else if (z == "top" || z == "top-half") {
+        r.x = m.x;
+        r.y = m.y;
+        r.width = m.width;
+        r.height = m.height / 2;
+        r.resize = true;
+    } else if (z == "bottom" || z == "bottom-half") {
+        r.x = m.x;
+        r.y = m.y + m.height / 2;
+        r.width = m.width;
+        r.height = m.height - m.height / 2;
+        r.resize = true;
+    } else if (z == "top-left") {
+        r.x = m.x;
+        r.y = m.y;
+        r.width = m.width / 2;
+        r.height = m.height / 2;
+        r.resize = true;
+    } else if (z == "top-right") {
+        r.x = m.x + m.width / 2;
+        r.y = m.y;
+        r.width = m.width - m.width / 2;
+        r.height = m.height / 2;
+        r.resize = true;
+    } else if (z == "bottom-left") {
+        r.x = m.x;
+        r.y = m.y + m.height / 2;
+        r.width = m.width / 2;
+        r.height = m.height - m.height / 2;
+        r.resize = true;
+    } else if (z == "bottom-right") {
+        r.x = m.x + m.width / 2;
+        r.y = m.y + m.height / 2;
+        r.width = m.width - m.width / 2;
+        r.height = m.height - m.height / 2;
+        r.resize = true;
+    } else {
+        // center (default): keep the window size, centered within the monitor.
+        r.x = m.x + (m.width - win_w) / 2;
+        r.y = m.y + (m.height - win_h) / 2;
+        if (r.x < m.x) r.x = m.x;
+        if (r.y < m.y) r.y = m.y;
+    }
+    return r;
+}
+
+// Reads _NET_FRAME_EXTENTS of a window: left, right, top, bottom. Missing
+// (CSD windows) means 0,0,0,0.
+struct FrameExtents {
+    int left = 0, right = 0, top = 0, bottom = 0;
+};
+
+FrameExtents frame_extents(const std::string& id) {
+    FrameExtents e;
+    const std::string out = capture("xprop -id " + shell_quote(id) + " _NET_FRAME_EXTENTS", 2, 2048);
+    const std::size_t eq = out.find('=');
+    if (eq == std::string::npos) return e;
+    int l = 0, r = 0, t = 0, b = 0;
+    if (std::sscanf(out.c_str() + eq + 1, " %d, %d, %d, %d", &l, &r, &t, &b) == 4) {
+        e.left = l;
+        e.right = r;
+        e.top = t;
+        e.bottom = b;
+    }
+    return e;
+}
+
+// Sends one _NET_MOVERESIZE_WINDOW request with StaticGravity (source 2).
+//   move:   x|y only (width/height untouched)
+//   resize: w|h only (position untouched)
+//   both:   x|y|w|h (used when placing a window on a monitor zone)
+bool move_window_to(XTestApi& api, void* display, unsigned long wid, int x, int y) {
+    const long flags = (2L << 12) | 0x0300L | 10;  // source=2, x|y, StaticGravity
+    const long data[5] = {flags, x, y, 0, 0};
+    return send_root_message(api, display, wid, "_NET_MOVERESIZE_WINDOW", data, 5);
+}
+
+bool resize_window_to(XTestApi& api, void* display, unsigned long wid, int w, int h) {
+    const long flags = (2L << 12) | 0x0c00L | 10;  // source=2, w|h, StaticGravity
+    const long data[5] = {flags, 0, 0, w, h};
+    return send_root_message(api, display, wid, "_NET_MOVERESIZE_WINDOW", data, 5);
+}
+
+bool move_resize_window(XTestApi& api, void* display, unsigned long wid, int x, int y, int w,
+                        int h) {
+    const long flags = (2L << 12) | 0x0f00L | 10;  // source=2, x|y|w|h, StaticGravity
+    const long data[5] = {flags, x, y, w, h};
+    return send_root_message(api, display, wid, "_NET_MOVERESIZE_WINDOW", data, 5);
+}
+
+// True when the window still exists on the X server.
+bool window_still_exists(const std::string& id) {
+    return !capture("xwininfo -id " + shell_quote(id), 2, 4096).empty();
+}
+
+// Resolves the target window and returns false with an error message when it
+// cannot be found.
+bool resolve_window(const std::string& target, WindowInfo& win, std::string& error) {
+    if (!find_window(target, win)) {
+        error = "no window matching '" + target + "'";
+        return false;
+    }
+    return true;
+}
+
+// Window geometry as reported by xwininfo (client area, screen pixels).
+std::string format_window(const WindowInfo& win) {
+    return "'" + win.title + "' (" + win.id + ") " + std::to_string(win.width) + "x" +
+           std::to_string(win.height) + " at " + std::to_string(win.x) + "," +
+           std::to_string(win.y);
+}
+
+// Lists top-level application windows: title, id, geometry, WM_CLASS, state
+// flags (maximized/minimized/fullscreen) and pid. Uses the EWMH client list
+// when present (only mapped managed windows), else the root tree.
+std::string list_window_control() {
+    if (getenv("DISPLAY") == nullptr) return "no DISPLAY for window control";
+    std::vector<std::string> ids;
+    const std::string clients = capture("xprop -root _NET_CLIENT_LIST", 2, 32 * 1024);
+    const std::size_t list_at = clients.find("window id #");
+    if (list_at != std::string::npos) {
+        std::istringstream is(clients.substr(list_at + 11));
+        std::string id;
+        while (is >> id) {
+            if (!id.empty() && id.back() == ',') id.pop_back();
+            if (id.rfind("0x", 0) == 0) ids.push_back(id);
+        }
+    }
+    if (ids.empty()) {
+        const std::string tree = capture("xwininfo -root -tree", 3, 256 * 1024);
+        std::istringstream lines(tree);
+        std::string line;
+        while (std::getline(lines, line)) {
+            // Top-level windows are indented 5 spaces under "N children:".
+            if (line.rfind("     0x", 0) != 0) continue;
+            const std::size_t end = line.find(' ', 6);
+            if (end != std::string::npos) ids.push_back(line.substr(5, end - 5));
+        }
+    }
+    std::string out;
+    std::size_t count = 0;
+    for (const std::string& id : ids) {
+        if (count >= 48) {
+            out += "\n... (more windows)";
+            break;
+        }
+        const std::string info = capture("xwininfo -id " + shell_quote(id), 2, 16 * 1024);
+        if (info.empty()) continue;
+        std::string title;
+        int x = 0, y = 0, w = 0, h = 0;
+        bool viewable = false;
+        std::istringstream is(info);
+        std::string row;
+        while (std::getline(is, row)) {
+            int v = 0;
+            if (row.find("xwininfo: Window id:") != std::string::npos) {
+                const std::size_t q1 = row.find('"');
+                const std::size_t q2 = q1 == std::string::npos ? std::string::npos
+                                                               : row.find('"', q1 + 1);
+                if (q1 != std::string::npos && q2 != std::string::npos) {
+                    title = row.substr(q1 + 1, q2 - q1 - 1);
+                }
+            } else if (row.find("Map State:") != std::string::npos) {
+                viewable = row.find("IsViewable") != std::string::npos;
+            } else if (row.find("Absolute upper-left X:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &v) == 1) {
+                x = v;
+            } else if (row.find("Absolute upper-left Y:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &v) == 1) {
+                y = v;
+            } else if (row.find("Width:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &v) == 1) {
+                w = v;
+            } else if (row.find("Height:") != std::string::npos &&
+                       std::sscanf(row.c_str() + row.find(':') + 1, "%d", &v) == 1) {
+                h = v;
+            }
+        }
+        if (w <= 0 || h <= 0 || w * h < 100 * 100) continue;
+        if (title.empty() && !viewable) continue;
+        const std::string props = capture("xprop -id " + shell_quote(id) +
+                                              " WM_CLASS _NET_WM_STATE",
+                                          2, 4096);
+        std::string cls;
+        const std::size_t cq1 = props.find('"');
+        if (cq1 != std::string::npos) {
+            const std::size_t cq2 = props.find('"', cq1 + 1);
+            if (cq2 != std::string::npos) cls = props.substr(cq1 + 1, cq2 - cq1 - 1);
+        }
+        const std::string state = window_state_list(id);
+        std::string flags;
+        if (!viewable || state.find("_NET_WM_STATE_HIDDEN") != std::string::npos) flags += "[min]";
+        if (state.find("_NET_WM_STATE_MAXIMIZED") != std::string::npos) flags += "[max]";
+        if (state.find("_NET_WM_STATE_FULLSCREEN") != std::string::npos) flags += "[full]";
+        if (state.find("_NET_WM_STATE_FOCUSED") != std::string::npos) flags += "[focus]";
+        if (!out.empty()) out += "\n";
+        out += (title.empty() ? std::string("(no title)") : title) + " (" + id + ") " +
+               std::to_string(w) + "x" + std::to_string(h) + " at " + std::to_string(x) + "," +
+               std::to_string(y);
+        if (!cls.empty()) out += " class=" + cls;
+        if (!flags.empty()) out += " " + flags;
+        ++count;
+    }
+    return out.empty() ? "(no application windows)" : out;
+}
+
+}  // namespace
+
+std::string LinuxOs::window_control(const std::string& command) const {
+    const std::string cmd = trim(command);
+    if (cmd.empty()) {
+        return "usage: window_control list | monitors [window] | close|minimize|maximize|restore|"
+               "fullscreen|unfullscreen|focus|raise <window> | move <window> <x> <y> | "
+               "move <window> <monitor> [center|left|right|top|bottom|top-left|top-right|"
+               "bottom-left|bottom-right|max] | resize <window> <width> <height> | "
+               "drag <window> <dx> <dy> | resize-drag <window> <edge> <dx> <dy>";
+    }
+    // Tokenize: the first word is the action; the rest is target (which may
+    // contain spaces) plus arguments.
+    const std::size_t sp = cmd.find(' ');
+    const std::string action = sp == std::string::npos ? cmd : cmd.substr(0, sp);
+    const std::string rest = sp == std::string::npos ? std::string() : trim(cmd.substr(sp + 1));
+
+    if (action == "list") return list_window_control();
+    if (action == "monitors") {
+        const std::vector<MonitorInfo> monitors = monitor_list();
+        const std::string t = trim(rest);
+        if (t.empty()) return format_monitors(monitors, nullptr);
+        WindowInfo win;
+        std::string err;
+        if (!resolve_window(t, win, err)) return err;
+        return format_monitors(monitors, &win);
+    }
+    static constexpr const char* kActions[] = {"close", "minimize", "maximize", "restore",
+                                               "fullscreen", "unfullscreen", "focus", "raise",
+                                               "move", "resize", "drag", "resize-drag"};
+    bool known = false;
+    for (const char* a : kActions) {
+        if (action == a) {
+            known = true;
+            break;
+        }
+    }
+    if (!known) {
+        return "unknown window_control action '" + action +
+               "' (list, monitors, close, minimize, maximize, restore, fullscreen, unfullscreen, "
+               "move, resize, drag, resize-drag, focus, raise)";
+    }
+
+    // Split trailing arguments. Numeric actions (move x y, resize w h, drag
+    // dx dy) take the last N integer tokens so window titles with spaces
+    // survive. move also accepts a monitor name + optional zone instead.
+    std::string target = rest;
+    std::vector<int> numbers;
+    std::string monitor_name;
+    std::string zone;
+    bool move_by_monitor = false;
+    int need = 0;
+    if (action == "move" || action == "resize" || action == "drag" || action == "resize-drag") {
+        if (action == "resize-drag") {
+            // resize-drag <window> <edge> <dx> <dy>
+            std::istringstream is(rest);
+            std::vector<std::string> tokens;
+            std::string token;
+            while (is >> token) tokens.push_back(token);
+            if (tokens.size() >= 4) {
+                const std::string& edge = tokens[tokens.size() - 3];
+                char* e1 = nullptr;
+                char* e2 = nullptr;
+                const long dx = std::strtol(tokens[tokens.size() - 2].c_str(), &e1, 10);
+                const long dy = std::strtol(tokens[tokens.size() - 1].c_str(), &e2, 10);
+                if (e1 != tokens[tokens.size() - 2].c_str() && *e1 == '\0' &&
+                    e2 != tokens[tokens.size() - 1].c_str() && *e2 == '\0') {
+                    zone = edge;
+                    numbers = {static_cast<int>(dx), static_cast<int>(dy)};
+                    target.clear();
+                    for (std::size_t i = 0; i + 3 < tokens.size(); ++i) {
+                        if (!target.empty()) target += ' ';
+                        target += tokens[i];
+                    }
+                }
+            }
+            if (target.empty() || numbers.size() != 2) {
+                return "usage: window_control resize-drag <window> "
+                       "<left|right|top|bottom|top-left|top-right|bottom-left|bottom-right> "
+                       "<dx> <dy>";
+            }
+            need = 2;
+        } else {
+            need = 2;
+            std::istringstream is(rest);
+            std::vector<std::string> tokens;
+            std::string token;
+            while (is >> token) tokens.push_back(token);
+            if (static_cast<int>(tokens.size()) > need) {
+                bool all_numbers = true;
+                std::vector<int> tail;
+                for (int i = 0; i < need; ++i) {
+                    const std::string& t = tokens[tokens.size() - 1 - i];
+                    char* end = nullptr;
+                    const long v = std::strtol(t.c_str(), &end, 10);
+                    if (end == t.c_str() || *end != '\0') {
+                        all_numbers = false;
+                        break;
+                    }
+                    tail.push_back(static_cast<int>(v));
+                }
+                if (all_numbers) {
+                    numbers.assign(tail.rbegin(), tail.rend());
+                    target.clear();
+                    for (std::size_t i = 0; i + need < tokens.size(); ++i) {
+                        if (!target.empty()) target += ' ';
+                        target += tokens[i];
+                    }
+                }
+            }
+        }
+        if (action == "move" && numbers.size() != 2) {
+            // Try the monitor form: move <window> <monitor> [zone].
+            std::istringstream is(rest);
+            std::vector<std::string> tokens;
+            std::string token;
+            while (is >> token) tokens.push_back(token);
+            static constexpr const char* kZones[] = {
+                "center", "left", "right", "top", "bottom", "max", "full", "maximize",
+                "half-l", "half-r", "left-half", "right-half", "top-half", "bottom-half",
+                "top-left", "top-right", "bottom-left", "bottom-right"};
+            const auto is_zone = [](const std::string& s) {
+                const std::string l = lower_str(s);
+                for (const char* z : kZones) {
+                    if (l == z) return true;
+                }
+                return false;
+            };
+            const std::vector<MonitorInfo> monitors = monitor_list();
+            MonitorInfo picked;
+            const auto split_monitor = [&](std::size_t monitor_index, const std::string& z) {
+                monitor_name = tokens[monitor_index];
+                zone = z;
+                target.clear();
+                for (std::size_t i = 0; i < monitor_index; ++i) {
+                    if (!target.empty()) target += ' ';
+                    target += tokens[i];
+                }
+            };
+            if (tokens.size() >= 3 && is_zone(tokens.back()) &&
+                find_monitor(monitors, tokens[tokens.size() - 2], picked)) {
+                split_monitor(tokens.size() - 2, tokens.back());
+            } else if (tokens.size() >= 2 && find_monitor(monitors, tokens.back(), picked)) {
+                split_monitor(tokens.size() - 1, "center");
+            }
+            if (target.empty() || monitor_name.empty()) {
+                return "usage: window_control move <window> <x> <y> | "
+                       "move <window> <monitor> [center|left|right|top|bottom|max]";
+            }
+            move_by_monitor = true;
+        } else if (numbers.size() != 2 || target.empty()) {
+            return "usage: window_control " + action + " <window> " +
+                   (action == "resize"   ? "<width> <height>"
+                    : action == "drag"   ? "<dx> <dy>"
+                                         : "<x> <y>");
+        }
+    } else if (target.empty()) {
+        return "usage: window_control " + action + " <window>";
+    }
+
+    WindowInfo win;
+    std::string error;
+    if (!resolve_window(target, win, error)) return error;
+    const unsigned long wid = std::strtoul(win.id.c_str(), nullptr, 0);
+
+    XTestApi& api = xtest_api();
+    if (!api.load() || api.open_display == nullptr) return "X11 unavailable for window control";
+    const char* display_env = getenv("DISPLAY");
+    if (display_env == nullptr) return "no DISPLAY for window control";
+    void* display = api.open_display(display_env);
+    if (display == nullptr) return "cannot open X display";
+    void* previous_handler = push_ignore_x_errors(api);
+
+    std::string result;
+    if (action == "close") {
+        // Ask the window manager to close (EWMH), then the app directly via
+        // WM_DELETE_WINDOW when the window is still there (ICCCM fallback).
+        const long data[5] = {0 /* CurrentTime */, 2 /* source: pager/user */, 0, 0, 0};
+        send_root_message(api, display, wid, "_NET_CLOSE_WINDOW", data, 5);
+        usleep(250000);
+        if (window_still_exists(win.id)) {
+            const long protocols = static_cast<long>(api.intern_atom != nullptr
+                                                         ? api.intern_atom(display, "WM_PROTOCOLS", 0)
+                                                         : 0);
+            const long del = static_cast<long>(
+                api.intern_atom != nullptr ? api.intern_atom(display, "WM_DELETE_WINDOW", 0) : 0);
+            if (protocols != 0 && del != 0) {
+                const long msg[5] = {del, 0, 0, 0, 0};
+                send_window_message(api, display, wid, "WM_PROTOCOLS", msg, 5);
+                usleep(150000);
+            }
+        }
+        result = window_still_exists(win.id)
+                     ? "close requested for " + format_window(win) + " (still open; the app may ask to save)"
+                     : "closed " + format_window(win);
+    } else if (action == "minimize") {
+        bool ok = false;
+        if (api.iconify_window != nullptr && api.default_screen != nullptr) {
+            const int screen = api.default_screen(display);
+            if (api.iconify_window(display, wid, screen)) {
+                api.flush(display);
+                ok = true;
+            }
+        }
+        if (!ok) {
+            const long hid = static_cast<long>(
+                api.intern_atom != nullptr ? api.intern_atom(display, "_NET_WM_STATE_HIDDEN", 0) : 0);
+            const long data[5] = {1, hid, 0, 1, 0};
+            ok = send_root_message(api, display, wid, "_NET_WM_STATE", data, 5);
+        }
+        result = ok ? "minimized " + format_window(win) : "cannot minimize " + format_window(win);
+    } else if (action == "maximize") {
+        const bool ok = set_state_atoms(api, display, wid, true, "_NET_WM_STATE_MAXIMIZED_VERT",
+                                        "_NET_WM_STATE_MAXIMIZED_HORZ");
+        result = ok ? "maximized " + format_window(win) : "cannot maximize " + format_window(win);
+    } else if (action == "restore") {
+        // Leave maximized, fullscreen and minimized states; raise/focus so an
+        // iconified window comes back.
+        (void)set_state_atoms(api, display, wid, false, "_NET_WM_STATE_MAXIMIZED_VERT",
+                              "_NET_WM_STATE_MAXIMIZED_HORZ");
+        (void)set_state_atoms(api, display, wid, false, "_NET_WM_STATE_FULLSCREEN", nullptr);
+        const long activate[5] = {1, 0, 0, 0, 0};
+        send_root_message(api, display, wid, "_NET_ACTIVE_WINDOW", activate, 5);
+        api.flush(display);
+        usleep(120000);
+        result = "restored " + format_window(win);
+    } else if (action == "fullscreen") {
+        const bool ok =
+            set_state_atoms(api, display, wid, true, "_NET_WM_STATE_FULLSCREEN", nullptr);
+        result = ok ? "fullscreen " + format_window(win)
+                    : "cannot fullscreen " + format_window(win);
+    } else if (action == "unfullscreen") {
+        const bool ok =
+            set_state_atoms(api, display, wid, false, "_NET_WM_STATE_FULLSCREEN", nullptr);
+        result = ok ? "left fullscreen " + format_window(win)
+                    : "cannot leave fullscreen " + format_window(win);
+    } else if (action == "focus" || action == "raise") {
+        if (api.set_focus != nullptr) api.set_focus(display, wid, 2, 0);
+        const long activate[5] = {1, 0, 0, 0, 0};
+        send_root_message(api, display, wid, "_NET_ACTIVE_WINDOW", activate, 5);
+        api.flush(display);
+        usleep(80000);
+        result = "focused " + format_window(win);
+    } else if (action == "move") {
+        int target_x = numbers.size() == 2 ? numbers[0] : 0;
+        int target_y = numbers.size() == 2 ? numbers[1] : 0;
+        bool resize = false;
+        int target_w = 0, target_h = 0;
+        if (move_by_monitor) {
+            // StaticGravity: x,y are the client window's screen position
+            // (matches what list/screenshot report), and the xrandr geometry
+            // is in the same screen space.
+            const std::vector<MonitorInfo> monitors = monitor_list();
+            MonitorInfo monitor;
+            if (!find_monitor(monitors, monitor_name, monitor)) {
+                pop_x_errors(api, previous_handler);
+                return "no monitor matching '" + monitor_name + "' (try `window_control monitors`)";
+            }
+            const PlaceRect rect = place_on_monitor(monitor, zone, win.width, win.height);
+            target_x = rect.x;
+            target_y = rect.y;
+            resize = rect.resize;
+            target_w = rect.width;
+            target_h = rect.height;
+            // StaticGravity: x,y are the client window's screen position (matches
+            // what list/screenshot report), regardless of WM frame decoration.
+        }
+        const bool ok = resize ? move_resize_window(api, display, wid, target_x, target_y,
+                                                    target_w, target_h)
+                               : move_window_to(api, display, wid, target_x, target_y);
+        if (ok) {
+            api.flush(display);
+            usleep(100000);
+        }
+        if (!ok) {
+            result = "cannot move " + format_window(win);
+        } else if (move_by_monitor) {
+            result = "moved " + format_window(win) + " to monitor " + monitor_name +
+                     (zone.empty() || zone == "center" ? "" : " (" + zone + ")") + " at " +
+                     std::to_string(target_x) + "," + std::to_string(target_y) +
+                     (resize ? " " + std::to_string(target_w) + "x" + std::to_string(target_h)
+                             : "");
+        } else {
+            result = "moved " + format_window(win) + " to " + std::to_string(target_x) + "," +
+                     std::to_string(target_y);
+        }
+    } else if (action == "resize") {
+        if (numbers[0] <= 0 || numbers[1] <= 0) {
+            pop_x_errors(api, previous_handler);
+            return "resize needs positive width and height";
+        }
+        const bool ok = resize_window_to(api, display, wid, numbers[0], numbers[1]);
+        if (ok) {
+            api.flush(display);
+            usleep(100000);
+        }
+        result = ok ? "resized " + format_window(win) + " to " + std::to_string(numbers[0]) + "x" +
+                          std::to_string(numbers[1])
+                    : "cannot resize " + format_window(win);
+    } else if (action == "drag") {
+        // Interactive title-bar drag with the pointer: press the title bar
+        // (centered above the client area, using _NET_FRAME_EXTENTS for the
+        // decoration height), move by (dx, dy) in small steps, release. The
+        // window manager performs the move while the button is held.
+        const FrameExtents fe = frame_extents(win.id);
+        const int start_x = win.x + win.width / 2;
+        const int start_y = fe.top > 0 ? win.y - fe.top / 2 : win.y + 10;
+        if (api.motion == nullptr || api.button == nullptr) {
+            pop_x_errors(api, previous_handler);
+            return "XTest pointer unavailable for drag";
+        }
+        // Make sure the window is raised and focused first so the press lands
+        // on its title bar even if another window overlaps the point.
+        activate_window_by_id(win.id);
+        api.motion(display, -1, start_x, start_y, 0);
+        api.flush(display);
+        usleep(60000);
+        api.button(display, 1, 1, 0);
+        api.flush(display);
+        usleep(50000);
+        const int steps = 12;
+        for (int i = 1; i <= steps; ++i) {
+            const int x = start_x + static_cast<int>(std::lround(numbers[0] * (i / double(steps))));
+            const int y = start_y + static_cast<int>(std::lround(numbers[1] * (i / double(steps))));
+            api.motion(display, -1, x, y, 0);
+            api.flush(display);
+            usleep(12000);
+        }
+        api.button(display, 1, 0, 0);
+        api.flush(display);
+        usleep(120000);
+        WindowInfo after;
+        std::string err;
+        if (resolve_window(target, after, err)) {
+            result = "dragged " + format_window(win) + " by " + std::to_string(numbers[0]) + "," +
+                     std::to_string(numbers[1]) + " -> " + format_window(after);
+        } else {
+            result = "dragged " + format_window(win) + " by " + std::to_string(numbers[0]) + "," +
+                     std::to_string(numbers[1]);
+        }
+    } else if (action == "resize-drag") {
+        // Interactive edge/corner resize with the pointer: press just outside
+        // the client edge (mutter starts a resize only within ~1px of the
+        // edge; top edge lies above the _NET_FRAME_EXTENTS top decoration),
+        // drag by (dx, dy), release.
+        const std::string edge = lower_str(trim(zone));
+        const FrameExtents fe = frame_extents(win.id);
+        int start_x = win.x + win.width / 2;
+        int start_y = win.y + win.height / 2;
+        bool left = false, right = false, top = false, bottom = false;
+        if (edge == "left") left = true;
+        else if (edge == "right") right = true;
+        else if (edge == "top") top = true;
+        else if (edge == "bottom") bottom = true;
+        else if (edge == "top-left") { left = top = true; }
+        else if (edge == "top-right") { right = top = true; }
+        else if (edge == "bottom-left") { left = bottom = true; }
+        else if (edge == "bottom-right") { right = bottom = true; }
+        else {
+            pop_x_errors(api, previous_handler);
+            return "resize-drag edge must be left|right|top|bottom|top-left|top-right|"
+                   "bottom-left|bottom-right";
+        }
+        if (left) start_x = win.x - 1;
+        else if (right) start_x = win.x + win.width + 1;
+        if (top) start_y = fe.top > 0 ? win.y - fe.top - 1 : win.y - 1;
+        else if (bottom) start_y = win.y + win.height + 1;
+        if (api.motion == nullptr || api.button == nullptr) {
+            pop_x_errors(api, previous_handler);
+            return "XTest pointer unavailable for resize-drag";
+        }
+        activate_window_by_id(win.id);
+        api.motion(display, -1, start_x, start_y, 0);
+        api.flush(display);
+        usleep(60000);
+        api.button(display, 1, 1, 0);
+        api.flush(display);
+        usleep(50000);
+        const int steps = 12;
+        for (int i = 1; i <= steps; ++i) {
+            const int x = start_x + static_cast<int>(std::lround(numbers[0] * (i / double(steps))));
+            const int y = start_y + static_cast<int>(std::lround(numbers[1] * (i / double(steps))));
+            api.motion(display, -1, x, y, 0);
+            api.flush(display);
+            usleep(12000);
+        }
+        api.button(display, 1, 0, 0);
+        api.flush(display);
+        usleep(120000);
+        WindowInfo after;
+        std::string err;
+        if (resolve_window(target, after, err)) {
+            result = "resized " + format_window(win) + " (" + edge + " by " +
+                     std::to_string(numbers[0]) + "," + std::to_string(numbers[1]) + ") -> " +
+                     format_window(after);
+        } else {
+            result = "resized " + format_window(win) + " (" + edge + " by " +
+                     std::to_string(numbers[0]) + "," + std::to_string(numbers[1]) + ")";
+        }
+    } else {
+        result = "unknown window_control action '" + action +
+                 "' (list, monitors, close, minimize, maximize, restore, fullscreen, "
+                 "unfullscreen, move, resize, drag, resize-drag, focus, raise)";
+    }
+    api.flush(display);
+    pop_x_errors(api, previous_handler);
+    return result;
+}
+
 
 // Path to the bundled UI inspection helper script (platform/host/ui_inspect.py).
 std::string ui_script_path() {

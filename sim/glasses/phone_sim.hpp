@@ -21,8 +21,10 @@
 //   "calendar":  [{"day": 0, "start": "19:00", "end": "20:30", "title": "晚饭",
 //                  "location": "外婆家"}, {"day": 1, "all_day": true, "title": "出差"}],
 //   "reminders": [{"title": "买牛奶", "due": "今天 20:00"}],
-//   "contacts":  [{"name": "张伟", "org": "设计部", "phone": "138 0000 0000"}]
+//   "contacts":  [{"name": "张伟", "org": "设计部", "phone": "138 0000 0000"}],
+//   "apps":      [{"name": "微信"}, {"name": "钉钉"}]   // phone_apps: openable apps
 
+#include "phone_apps.hpp"
 #include "phone_context.hpp"
 #include "sim_types.hpp"
 
@@ -32,7 +34,9 @@
 
 namespace agent::glasses {
 
-class JsonPhoneSensors final : public link::IPhoneSensors, public link::IPhoneLookup {
+class JsonPhoneSensors final : public link::IPhoneSensors,
+                               public link::IPhoneLookup,
+                               public link::IPhoneApps {
 public:
     using Clock = std::function<SimTime()>;
     bool load(const std::string& path, std::string& error);
@@ -52,6 +56,16 @@ public:
     link::LookupAccess health(link::PhoneHealth& out) override;
     link::LookupAccess nearby(const std::string& text, std::size_t cap,
                               std::vector<link::PhoneNearby>& out) override;
+
+    // phone_apps (foreground/background). The JSON's "apps" list (names the
+    // phone can open, optional) backs list and open; background always
+    // succeeds; the opened app is remembered in last_foreground() so a run
+    // log or test can see it.
+    bool foreground(const std::string& name, std::string& error) override;
+    bool background(std::string& error) override;
+    std::vector<std::string> apps() override;
+    const std::string& last_foreground() const { return last_foreground_; }
+    bool backgrounded() const { return backgrounded_; }
 
 private:
     struct Event {
@@ -73,6 +87,9 @@ private:
     link::PhoneHealth health_;
     bool has_health_ = false;
     std::vector<link::PhoneNearby> nearby_;
+    std::vector<std::string> apps_;
+    std::string last_foreground_;
+    bool backgrounded_ = false;
     Clock clock_;
 };
 
