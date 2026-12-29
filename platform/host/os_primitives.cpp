@@ -456,6 +456,85 @@ struct XClientMessageEventLayout {
 };
 static_assert(sizeof(XClientMessageEventLayout) == 96, "XClientMessageEvent layout");
 
+// Layouts of Xlib's XKeyEvent / XButtonEvent / XMotionEvent (all 96 bytes)
+// for background input: synthetic events delivered with XSendEvent directly
+// to a target window, bypassing the pointer and keyboard focus. Field offsets
+// match Xlib on 64-bit X11 (type, serial, send_event, display, window, root,
+// subwindow, time, x, y, x_root, y_root, state, keycode/button/is_hint,
+// same_screen).
+struct XInputEventLayout {
+    int type;
+    int pad0;
+    unsigned long serial;
+    int send_event;
+    int pad1;
+    void* display;
+    unsigned long window;
+    unsigned long root;
+    unsigned long subwindow;
+    unsigned long time;
+    int x;
+    int y;
+    int x_root;
+    int y_root;
+    unsigned int state;
+    unsigned int detail;  // keycode / button / is_hint
+    int same_screen;
+};
+static_assert(sizeof(XInputEventLayout) == 96, "XInputEvent layout");
+static_assert(offsetof(XInputEventLayout, display) == 24, "display offset");
+static_assert(offsetof(XInputEventLayout, state) == 80, "state offset");
+static_assert(offsetof(XInputEventLayout, detail) == 84, "detail offset");
+static_assert(offsetof(XInputEventLayout, same_screen) == 88, "same_screen offset");
+
+// Layout of Xlib's XExposeEvent (64 bytes): a synthetic Expose asks an
+// obscured window to repaint its XComposite backing pixmap before capture.
+struct XExposeEventLayout {
+    int type;
+    int pad0;
+    unsigned long serial;
+    int send_event;
+    int pad1;
+    void* display;
+    unsigned long window;
+    int x;
+    int y;
+    int width;
+    int height;
+    int count;
+    int pad2;
+};
+static_assert(sizeof(XExposeEventLayout) == 64, "XExposeEvent layout");
+static_assert(offsetof(XExposeEventLayout, window) == 32, "expose window offset");
+static_assert(offsetof(XExposeEventLayout, width) == 48, "expose width offset");
+
+// Offsets of the XImage fields read from an XGetImage result (libX11 is
+// dlopen'd, so Xlib.h is not included). Matches Xlib on 64-bit X11.
+struct XImageLayout {
+    int width;
+    int height;
+    int xoffset;
+    int format;
+    void* data;
+    int byte_order;
+    int bitmap_unit;
+    int bitmap_bit_order;
+    int bitmap_pad;
+    int depth;
+    int bytes_per_line;
+    int bits_per_pixel;
+    unsigned long red_mask;
+    unsigned long green_mask;
+    unsigned long blue_mask;
+};
+static_assert(sizeof(XImageLayout) == 80, "XImage layout size");
+static_assert(offsetof(XImageLayout, data) == 16, "XImage data offset");
+static_assert(offsetof(XImageLayout, byte_order) == 24, "XImage byte_order offset");
+static_assert(offsetof(XImageLayout, bytes_per_line) == 44, "XImage stride offset");
+static_assert(offsetof(XImageLayout, bits_per_pixel) == 48, "XImage bpp offset");
+static_assert(offsetof(XImageLayout, red_mask) == 56, "XImage mask offset");
+static_assert(offsetof(XImageLayout, blue_mask) == 72, "XImage mask end");
+
 struct XTestApi {
     void* x11 = nullptr;
     void* xtst = nullptr;
@@ -489,18 +568,35 @@ struct XTestApi {
     // Minimizing (ICCCM WM_CHANGE_STATE): XIconifyWindow needs the screen.
     int (*default_screen)(void*) = nullptr;
     int (*iconify_window)(void*, unsigned long, int) = nullptr;
+    // Extra X11 calls for background input / offscreen capture.
+    int (*translate_coords)(void*, unsigned long, unsigned long, int, int, int*, int*,
+                            unsigned long*) = nullptr;
+    int (*get_geometry)(void*, unsigned long, unsigned long*, int*, int*, unsigned int*,
+                        unsigned int*, unsigned int*, unsigned int*) = nullptr;
+    void (*sync)(void*, int) = nullptr;
+    // Direct window geometry (fallback when no EWMH window manager answers).
+    int (*move_window)(void*, unsigned long, int, int) = nullptr;
+    int (*resize_window)(void*, unsigned long, unsigned int, unsigned int) = nullptr;
+    // XImage accessors (XGetImage / XFreePixmap / XDestroyImage).
+    void* (*get_image)(void*, unsigned long, int, int, unsigned int, unsigned int,
+                       unsigned long, int) = nullptr;
+    int (*free_pixmap)(void*, unsigned long) = nullptr;
+    unsigned long (*default_root_window)(void*) = nullptr;
+    int (*destroy_image)(void*) = nullptr;
 
     bool load() {
         if (x11 != nullptr) return true;
         x11 = dlopen("libX11.so.6", RTLD_LAZY);
+        if (x11 == nullptr) return false;
         xtst = dlopen("libXtst.so.6", RTLD_LAZY);
-        if (x11 == nullptr || xtst == nullptr) return false;
         open_display = reinterpret_cast<decltype(open_display)>(dlsym(x11, "XOpenDisplay"));
         close_display = reinterpret_cast<decltype(close_display)>(dlsym(x11, "XCloseDisplay"));
         flush = reinterpret_cast<decltype(flush)>(dlsym(x11, "XFlush"));
-        motion = reinterpret_cast<decltype(motion)>(dlsym(xtst, "XTestFakeMotionEvent"));
-        button = reinterpret_cast<decltype(button)>(dlsym(xtst, "XTestFakeButtonEvent"));
-        key = reinterpret_cast<decltype(key)>(dlsym(xtst, "XTestFakeKeyEvent"));
+        if (xtst != nullptr) {
+            motion = reinterpret_cast<decltype(motion)>(dlsym(xtst, "XTestFakeMotionEvent"));
+            button = reinterpret_cast<decltype(button)>(dlsym(xtst, "XTestFakeButtonEvent"));
+            key = reinterpret_cast<decltype(key)>(dlsym(xtst, "XTestFakeKeyEvent"));
+        }
         keysym_to_keycode =
             reinterpret_cast<decltype(keysym_to_keycode)>(dlsym(x11, "XKeysymToKeycode"));
         string_to_keysym =
@@ -517,6 +613,17 @@ struct XTestApi {
             reinterpret_cast<decltype(set_error_handler)>(dlsym(x11, "XSetErrorHandler"));
         default_screen = reinterpret_cast<decltype(default_screen)>(dlsym(x11, "XDefaultScreen"));
         iconify_window = reinterpret_cast<decltype(iconify_window)>(dlsym(x11, "XIconifyWindow"));
+        translate_coords =
+            reinterpret_cast<decltype(translate_coords)>(dlsym(x11, "XTranslateCoordinates"));
+        get_geometry = reinterpret_cast<decltype(get_geometry)>(dlsym(x11, "XGetGeometry"));
+        sync = reinterpret_cast<decltype(sync)>(dlsym(x11, "XSync"));
+        move_window = reinterpret_cast<decltype(move_window)>(dlsym(x11, "XMoveWindow"));
+        resize_window = reinterpret_cast<decltype(resize_window)>(dlsym(x11, "XResizeWindow"));
+        get_image = reinterpret_cast<decltype(get_image)>(dlsym(x11, "XGetImage"));
+        free_pixmap = reinterpret_cast<decltype(free_pixmap)>(dlsym(x11, "XFreePixmap"));
+        default_root_window =
+            reinterpret_cast<decltype(default_root_window)>(dlsym(x11, "XDefaultRootWindow"));
+        destroy_image = reinterpret_cast<decltype(destroy_image)>(dlsym(x11, "XDestroyImage"));
         return usable();
     }
     bool usable() const {
@@ -533,6 +640,39 @@ XTestApi& xtest_api() {
         tried = true;
         (void)api.load();
     }
+    return api;
+}
+
+// libXcomposite (optional): redirects a window's rendering into an offscreen
+// pixmap so a window can be captured even when it is obscured by other
+// windows or unfocused. Loaded with dlopen; absent -> capture falls back to
+// ffmpeg x11grab.
+struct XCompositeApi {
+    void* lib = nullptr;
+    int (*redirect_window)(void*, unsigned long, int) = nullptr;
+    void (*unredirect_window)(void*, unsigned long, int) = nullptr;
+    unsigned long (*name_window_pixmap)(void*, unsigned long) = nullptr;
+
+    bool load() {
+        if (lib != nullptr) return usable();
+        lib = dlopen("libXcomposite.so.1", RTLD_LAZY);
+        if (lib == nullptr) return false;
+        redirect_window = reinterpret_cast<decltype(redirect_window)>(
+            dlsym(lib, "XCompositeRedirectWindow"));
+        unredirect_window = reinterpret_cast<decltype(unredirect_window)>(
+            dlsym(lib, "XCompositeUnredirectWindow"));
+        name_window_pixmap = reinterpret_cast<decltype(name_window_pixmap)>(
+            dlsym(lib, "XCompositeNameWindowPixmap"));
+        return usable();
+    }
+    bool usable() const {
+        return redirect_window != nullptr && unredirect_window != nullptr &&
+               name_window_pixmap != nullptr;
+    }
+};
+
+XCompositeApi& xcomposite_api() {
+    static XCompositeApi api;
     return api;
 }
 
@@ -586,6 +726,18 @@ std::string keysym_name(const std::string& key) {
     if (key == "alt") return "Alt_L";
     if (key == "shift") return "Shift_L";
     if (key == "super" || key == "win" || key == "meta") return "Super_L";
+    // Function keys are F1..F12 in X keysym names; models/scripts write "f3".
+    if (key.size() >= 2 && key.size() <= 3 && (key[0] == 'f' || key[0] == 'F') &&
+        std::isdigit(static_cast<unsigned char>(key[1]))) {
+        bool digits = true;
+        for (std::size_t i = 1; i < key.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(key[i]))) digits = false;
+        }
+        if (digits) {
+            const int n = std::atoi(key.c_str() + 1);
+            if (n >= 1 && n <= 24) return "F" + std::to_string(n);
+        }
+    }
     return key;
 }
 
@@ -703,7 +855,365 @@ bool xtest_type_text(XTestApi& api, void* display, const std::string& text,
     return true;
 }
 
+// --- Background (window-targeted) input -------------------------------------
+//
+// Synthetic key/button/motion events delivered with XSendEvent straight to a
+// target window. Unlike XTest (which injects into the X server's pointer and
+// input focus), this leaves the real pointer and the focused window alone and
+// works while the target is hidden behind other windows or on another
+// workspace. Modifier state is carried in each event's `state` field (the X
+// server does not track our synthetic key downs), so chords and keydown/keyup
+// are tracked locally.
+struct WindowInput {
+    XTestApi& api;
+    void* display = nullptr;
+    unsigned long root = 0;
+    unsigned long win = 0;
+    int win_x = 0, win_y = 0;   // client origin on screen
+    int px = 0, py = 0;         // last pointer position, window-local
+    unsigned mods = 0;          // ShiftMask / ControlMask / Mod1Mask / Mod4Mask
+
+    static constexpr unsigned kShift = 1;
+    static constexpr unsigned kControl = 4;
+    static constexpr unsigned kMod1 = 8;
+    static constexpr unsigned kMod4 = 64;
+
+    // Translates a screen-space point from the last screenshot into window
+    // coordinates.
+    void to_local(int sx, int sy, int& lx, int& ly) const {
+        lx = sx - win_x;
+        ly = sy - win_y;
+        if (api.translate_coords != nullptr && display != nullptr && root != 0) {
+            int dx = 0, dy = 0;
+            unsigned long child = 0;
+            if (api.translate_coords(display, root, win, sx, sy, &dx, &dy, &child)) {
+                lx = dx;
+                ly = dy;
+            }
+        }
+    }
+    bool send_input(int type, int mask, unsigned detail, unsigned state) {
+        if (api.send_event == nullptr) return false;
+        XInputEventLayout ev{};
+        ev.type = type;
+        ev.display = display;
+        ev.window = win;
+        ev.root = root;
+        ev.time = 0;
+        ev.x = px;
+        ev.y = py;
+        ev.x_root = win_x + px;
+        ev.y_root = win_y + py;
+        ev.state = state;
+        ev.detail = detail;
+        ev.same_screen = 1;
+        (void)api.send_event(display, win, 1, mask, &ev);
+        api.flush(display);
+        return true;
+    }
+    void motion(int x, int y, unsigned state) {
+        px = x;
+        py = y;
+        send_input(6 /* MotionNotify */, 64 /* PointerMotionMask */, 0, state);
+        usleep(15000);
+    }
+    void button(unsigned btn, int press, unsigned state) {
+        send_input(press ? 4 : 5, press ? 4 : 8, btn, state);
+        usleep(30000);
+    }
+    void key(unsigned keycode, int press, unsigned state) {
+        send_input(press ? 2 : 3, press ? 1 : 2, keycode, state);
+        usleep(20000);
+    }
+    // Resolves a key name/combo part to a keycode (0 if unknown).
+    unsigned keycode_of(const std::string& name) const {
+        const std::string key_name = keysym_name(name);
+        const unsigned long sym = api.string_to_keysym(key_name.c_str());
+        const unsigned long code = sym != 0 ? api.keysym_to_keycode(display, sym) : 0;
+        return static_cast<unsigned>(code);
+    }
+    // Modifier mask a key name contributes while held.
+    unsigned modifier_mask(const std::string& name) const {
+        const std::string key_name = keysym_name(name);
+        if (key_name == "Shift_L" || key_name == "Shift_R") return kShift;
+        if (key_name == "Control_L" || key_name == "Control_R") return kControl;
+        if (key_name == "Alt_L" || key_name == "Alt_R") return kMod1;
+        if (key_name == "Super_L" || key_name == "Super_R") return kMod4;
+        return 0;
+    }
+    void tap_keycode(unsigned code) {
+        if (code == 0) return;
+        key(code, 1, mods);
+        key(code, 0, mods);
+    }
+    // Presses a modifier and taps `code` with the updated state, then
+    // releases the modifier.
+    void chord(unsigned mod_code, unsigned mod_mask, unsigned code) {
+        key(mod_code, 1, mods);
+        mods |= mod_mask;
+        key(code, 1, mods);
+        key(code, 0, mods);
+        key(mod_code, 0, mods);
+        mods &= ~mod_mask;
+    }
+    bool press_char(unsigned char c) {
+        unsigned code = 0;
+        bool shift = false;
+        if (!key_for_char(api, display, c, code, shift)) return false;
+        unsigned shift_code = 0;
+        if (shift) {
+            const unsigned long sym = api.string_to_keysym("Shift_L");
+            if (sym != 0) {
+                shift_code = static_cast<unsigned>(api.keysym_to_keycode(display, sym));
+            }
+        }
+        if (shift_code != 0) {
+            key(shift_code, 1, mods);
+            mods |= kShift;
+        }
+        key(code, 1, mods);
+        key(code, 0, mods);
+        if (shift_code != 0) {
+            key(shift_code, 0, mods);
+            mods &= ~kShift;
+        }
+        return true;
+    }
+    bool type_text(const std::string& text,
+                   const std::function<std::string()>& read_clip,
+                   const std::function<std::string(const std::string&)>& write_clip) {
+        if (text.empty()) return true;
+        bool ascii = true;
+        for (unsigned char c : text) {
+            if (c < 0x20 || c > 0x7E) {
+                ascii = false;
+                break;
+            }
+        }
+        if (!ascii && read_clip && write_clip) {
+            const std::string previous = read_clip();
+            const std::string copied = write_clip(text);
+            if (copied.rfind("copied", 0) == 0) {
+                const unsigned ctrl = keycode_of("ctrl");
+                const unsigned v = keycode_of("v");
+                if (ctrl != 0 && v != 0) {
+                    chord(ctrl, kControl, v);
+                    usleep(80000);
+                    if (!previous.empty()) (void)write_clip(previous);
+                    return true;
+                }
+                if (!previous.empty()) (void)write_clip(previous);
+            }
+        }
+        for (unsigned char c : text) {
+            if (c == '\n' || c == '\r') {
+                tap_keycode(keycode_of("Return"));
+                continue;
+            }
+            (void)press_char(c);
+            usleep(5000);
+        }
+        return true;
+    }
+};
+
+// Tracked key-down state for background `keydown`/`keyup` across the actions
+// of one call: modifier masks are local to the window sender, mirroring what
+// the X server would track for XTest.
+void window_key_action(WindowInput& in, const std::string& action, const std::string& name) {
+    std::vector<std::string> parts;
+    std::istringstream ks(name);
+    std::string part;
+    while (std::getline(ks, part, '+')) parts.push_back(part);
+    const int down = action == "keydown" ? 1 : 0;
+    if (!down) {
+        // Release in reverse order so modifiers come up after the keys they
+        // modified.
+        for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+            const unsigned code = in.keycode_of(*it);
+            if (code == 0) continue;
+            in.key(code, 0, in.mods);
+            in.mods &= ~in.modifier_mask(*it);
+        }
+        return;
+    }
+    for (const std::string& p : parts) {
+        const unsigned code = in.keycode_of(p);
+        if (code == 0) continue;
+        in.key(code, 1, in.mods);
+        in.mods |= in.modifier_mask(p);
+    }
+}
+
+// Applies one desktop_control action to a background window. Coordinates are
+// screen pixels (already mapped by the executor); the sender converts them to
+// window-local coordinates. Returns "done" or a short usage/error line.
+std::string window_desktop_action(WindowInput& in, const std::string& command,
+                                  const std::function<std::string()>& read_clip,
+                                  const std::function<std::string(const std::string&)>& write_clip) {
+    std::istringstream is(command);
+    std::string action;
+    is >> action;
+    std::string result = "done";
+    if (action == "move") {
+        double sx = 0, sy = 0;
+        if (!(is >> sx >> sy)) {
+            result = "usage: move x y";
+        } else {
+            int lx = 0, ly = 0;
+            in.to_local(static_cast<int>(sx), static_cast<int>(sy), lx, ly);
+            in.motion(lx, ly, 0);
+        }
+    } else if (action == "click") {
+        double sx = 0, sy = 0;
+        std::string button = "left";
+        if (!(is >> sx >> sy)) {
+            result = "usage: click x y [left|right|middle|double]";
+        } else {
+            is >> button;
+            int lx = 0, ly = 0;
+            in.to_local(static_cast<int>(sx), static_cast<int>(sy), lx, ly);
+            in.motion(lx, ly, 0);
+            usleep(20000);
+            const std::string kind = lower_str(button);
+            const unsigned btn = x11_button_number(kind);
+            const int clicks = kind == "double" ? 2 : 1;
+            for (int i = 0; i < clicks; ++i) {
+                in.button(btn, 1, 0);
+                in.button(btn, 0, 0);
+                usleep(40000);
+            }
+        }
+    } else if (action == "drag") {
+        double sx1 = 0, sy1 = 0, sx2 = 0, sy2 = 0;
+        if (!(is >> sx1 >> sy1 >> sx2 >> sy2)) {
+            result = "usage: drag x1 y1 x2 y2";
+        } else {
+            int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+            in.to_local(static_cast<int>(sx1), static_cast<int>(sy1), x1, y1);
+            in.to_local(static_cast<int>(sx2), static_cast<int>(sy2), x2, y2);
+            in.motion(x1, y1, 0);
+            in.button(1, 1, 0);
+            for (int step = 1; step <= 10; ++step) {
+                const double t = step / 10.0;
+                in.motion(static_cast<int>(x1 + (x2 - x1) * t),
+                          static_cast<int>(y1 + (y2 - y1) * t), 256 /* Button1Mask */);
+            }
+            in.button(1, 0, 256);
+        }
+    } else if (action == "scroll") {
+        std::string first;
+        is >> first;
+        std::string direction = first;
+        if (!first.empty() && is_number(first)) {
+            double sy = 0;
+            if (!(is >> sy >> direction)) {
+                result = "usage: scroll [x y] up|down|left|right [n]";
+                direction.clear();
+            } else {
+                int lx = 0, ly = 0;
+                in.to_local(static_cast<int>(std::strtod(first.c_str(), nullptr)),
+                            static_cast<int>(sy), lx, ly);
+                in.motion(lx, ly, 0);
+            }
+        } else if (first.empty()) {
+            result = "usage: scroll [x y] up|down|left|right [n]";
+            direction.clear();
+        }
+        if (!direction.empty()) {
+            int count = 3;
+            is >> count;
+            count = std::max(1, std::min(count, 20));
+            const std::string dir = lower_str(direction);
+            const unsigned btn = (dir == "up") ? 4 : (dir == "down") ? 5 : (dir == "left") ? 6
+                                 : (dir == "right") ? 7 : 0;
+            if (btn == 0) {
+                result = "usage: scroll [x y] up|down|left|right [n]";
+            } else {
+                for (int i = 0; i < count; ++i) {
+                    in.button(btn, 1, 0);
+                    in.button(btn, 0, 0);
+                    usleep(15000);
+                }
+            }
+        }
+    } else if (action == "type") {
+        std::string text;
+        std::getline(is, text);
+        if (!text.empty() && text[0] == ' ') text.erase(0, 1);
+        if (text.empty()) {
+            result = "usage: type <text>";
+        } else {
+            in.type_text(text, read_clip, write_clip);
+        }
+    } else if (action == "keydown" || action == "keyup") {
+        std::string name;
+        if (!(is >> name)) {
+            result = "usage: " + action + " <key>";
+        } else {
+            window_key_action(in, action, name);
+        }
+    } else if (action == "key") {
+        std::string name;
+        if (!(is >> name)) {
+            result = "usage: key <name>";
+        } else {
+            std::vector<std::string> parts;
+            std::istringstream ks(name);
+            std::string part;
+            while (std::getline(ks, part, '+')) parts.push_back(part);
+            if (parts.size() == 1 && parts[0].size() == 1 &&
+                static_cast<unsigned char>(parts[0][0]) >= 0x21 &&
+                static_cast<unsigned char>(parts[0][0]) <= 0x7E) {
+                if (!in.press_char(static_cast<unsigned char>(parts[0][0]))) {
+                    result = "unknown key '" + name + "'";
+                }
+            } else {
+                std::vector<unsigned> codes;
+                std::vector<unsigned> masks;
+                std::string unknown;
+                for (const std::string& p : parts) {
+                    const unsigned code = in.keycode_of(p);
+                    if (code != 0) {
+                        codes.push_back(code);
+                        masks.push_back(in.modifier_mask(p));
+                    } else if (unknown.empty()) {
+                        unknown = p;
+                    }
+                }
+                if (!unknown.empty() || codes.empty()) {
+                    result = "unknown key '" + name + "'";
+                } else {
+                    // Modifiers in the combo are reflected in every event's
+                    // state (the X server does not track synthetic key
+                    // downs); all keys press in order and release in reverse.
+                    unsigned chord_mods = in.mods;
+                    for (unsigned mask : masks) chord_mods |= mask;
+                    for (unsigned code : codes) in.key(code, 1, chord_mods);
+                    for (std::size_t i = codes.size(); i-- > 0;) {
+                        in.key(codes[i], 0, chord_mods);
+                    }
+                }
+            }
+        }
+    } else {
+        result = "usage: move x y | click x y [left|right|middle|double] | drag x1 y1 x2 y2 | "
+                 "scroll [x y] up|down|left|right [n] | type <text> | key <name> | "
+                 "keydown|keyup <key>";
+    }
+    return result;
+}
+
 }  // namespace
+
+unsigned x11_button_number(const std::string& name) {
+    const std::string kind = lower_str(trim(name));
+    if (kind == "right") return 3;
+    if (kind == "middle") return 2;
+    return 1;
+}
+
+std::string x11_keysym_name(const std::string& key) { return keysym_name(key); }
 
 std::string LinuxOs::notify(const std::string& title, const std::string& text) const {
     return linux_notify(title, text);
@@ -1460,13 +1970,25 @@ std::string lower_str(std::string text) {
     return text;
 }
 
+// Strips one pair of matching surrounding single/double quotes (models often
+// pass window titles like "Blender File View" with quotes).
+std::string unquote_target(std::string text) {
+    text = trim(text);
+    if (text.size() >= 2 &&
+        ((text.front() == '"' && text.back() == '"') ||
+         (text.front() == '\'' && text.back() == '\''))) {
+        text = trim(text.substr(1, text.size() - 2));
+    }
+    return text;
+}
+
 // Finds a top-level X11 window by id ("0x...") or by title / WM_CLASS
 // substring (case-insensitive). Uses xwininfo -root -tree (works without
 // focus and for occluded windows; window capture itself reads the window's
 // pixmap). Prefers the largest matching viewable window.
 bool find_window(const std::string& target, WindowInfo& out) {
     if (getenv("DISPLAY") == nullptr) return false;
-    const std::string needle = lower_str(trim(target));
+    const std::string needle = lower_str(unquote_target(target));
     if (needle.empty()) return false;
     const std::string tree = capture("xwininfo -root -tree", 3, 256 * 1024);
     if (tree.empty()) return false;
@@ -1509,16 +2031,34 @@ bool find_window(const std::string& target, WindowInfo& out) {
                 }
             }
         }
-        // WM_CLASS is the second string in ("class" "instance"); read both.
+        // WM_CLASS is ("instance" "class"); keep the class name as the
+        // canonical app label (window titles vary per document/save state).
         std::string classes;
+        std::string app_class;
         if (paren != std::string::npos) {
             const std::size_t p2 = line.find(')', paren);
-            classes = lower_str(line.substr(paren, p2 == std::string::npos ? std::string::npos
-                                                                           : p2 - paren));
+            const std::string raw = line.substr(paren, p2 == std::string::npos
+                                                             ? std::string::npos
+                                                             : p2 - paren);
+            classes = lower_str(raw);
+            const std::size_t q1 = raw.find('"');
+            if (q1 != std::string::npos) {
+                const std::size_t q2 = raw.find('"', q1 + 1);
+                const std::size_t q3 = q2 == std::string::npos ? std::string::npos
+                                                               : raw.find('"', q2 + 1);
+                const std::size_t q4 = q3 == std::string::npos ? std::string::npos
+                                                               : raw.find('"', q3 + 1);
+                if (q3 != std::string::npos && q4 != std::string::npos) {
+                    app_class = raw.substr(q3 + 1, q4 - q3 - 1);
+                } else if (q2 != std::string::npos) {
+                    app_class = raw.substr(q1 + 1, q2 - q1 - 1);
+                }
+            }
         }
         // Mutter's window-frame wrapper carries the client title too; skip it
         // so the capture and coordinates refer to the application window.
         if (classes.find("mutter-x11-frames") != std::string::npos) continue;
+        win.wm_class = app_class;
         // Matching priority: exact window id, exact title, WM_CLASS match,
         // title substring. A window titled "钉钉 CLI - Chrome" must not beat
         // the app window titled exactly "钉钉".
@@ -2474,27 +3014,6 @@ PlaceRect place_on_monitor(const MonitorInfo& m, const std::string& zone, int wi
     return r;
 }
 
-// Reads _NET_FRAME_EXTENTS of a window: left, right, top, bottom. Missing
-// (CSD windows) means 0,0,0,0.
-struct FrameExtents {
-    int left = 0, right = 0, top = 0, bottom = 0;
-};
-
-FrameExtents frame_extents(const std::string& id) {
-    FrameExtents e;
-    const std::string out = capture("xprop -id " + shell_quote(id) + " _NET_FRAME_EXTENTS", 2, 2048);
-    const std::size_t eq = out.find('=');
-    if (eq == std::string::npos) return e;
-    int l = 0, r = 0, t = 0, b = 0;
-    if (std::sscanf(out.c_str() + eq + 1, " %d, %d, %d, %d", &l, &r, &t, &b) == 4) {
-        e.left = l;
-        e.right = r;
-        e.top = t;
-        e.bottom = b;
-    }
-    return e;
-}
-
 // Sends one _NET_MOVERESIZE_WINDOW request with StaticGravity (source 2).
 //   move:   x|y only (width/height untouched)
 //   resize: w|h only (position untouched)
@@ -2516,6 +3035,56 @@ bool move_resize_window(XTestApi& api, void* display, unsigned long wid, int x, 
     const long flags = (2L << 12) | 0x0f00L | 10;  // source=2, x|y|w|h, StaticGravity
     const long data[5] = {flags, x, y, w, h};
     return send_root_message(api, display, wid, "_NET_MOVERESIZE_WINDOW", data, 5);
+}
+
+// Background window move/resize: asks the EWMH window manager via
+// _NET_MOVERESIZE_WINDOW (no pointer, focus or stacking change). On a bare X
+// server without a window manager nobody answers the message, so after a
+// short wait we compare the geometry and fall back to XMoveWindow /
+// XResizeWindow directly on the client window.
+bool resolve_window(const std::string& target, WindowInfo& win, std::string& error);
+
+void move_window_geometry(XTestApi& api, void* display, const WindowInfo& before, int x, int y) {
+    const unsigned long wid = std::strtoul(before.id.c_str(), nullptr, 0);
+    (void)move_window_to(api, display, wid, x, y);
+    if (api.flush != nullptr) api.flush(display);
+    usleep(120000);
+    WindowInfo after;
+    std::string err;
+    if (resolve_window(before.id, after, err) && after.x == x && after.y == y) return;
+    if (api.move_window != nullptr) {
+        api.move_window(display, wid, x, y);
+        if (api.flush != nullptr) api.flush(display);
+        usleep(60000);
+    }
+}
+
+void resize_window_geometry(XTestApi& api, void* display, const WindowInfo& before, int x, int y,
+                            int w, int h) {
+    const unsigned long wid = std::strtoul(before.id.c_str(), nullptr, 0);
+    const bool moved = x != before.x || y != before.y;
+    if (moved) {
+        (void)move_resize_window(api, display, wid, x, y, w, h);
+    } else {
+        (void)resize_window_to(api, display, wid, w, h);
+    }
+    if (api.flush != nullptr) api.flush(display);
+    usleep(120000);
+    WindowInfo after;
+    std::string err;
+    if (resolve_window(before.id, after, err) && after.width == w && after.height == h &&
+        after.x == x && after.y == y) {
+        return;
+    }
+    if (api.move_window != nullptr && (after.x != x || after.y != y)) {
+        api.move_window(display, wid, x, y);
+    }
+    if (api.resize_window != nullptr) {
+        api.resize_window(display, wid, static_cast<unsigned int>(w),
+                          static_cast<unsigned int>(h));
+    }
+    if (api.flush != nullptr) api.flush(display);
+    usleep(60000);
 }
 
 // True when the window still exists on the X server.
@@ -2908,6 +3477,22 @@ std::string LinuxOs::window_control(const std::string& command) const {
             api.flush(display);
             usleep(100000);
         }
+        // Bare X (no EWMH window manager): verify the geometry and fall back
+        // to direct Xlib window calls so move/resize still work.
+        WindowInfo after;
+        std::string err;
+        const bool applied = resolve_window(win.id, after, err) &&
+                             after.x == target_x && after.y == target_y &&
+                             (!resize ||
+                              (after.width == target_w && after.height == target_h));
+        if (ok && !applied) {
+            if (resize) {
+                resize_window_geometry(api, display, win, target_x, target_y, target_w,
+                                       target_h);
+            } else {
+                move_window_geometry(api, display, win, target_x, target_y);
+            }
+        }
         if (!ok) {
             result = "cannot move " + format_window(win);
         } else if (move_by_monitor) {
@@ -2930,41 +3515,24 @@ std::string LinuxOs::window_control(const std::string& command) const {
             api.flush(display);
             usleep(100000);
         }
+        WindowInfo after;
+        std::string err;
+        const bool applied = resolve_window(win.id, after, err) &&
+                             after.width == numbers[0] && after.height == numbers[1];
+        if (ok && !applied) {
+            resize_window_geometry(api, display, win, win.x, win.y, numbers[0], numbers[1]);
+        }
         result = ok ? "resized " + format_window(win) + " to " + std::to_string(numbers[0]) + "x" +
                           std::to_string(numbers[1])
                     : "cannot resize " + format_window(win);
     } else if (action == "drag") {
-        // Interactive title-bar drag with the pointer: press the title bar
-        // (centered above the client area, using _NET_FRAME_EXTENTS for the
-        // decoration height), move by (dx, dy) in small steps, release. The
-        // window manager performs the move while the button is held.
-        const FrameExtents fe = frame_extents(win.id);
-        const int start_x = win.x + win.width / 2;
-        const int start_y = fe.top > 0 ? win.y - fe.top / 2 : win.y + 10;
-        if (api.motion == nullptr || api.button == nullptr) {
-            pop_x_errors(api, previous_handler);
-            return "XTest pointer unavailable for drag";
-        }
-        // Make sure the window is raised and focused first so the press lands
-        // on its title bar even if another window overlaps the point.
-        activate_window_by_id(win.id);
-        api.motion(display, -1, start_x, start_y, 0);
-        api.flush(display);
-        usleep(60000);
-        api.button(display, 1, 1, 0);
-        api.flush(display);
-        usleep(50000);
-        const int steps = 12;
-        for (int i = 1; i <= steps; ++i) {
-            const int x = start_x + static_cast<int>(std::lround(numbers[0] * (i / double(steps))));
-            const int y = start_y + static_cast<int>(std::lround(numbers[1] * (i / double(steps))));
-            api.motion(display, -1, x, y, 0);
-            api.flush(display);
-            usleep(12000);
-        }
-        api.button(display, 1, 0, 0);
-        api.flush(display);
-        usleep(120000);
+        // Background title-bar drag equivalent: move the window by (dx, dy)
+        // through the window manager's _NET_MOVERESIZE_WINDOW request (no
+        // pointer grab, no focus/stacking change); bare X falls back to
+        // XMoveWindow.
+        const int target_x = win.x + numbers[0];
+        const int target_y = win.y + numbers[1];
+        move_window_geometry(api, display, win, target_x, target_y);
         WindowInfo after;
         std::string err;
         if (resolve_window(target, after, err)) {
@@ -2975,54 +3543,32 @@ std::string LinuxOs::window_control(const std::string& command) const {
                      std::to_string(numbers[1]);
         }
     } else if (action == "resize-drag") {
-        // Interactive edge/corner resize with the pointer: press just outside
-        // the client edge (mutter starts a resize only within ~1px of the
-        // edge; top edge lies above the _NET_FRAME_EXTENTS top decoration),
-        // drag by (dx, dy), release.
+        // Background edge/corner resize equivalent: adjust geometry by
+        // (dx, dy) according to which edge is being dragged, without moving
+        // the real pointer or focus.
         const std::string edge = lower_str(trim(zone));
-        const FrameExtents fe = frame_extents(win.id);
-        int start_x = win.x + win.width / 2;
-        int start_y = win.y + win.height / 2;
-        bool left = false, right = false, top = false, bottom = false;
-        if (edge == "left") left = true;
-        else if (edge == "right") right = true;
-        else if (edge == "top") top = true;
-        else if (edge == "bottom") bottom = true;
-        else if (edge == "top-left") { left = top = true; }
-        else if (edge == "top-right") { right = top = true; }
-        else if (edge == "bottom-left") { left = bottom = true; }
-        else if (edge == "bottom-right") { right = bottom = true; }
+        int x = win.x;
+        int y = win.y;
+        int w = win.width;
+        int h = win.height;
+        if (edge == "left") { x += numbers[0]; w -= numbers[0]; }
+        else if (edge == "right") { w += numbers[0]; }
+        else if (edge == "top") { y += numbers[1]; h -= numbers[1]; }
+        else if (edge == "bottom") { h += numbers[1]; }
+        else if (edge == "top-left") { x += numbers[0]; w -= numbers[0]; y += numbers[1]; h -= numbers[1]; }
+        else if (edge == "top-right") { w += numbers[0]; y += numbers[1]; h -= numbers[1]; }
+        else if (edge == "bottom-left") { x += numbers[0]; w -= numbers[0]; h += numbers[1]; }
+        else if (edge == "bottom-right") { w += numbers[0]; h += numbers[1]; }
         else {
             pop_x_errors(api, previous_handler);
             return "resize-drag edge must be left|right|top|bottom|top-left|top-right|"
                    "bottom-left|bottom-right";
         }
-        if (left) start_x = win.x - 1;
-        else if (right) start_x = win.x + win.width + 1;
-        if (top) start_y = fe.top > 0 ? win.y - fe.top - 1 : win.y - 1;
-        else if (bottom) start_y = win.y + win.height + 1;
-        if (api.motion == nullptr || api.button == nullptr) {
+        if (w < 1 || h < 1) {
             pop_x_errors(api, previous_handler);
-            return "XTest pointer unavailable for resize-drag";
+            return "resize-drag would shrink the window below 1x1";
         }
-        activate_window_by_id(win.id);
-        api.motion(display, -1, start_x, start_y, 0);
-        api.flush(display);
-        usleep(60000);
-        api.button(display, 1, 1, 0);
-        api.flush(display);
-        usleep(50000);
-        const int steps = 12;
-        for (int i = 1; i <= steps; ++i) {
-            const int x = start_x + static_cast<int>(std::lround(numbers[0] * (i / double(steps))));
-            const int y = start_y + static_cast<int>(std::lround(numbers[1] * (i / double(steps))));
-            api.motion(display, -1, x, y, 0);
-            api.flush(display);
-            usleep(12000);
-        }
-        api.button(display, 1, 0, 0);
-        api.flush(display);
-        usleep(120000);
+        resize_window_geometry(api, display, win, x, y, w, h);
         WindowInfo after;
         std::string err;
         if (resolve_window(target, after, err)) {
@@ -3079,6 +3625,144 @@ int window_pid(const std::string& id) {
     return std::atoi(out.c_str() + eq + 1);
 }
 
+// Captures a window through XComposite: redirect it to an offscreen pixmap,
+// ask it to repaint (synthetic Expose), read the pixmap with XGetImage and
+// convert to JPEG. Unlike x11grab this sees the window's own content even when
+// another window covers it. Writes a PPM then lets ffmpeg scale/encode.
+bool capture_window_composite(const WindowInfo& win, double scale, const std::string& jpg_path,
+                              int& out_width, int& out_height) {
+    XTestApi& api = xtest_api();
+    (void)api.load();
+    if (api.open_display == nullptr || api.send_event == nullptr || api.get_image == nullptr ||
+        api.free_pixmap == nullptr || api.destroy_image == nullptr || api.flush == nullptr ||
+        api.close_display == nullptr || api.sync == nullptr) {
+        return false;
+    }
+    XCompositeApi& comp = xcomposite_api();
+    if (!comp.load()) return false;
+    void* display = api.open_display(getenv("DISPLAY"));
+    if (display == nullptr) return false;
+    const unsigned long wid = std::strtoul(win.id.c_str(), nullptr, 0);
+    void* previous_handler = push_ignore_x_errors(api);
+    comp.redirect_window(display, wid, 0);
+    api.sync(display, 0);
+    usleep(50000);
+    // Ask the app to repaint its whole window (honored even when obscured).
+    // XSendEvent expects an XEvent-sized buffer (192 bytes); zero it and
+    // fill only the Expose fields.
+    unsigned char expose_buffer[192] = {};
+    XExposeEventLayout* expose = reinterpret_cast<XExposeEventLayout*>(expose_buffer);
+    expose->type = 12;  // Expose
+    expose->display = display;
+    expose->window = wid;
+    expose->x = 0;
+    expose->y = 0;
+    expose->width = win.width;
+    expose->height = win.height;
+    expose->count = 0;
+    (void)api.send_event(display, wid, 0, 32768 /* ExposureMask */, expose_buffer);
+    api.flush(display);
+
+    const int raw_w = win.width;
+    const int raw_h = win.height;
+    bool ok = false;
+    std::vector<unsigned char> rgb;
+    // Give the app a moment to paint; retry the pixmap fetch until it has
+    // non-black content (or we run out of attempts).
+    for (int attempt = 0; attempt < 12 && !ok; ++attempt) {
+        usleep(attempt == 0 ? 120000 : 80000);
+        const unsigned long pixmap = comp.name_window_pixmap(display, wid);
+        if (pixmap == 0) continue;
+        const unsigned long all_planes = ~0UL;
+        void* image = api.get_image(display, pixmap, 0, 0,
+                                    static_cast<unsigned int>(raw_w),
+                                    static_cast<unsigned int>(raw_h), all_planes, 2 /* ZPixmap */);
+        if (image == nullptr) {
+            (void)api.free_pixmap(display, pixmap);
+            continue;
+        }
+        const XImageLayout* im = reinterpret_cast<const XImageLayout*>(image);
+        const unsigned char* data = reinterpret_cast<const unsigned char*>(im->data);
+        const int bpp = im->bits_per_pixel / 8;
+        bool nonblack = false;
+        if (data != nullptr && bpp >= 3 && im->bytes_per_line > 0) {
+            const unsigned long rmask = im->red_mask;
+            const unsigned long gmask = im->green_mask;
+            const unsigned long bmask = im->blue_mask;
+            // A named window pixmap has no visual of its own, so XGetImage
+            // reports zero channel masks; X11 TrueColor visuals on Linux use
+            // 32-bit BGRX (blue in the low byte). Fall back to that layout.
+            const bool default_bgrx = (rmask | gmask | bmask) == 0 && bpp == 4;
+            const unsigned long use_rmask = default_bgrx ? 0x00ff0000UL : rmask;
+            const unsigned long use_gmask = default_bgrx ? 0x0000ff00UL : gmask;
+            const unsigned long use_bmask = default_bgrx ? 0x000000ffUL : bmask;
+            auto shift_of = [](unsigned long mask) {
+                int shift = 0;
+                while (mask != 0 && (mask & 1UL) == 0) {
+                    mask >>= 1;
+                    ++shift;
+                }
+                return shift;
+            };
+            const int rshift = shift_of(use_rmask), gshift = shift_of(use_gmask),
+                      bshift = shift_of(use_bmask);
+            rgb.resize(static_cast<std::size_t>(raw_w) * static_cast<std::size_t>(raw_h) * 3);
+            for (int y = 0; y < raw_h; ++y) {
+                const unsigned char* row = data + static_cast<std::size_t>(y) * im->bytes_per_line;
+                for (int x = 0; x < raw_w; ++x) {
+                    unsigned long px = 0;
+                    for (int k = 0; k < bpp; ++k) {
+                        const unsigned char byte = row[x * bpp + k];
+                        if (im->byte_order == 0 /* LSBFirst */) {
+                            px |= static_cast<unsigned long>(byte) << (8 * k);
+                        } else {
+                            px = (px << 8) | byte;
+                        }
+                    }
+                    const unsigned char r = static_cast<unsigned char>((px & use_rmask) >> rshift);
+                    const unsigned char g = static_cast<unsigned char>((px & use_gmask) >> gshift);
+                    const unsigned char b = static_cast<unsigned char>((px & use_bmask) >> bshift);
+                    const std::size_t at = (static_cast<std::size_t>(y) * raw_w + x) * 3;
+                    rgb[at] = r;
+                    rgb[at + 1] = g;
+                    rgb[at + 2] = b;
+                    if ((r | g | b) != 0) nonblack = true;
+                }
+            }
+        }
+        (void)api.destroy_image(image);
+        (void)api.free_pixmap(display, pixmap);
+        if (nonblack) ok = true;
+    }
+    comp.unredirect_window(display, wid, 0);
+    api.sync(display, 0);
+    api.close_display(display);
+    pop_x_errors(api, previous_handler);
+    if (!ok || rgb.empty()) return false;
+    const std::string ppm_path = jpg_path + ".ppm";
+    {
+        std::ofstream out(ppm_path, std::ios::binary);
+        if (!out) return false;
+        out << "P6\n" << raw_w << " " << raw_h << "\n255\n";
+        out.write(reinterpret_cast<const char*>(rgb.data()),
+                  static_cast<std::streamsize>(rgb.size()));
+    }
+    int scaled_width = static_cast<int>(raw_w * scale);
+    if ((scaled_width & 1) != 0) ++scaled_width;
+    const std::string command =
+        "timeout 8 ffmpeg -hide_banner -loglevel error -i " + shell_quote(ppm_path) +
+        " -vf 'scale=" + std::to_string(scaled_width) + ":-2' -q:v 5 -y " + shell_quote(jpg_path);
+    (void)capture(command, 10, 4 * 1024);
+    std::remove(ppm_path.c_str());
+    const std::string bytes = read_binary(jpg_path);
+    if (bytes.empty()) return false;
+    int width = 0, height = 0;
+    if (!jpeg_size(bytes, width, height)) return false;
+    out_width = width;
+    out_height = height;
+    return true;
+}
+
 bool capture_window_screen(const std::string& target, bool native, ScreenShot& out) {
     out = ScreenShot{};
     if (getenv("DISPLAY") == nullptr) {
@@ -3101,25 +3785,36 @@ bool capture_window_screen(const std::string& target, bool native, ScreenShot& o
     const double scale = native ? 1.0
                                 : std::min(1.0, static_cast<double>(kMaxEdge) /
                                                     std::max(1, std::max(win.width, win.height)));
-    int scaled_width = static_cast<int>(win.width * scale);
-    if ((scaled_width & 1) != 0) ++scaled_width;
     const std::string path = "/tmp/wanyi_host_win_" + std::to_string(getpid()) + "_" +
                              std::to_string(win_counter()) + ".jpg";
-    const std::string command =
-        "timeout 8 ffmpeg -hide_banner -loglevel error -f x11grab -window_id " +
-        shell_quote(win.id) + " -framerate 1 -i " + shell_quote(getenv("DISPLAY")) +
-        " -frames:v 1 -vf 'scale=" + std::to_string(scaled_width) + ":-2' -q:v 5 -y " +
-        shell_quote(path);
-    (void)capture(command, 10, 4 * 1024);
+    // Prefer XComposite (unoccluded, unobstructed content); fall back to
+    // ffmpeg x11grab when libXcomposite is unavailable or the window does not
+    // paint into a redirected pixmap (e.g. GL-only/override-redirect windows).
+    int width = 0, height = 0;
+    bool captured = capture_window_composite(win, scale, path, width, height);
+    if (!captured) {
+        int scaled_width = static_cast<int>(win.width * scale);
+        if ((scaled_width & 1) != 0) ++scaled_width;
+        const std::string command =
+            "timeout 8 ffmpeg -hide_banner -loglevel error -f x11grab -window_id " +
+            shell_quote(win.id) + " -framerate 1 -i " + shell_quote(getenv("DISPLAY")) +
+            " -frames:v 1 -vf 'scale=" + std::to_string(scaled_width) + ":-2' -q:v 5 -y " +
+            shell_quote(path);
+        (void)capture(command, 10, 4 * 1024);
+        const std::string bytes = read_binary(path);
+        if (bytes.empty()) {
+            out.error = "window capture produced no image for '" + win.title + "'";
+            return false;
+        }
+        if (!jpeg_size(bytes, width, height)) {
+            std::remove(path.c_str());
+            out.error = "window capture has no JPEG dimensions";
+            return false;
+        }
+    }
     const std::string bytes = read_binary(path);
     if (bytes.empty()) {
         out.error = "window capture produced no image for '" + win.title + "'";
-        return false;
-    }
-    int width = 0, height = 0;
-    if (!jpeg_size(bytes, width, height)) {
-        std::remove(path.c_str());
-        out.error = "window capture has no JPEG dimensions";
         return false;
     }
     base64_string(bytes, out.base64, 4 * 1024 * 1024);
@@ -3130,6 +3825,7 @@ bool capture_window_screen(const std::string& target, bool native, ScreenShot& o
     out.origin_x = win.x;
     out.origin_y = win.y;
     out.window = win.title.empty() ? win.id : win.title;
+    out.app = win.wm_class;
     out.window_id = win.id;
     out.pid = window_pid(win.id);
     out.image_path = path;
@@ -3449,14 +4145,16 @@ std::string LinuxOs::desktop_input(const std::string& command) const {
     } else if (action == "click") {
         double x = 0, y = 0;
         std::string button = "left";
-        if (!(is >> x >> y)) result = "usage: click x y [left|right|double]";
+        if (!(is >> x >> y)) result = "usage: click x y [left|right|middle|double]";
         else {
             is >> button;
             api.motion(display, -1, static_cast<int>(x), static_cast<int>(y), 0);
             api.flush(display);
             usleep(30000);
-            const unsigned btn = button == "right" ? 3 : 2;
-            const int clicks = button == "double" ? 2 : 1;
+            // X11 pointer buttons: 1 left, 2 middle, 3 right.
+            const std::string kind = lower_str(button);
+            const unsigned btn = x11_button_number(kind);
+            const int clicks = kind == "double" ? 2 : 1;
             for (int i = 0; i < clicks; ++i) {
                 api.button(display, btn, 1, 0);
                 api.button(display, btn, 0, 0);
@@ -3573,28 +4271,66 @@ std::string LinuxOs::desktop_input(const std::string& command) const {
                 }
             } else {
                 std::vector<unsigned int> codes;
+                std::string unknown;
                 for (const std::string& p : parts) {
                     const std::string key_name = keysym_name(p);
                     const unsigned long sym = api.string_to_keysym(key_name.c_str());
                     const unsigned long code =
                         sym != 0 ? api.keysym_to_keycode(display, sym) : 0;
                     if (code != 0) codes.push_back(static_cast<unsigned int>(code));
+                    else if (unknown.empty()) unknown = p;
                 }
-                for (unsigned int code : codes) {
-                    api.key(display, code, 1, 0);
-                    api.flush(display);
-                }
-                for (auto it = codes.rbegin(); it != codes.rend(); ++it) {
-                    api.key(display, *it, 0, 0);
-                    api.flush(display);
+                if (!unknown.empty() || codes.empty()) {
+                    result = "unknown key '" + name + "'";
+                } else {
+                    for (unsigned int code : codes) {
+                        api.key(display, code, 1, 0);
+                        api.flush(display);
+                    }
+                    for (auto it = codes.rbegin(); it != codes.rend(); ++it) {
+                        api.key(display, *it, 0, 0);
+                        api.flush(display);
+                    }
                 }
             }
         }
     } else {
-        result = "usage: move x y | click x y [left|right|double] | drag x1 y1 x2 y2 | "
+        result = "usage: move x y | click x y [left|right|middle|double] | drag x1 y1 x2 y2 | "
                  "scroll [x y] up|down|left|right [n] | type <text> | key <name> | "
                  "keydown|keyup <key>";
     }
+    api.close_display(display);
+    return result;
+}
+
+std::string LinuxOs::desktop_input_window(const std::string& target,
+                                          const std::string& command) const {
+    XTestApi& api = xtest_api();
+    if (!api.load() || api.open_display == nullptr || api.send_event == nullptr ||
+        api.string_to_keysym == nullptr || api.keysym_to_keycode == nullptr) {
+        return "background input unavailable (libX11 missing)";
+    }
+    const char* display_env = getenv("DISPLAY");
+    if (display_env == nullptr) return "no DISPLAY for background input";
+    WindowInfo win;
+    if (!find_window(target, win)) return "no window matching '" + target + "'";
+    if (!win.viewable) {
+        return "window '" + win.title + "' (" + win.id + ") is not viewable (minimized?)";
+    }
+    void* display = api.open_display(display_env);
+    if (display == nullptr) return "cannot open X display";
+    const unsigned long wid = std::strtoul(win.id.c_str(), nullptr, 0);
+    const unsigned long root =
+        api.default_root_window != nullptr ? api.default_root_window(display) : 0;
+    WindowInput in{api};
+    in.display = display;
+    in.root = root;
+    in.win = wid;
+    in.win_x = win.x;
+    in.win_y = win.y;
+    const std::string result =
+        window_desktop_action(in, command, [this]() { return get_clipboard(); },
+                              [this](const std::string& value) { return set_clipboard(value); });
     api.close_display(display);
     return result;
 }

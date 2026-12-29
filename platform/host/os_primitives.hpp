@@ -68,6 +68,7 @@ struct ScreenShot {
     int origin_x = 0;
     int origin_y = 0;
     std::string window;      // captured window title or id; empty for full screen
+    std::string app;         // app name (WM_CLASS class, e.g. "Blender") when known
     std::string window_id;   // X11 window id for a window capture, if known
     int pid = 0;             // owning process id for a window capture, if known
     std::string image_path;  // JPEG file of this capture (for UI inspection/OCR)
@@ -188,7 +189,7 @@ public:
     // workspace is fine). A window capture maps image pixels back into the
     // window's screen rectangle (origin_x/origin_y) and reports the window
     // title in `out.window`. desktop_input applies a mouse/keyboard action:
-    //   move x y | click x y [left|right|double] | type <text>
+    //   move x y | click x y [left|right|middle|double] | type <text>
     //   key <name> | scroll up|down [n] | drag x1 y1 x2 y2
     // Coordinates are in the last screenshot's pixel space (the executor maps
     // them to screen pixels, including the window origin). Defaults report
@@ -215,6 +216,19 @@ public:
     virtual std::string desktop_input(const std::string& command) const {
         (void)command;
         return "desktop control unsupported on this platform";
+    }
+    // Background/window-targeted desktop input: same action grammar as
+    // desktop_input (move/click/drag/scroll/type/key/keydown/keyup), but
+    // delivered straight to `target` (a window matched like screenshot:
+    // title substring, WM_CLASS or id) without moving the real pointer or
+    // changing keyboard focus/stacking. Coordinates are screen pixels as
+    // mapped by the executor; a platform translates them into the window's
+    // own coordinate space. Defaults report unsupported.
+    virtual std::string desktop_input_window(const std::string& target,
+                                             const std::string& command) const {
+        (void)target;
+        (void)command;
+        return "background window input unsupported on this platform";
     }
     // Semantic UI action on an element from the last inspect_ui (see
     // UiActionResult): the platform tries the element's accessibility action
@@ -327,6 +341,15 @@ public:
     }
 };
 
+// X11 pointer button number for a desktop_control click button name:
+// "left" -> 1, "middle" -> 2, "right" -> 3 (unknown names fall back to 1).
+unsigned x11_button_number(const std::string& name);
+
+// X keysym name for a desktop_control key name: single characters stay
+// literal, aliases map (enter -> Return, esc -> Escape, ctrl -> Control_L...)
+// and function keys normalize to F1..F24 ("f3" -> "F3").
+std::string x11_keysym_name(const std::string& key);
+
 // Linux desktop implementation (X11/Wayland tools probed at call time).
 class LinuxOs final : public IOsPrimitives {
 public:
@@ -350,6 +373,8 @@ public:
     std::string window_control(const std::string& command) const override;
     bool capture_camera(CameraFrame& out) const override;
     std::string desktop_input(const std::string& command) const override;
+    std::string desktop_input_window(const std::string& target,
+                                     const std::string& command) const override;
     LocationReading location_reading() const override;
 
 private:

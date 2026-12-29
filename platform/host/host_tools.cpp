@@ -486,7 +486,12 @@ std::string HostToolExecutor::run_ui_inspect(const std::string& args) {
     // `ui_pending_child_`; tab-like clicks stay siblings (replace the last
     // path segment when the current level itself is a tab), and the level is
     // refreshed whenever its labels changed (tab switch refreshes child UI).
-    const std::string app = snapshot.shot.window.empty() ? target : snapshot.shot.window;
+    // Prefer the canonical app label (WM_CLASS) over the window title so the
+    // tree does not split when titles change with the open document or its
+    // save state; fall back to the title, then the inspect target.
+    const std::string app = !snapshot.shot.app.empty()
+                                ? snapshot.shot.app
+                                : (snapshot.shot.window.empty() ? target : snapshot.shot.window);
     if (!app.empty()) {
         if (ui_app_ != app) {
             ui_app_ = app;
@@ -719,8 +724,12 @@ std::string HostToolExecutor::app_dir() const {
 void HostToolExecutor::learn_after_ui_action(const UiElement& clicked, bool navigation) {
     (void)navigation;
     if (last_ui_.shot.width <= 0 || last_ui_.elements.empty()) return;
-    const std::string app =
-        !ui_app_.empty() ? ui_app_ : (last_ui_.shot.window.empty() ? std::string() : last_ui_.shot.window);
+    const std::string app = !ui_app_.empty()
+                                ? ui_app_
+                                : (!last_ui_.shot.app.empty()
+                                       ? last_ui_.shot.app
+                                       : (last_ui_.shot.window.empty() ? std::string()
+                                                                       : last_ui_.shot.window));
     if (app.empty()) return;
     const std::string dir = app_dir();
     AppNote note;
@@ -796,9 +805,10 @@ std::string HostToolExecutor::run_desktop_control(const std::string& args) const
     if (os_ == nullptr) return "desktop control unavailable on this platform";
     std::string command = trim(args);
     if (command.empty()) {
-        return "usage: desktop_control move x y | click x y [right|double] | drag x1 y1 x2 y2 | "
+        return "usage: desktop_control [window <target>;] move x y | "
+               "click x y [left|right|middle|double] | drag x1 y1 x2 y2 | "
                "scroll [x y] up|down|left|right [n] | type <text> | key <name> | "
-               "keydown|keyup <key>";
+               "keydown|keyup <key>; separate several actions with ';'";
     }
     const auto scale_numbers = [this](std::string& text, std::size_t count) {
         if (!last_shot_.ok()) return;
@@ -826,24 +836,96 @@ std::string HostToolExecutor::run_desktop_control(const std::string& args) const
         text = action;
         for (const std::string& t : tokens) text += " " + t;
     };
+    // Active background window target: when set by a `window <target>`
+    // directive, actions go to that window via desktop_input_window (no
+    // pointer/focus takeover) instead of the global XTest input.
+    std::string window_target;
     // Map image coordinates (from the last screenshot) to screen pixels.
-    if (command.rfind("move ", 0) == 0 || command.rfind("click ", 0) == 0) {
-        scale_numbers(command, 2);
-    } else if (command.rfind("drag ", 0) == 0) {
-        scale_numbers(command, 4);
-    } else if (command.rfind("scroll ", 0) == 0) {
-        // scroll [x y] direction [n]: only x,y are coordinates; the direction
-        // and the repeat count are words/plain numbers and stay untouched.
-        std::istringstream is(command);
-        std::string action, first;
-        is >> action >> first;
-        char* end = nullptr;
-        (void)std::strtod(first.c_str(), &end);
-        if (!first.empty() && end != first.c_str() && *end == '\0' && last_shot_.ok()) {
-            scale_numbers(command, 2);
+    const auto dispatch = [&](std::string segment) -> std::string {
+        if (segment.rfind("move ", 0) == 0 || segment.rfind("click ", 0) == 0) {
+            scale_numbers(segment, 2);
+        } else if (segment.rfind("drag ", 0) == 0) {
+            scale_numbers(segment, 4);
+        } else if (segment.rfind("scroll ", 0) == 0) {
+            // scroll [x y] direction [n]: only x,y are coordinates; the direction
+            // and the repeat count are words/plain numbers and stay untouched.
+            std::istringstream is(segment);
+            std::string action, first;
+            is >> action >> first;
+            char* end = nullptr;
+            (void)std::strtod(first.c_str(), &end);
+            if (!first.empty() && end != first.c_str() && *end == '\0' && last_shot_.ok()) {
+                scale_numbers(segment, 2);
+            }
         }
+        if (!window_target.empty()) return os_->desktop_input_window(window_target, segment);
+        return os_->desktop_input(segment);
+    };
+    // One call can carry several actions separated by ';' (e.g. a keyboard
+    // sequence for a modal editor: "key F3; type add cube; key Return"), so a
+    // multi-step UI workflow fits the turn's bounded tool steps. A ';' inside
+    // `type <text>` stays literal unless the next word is an action keyword.
+    static const char* const kActions[] = {"move", "click",       "drag", "scroll", "type",
+                                           "key",  "keydown",     "keyup", "window"};
+    const auto starts_action = [&](const std::string& text) {
+        std::istringstream is(text);
+        std::string word;
+        is >> word;
+        for (const char* action : kActions) {
+            if (word == action) return true;
+        }
+        return false;
+    };
+    std::vector<std::string> segments;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= command.size(); ++i) {
+        const bool at_end = i == command.size();
+        if (!at_end && command[i] != ';') continue;
+        const std::string piece = trim(command.substr(start, i - start));
+        if (at_end) {
+            if (!piece.empty()) segments.push_back(piece);
+            break;
+        }
+        const std::string next = trim(command.substr(i + 1));
+        // A ';' inside `type <text>` stays literal when the next word is not
+        // an action keyword.
+        if (piece.rfind("type ", 0) == 0 && !starts_action(next)) continue;
+        if (!piece.empty()) segments.push_back(piece);
+        start = i + 1;
     }
-    return os_->desktop_input(command);
+    if (segments.empty()) return "usage: desktop_control <action>; separate several with ';'";
+    // A `window <target>` segment switches to background input for that
+    // window (same target matching as screenshot: title, WM_CLASS, window id).
+    // It can appear anywhere in the chain; `window;` with no name restores
+    // global input.
+    std::size_t action_count = 0;
+    std::string last_result = "done";
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        std::istringstream word_is(segments[i]);
+        std::string word;
+        word_is >> word;
+        if (word == "window") {
+            std::string target = trim(segments[i].substr(6));
+            if (target.size() >= 2 && target.front() == '"' && target.back() == '"') {
+                target = trim(target.substr(1, target.size() - 2));
+            }
+            window_target = target;
+            continue;
+        }
+        const std::string result = dispatch(segments[i]);
+        ++action_count;
+        if (result != "done") {
+            if (segments.size() == 1) return result;
+            return "action " + std::to_string(action_count) + " ('" + segments[i] +
+                   "') failed: " + result;
+        }
+        last_result = result;
+    }
+    if (action_count == 0) {
+        return "usage: desktop_control window <target>; <action>...";
+    }
+    if (action_count == 1) return last_result;
+    return "done (" + std::to_string(action_count) + " actions)";
 }
 
 std::string HostToolExecutor::run_os_lookup(const std::string& args) const {

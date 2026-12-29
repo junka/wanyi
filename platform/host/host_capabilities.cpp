@@ -76,8 +76,8 @@ constexpr Capability kHost[] = {
      "Find an installed app by name and open it; focuses its window if already running.",
      "App name or keyword (e.g. 钉钉, chrome, terminal)", "the app window is open or focused", nullptr},
     {kWindowControlTool, B::act, E::local, false, false,
-     "Manage windows: list, monitors, close, minimize, maximize, restore, move, resize, drag, "
-     "resize-drag, focus.",
+     "Manage windows in the background: list, monitors, close, minimize, maximize, restore, "
+     "move, resize, drag, resize-drag, focus.",
      "list|monitors|close|min|max|restore|move|resize|drag|focus",
      "the window state changed as requested", nullptr},
     {kSystemActionTool, B::confirm, E::local, false, false,
@@ -102,8 +102,9 @@ constexpr Capability kHost[] = {
      "Look through the camera (webcam); the image is attached to your next message.",
      "Unused; pass an empty string.", "the camera image is attached and described", nullptr},
     {kDesktopControlTool, B::confirm, E::local, false, false,
-     "Control the desktop pointer and keyboard using screenshot coordinates.",
-     "move|click|drag|scroll|type|key|keydown|keyup <args>",
+     "Control pointer/keyboard from screenshot coords; ';' chains; 'window <t>;' "
+     "drives a window in background.",
+     "window <t>; move|click|drag|scroll|type|key|keydown|keyup",
      "the desktop input was applied", nullptr},
     {kSensorAlertTool, B::act, E::local, true, false, "Raise a sensor alert on the device.",
      "The sensor reading.", "the alert is shown", nullptr},

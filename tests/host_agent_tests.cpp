@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -664,6 +665,20 @@ bool test_os_primitives() {
                 "LinuxOs::contacts_lookup reads local vCard files") && ok;
     ok = expect(os.location().find("timezone:") != std::string::npos,
                 "LinuxOs::location reports the timezone") && ok;
+    // Key names and X11 button numbers: function keys normalize to F1..F24,
+    // aliases map, and clicks use X11 buttons 1/2/3 for left/middle/right.
+    ok = expect(x11_keysym_name("f3") == "F3" && x11_keysym_name("F12") == "F12" &&
+                    x11_keysym_name("f24") == "F24" && x11_keysym_name("f0") == "f0" &&
+                    x11_keysym_name("f25") == "f25" &&
+                    x11_keysym_name("enter") == "Return" &&
+                    x11_keysym_name("esc") == "Escape" &&
+                    x11_keysym_name("ctrl") == "Control_L" &&
+                    x11_keysym_name("a") == "a",
+                "key names map function keys and aliases to X keysyms") && ok;
+    ok = expect(x11_button_number("left") == 1 && x11_button_number("middle") == 2 &&
+                    x11_button_number("right") == 3 && x11_button_number("double") == 1 &&
+                    x11_button_number("unknown") == 1,
+                "X11 button numbers match left/middle/right") && ok;
     // Location reading: geolocation via the wifi SSID cache (no network when
     // cached), falling back to the network label.
     {
@@ -1109,8 +1124,114 @@ bool test_os_primitives() {
                 "keydown and keyup dispatch to the OS backend") && ok;
     const std::string region_usage = run_tool(region_tools, kDesktopControlTool, "");
     ok = expect(region_usage.find("keydown|keyup") != std::string::npos &&
-                    region_usage.find("scroll [x y]") != std::string::npos,
-                "desktop_control usage names scroll coordinates and keydown/keyup") && ok;
+                    region_usage.find("scroll [x y]") != std::string::npos &&
+                    region_usage.find("middle") != std::string::npos &&
+                    region_usage.find(";") != std::string::npos,
+                "desktop_control usage names scroll coordinates, keydown/keyup, middle click and ';'") && ok;
+    // Several actions in one call, separated by ';' (a keyboard sequence for
+    // a modal editor fits one tool step). Coordinates scale; a ';' inside
+    // typed text stays literal unless an action keyword follows.
+    ok = expect(run_tool(region_tools, kDesktopControlTool,
+                         "move 10 20; click 100 50; key f3; type add cube; key Return") ==
+                    "done (5 actions)" &&
+                    region_os.last_call == "input key Return",
+                "desktop_control runs a ';'-separated sequence of actions in one call") && ok;
+    // Verify each segment reached the OS backend with scaled coordinates.
+    {
+        struct SeqOs final : FakeOs {
+            mutable std::vector<std::string> calls;
+            bool capture_screen(const std::string&, ScreenShot& out) const override {
+                out = ScreenShot{};
+                out.width = 640; out.height = 480;
+                out.screen_width = 1280; out.screen_height = 960;
+                out.origin_x = 40; out.origin_y = 80;
+                out.base64 = "RRRR";
+                return true;
+            }
+            std::string desktop_input(const std::string& command) const override {
+                calls.push_back(command);
+                return command == "key bogus" ? "unknown key 'bogus'" : "done";
+            }
+        } seq_os;
+        HostToolExecutor seq_tools(root.string());
+        seq_tools.set_os(&seq_os);
+        ok = expect(run_tool(seq_tools, kScreenshotTool, "region 0 0 640 480") !=
+                        "<submit failed>",
+                    "region capture for sequence test") && ok;
+        ok = expect(run_tool(seq_tools, kDesktopControlTool,
+                             "move 10 20; type say; hi; click 100 50") == "done (3 actions)" &&
+                        seq_os.calls.size() == 3 && seq_os.calls[0] == "move 60 120" &&
+                        seq_os.calls[1] == "type say; hi" && seq_os.calls[2] == "click 240 180",
+                    "each ';' segment is dispatched with scaled coordinates") && ok;
+        seq_os.calls.clear();
+        const std::string partial =
+            run_tool(seq_tools, kDesktopControlTool, "key a; key bogus; key b");
+        ok = expect(partial.find("action 2") != std::string::npos &&
+                        partial.find("unknown key 'bogus'") != std::string::npos &&
+                        seq_os.calls.size() == 2,
+                    "a failing segment stops the sequence and names its position") && ok;
+    }
+    // Background (window-targeted) input: `window <target>;` routes the
+    // following actions to desktop_input_window for that window (coordinates
+    // still mapped to screen space) without using global desktop_input; a
+    // later `window <other>;` switches targets and `window;` restores global
+    // input.
+    {
+        struct WindowOs final : FakeOs {
+            mutable std::vector<std::string> calls;
+            bool capture_screen(const std::string&, ScreenShot& out) const override {
+                out = ScreenShot{};
+                out.width = 640; out.height = 480;
+                out.screen_width = 1280; out.screen_height = 960;
+                out.origin_x = 40; out.origin_y = 80;
+                out.base64 = "RRRR";
+                return true;
+            }
+            std::string desktop_input(const std::string& command) const override {
+                calls.push_back("global:" + command);
+                return "done";
+            }
+            std::string desktop_input_window(const std::string& target,
+                                             const std::string& command) const override {
+                calls.push_back("window[" + target + "]:" + command);
+                if (target == "missing") return "no window matching 'missing'";
+                return "done";
+            }
+        } window_os;
+        HostToolExecutor window_tools(root.string());
+        window_tools.set_os(&window_os);
+        ok = expect(run_tool(window_tools, kScreenshotTool, "region 0 0 640 480") !=
+                        "<submit failed>",
+                    "region capture for window-input test") && ok;
+        const std::string bg =
+            run_tool(window_tools, kDesktopControlTool,
+                     "window Blender; click 100 50; key F3; type add cube; key Return");
+        ok = expect(bg == "done (4 actions)" && window_os.calls.size() == 4 &&
+                        window_os.calls[0] == "window[Blender]:click 240 180" &&
+                        window_os.calls[1] == "window[Blender]:key F3" &&
+                        window_os.calls[2] == "window[Blender]:type add cube" &&
+                        window_os.calls[3] == "window[Blender]:key Return",
+                    "a window prefix routes actions to desktop_input_window with mapped coordinates") &&
+             ok;
+        window_os.calls.clear();
+        const std::string mixed =
+            run_tool(window_tools, kDesktopControlTool,
+                     "window \"Blender File View\"; key Return; window; key Escape");
+        ok = expect(mixed == "done (2 actions)" && window_os.calls.size() == 2 &&
+                        window_os.calls[0] == "window[Blender File View]:key Return" &&
+                        window_os.calls[1] == "global:key Escape",
+                    "quoted window targets work and 'window;' restores global input") && ok;
+        window_os.calls.clear();
+        const std::string bg_fail =
+            run_tool(window_tools, kDesktopControlTool, "window missing; key a; key b");
+        ok = expect(bg_fail.find("action 1") != std::string::npos &&
+                        bg_fail.find("no window matching") != std::string::npos &&
+                        window_os.calls.size() == 1,
+                    "a background-input failure names the action and stops the chain") && ok;
+        const std::string bg_usage = run_tool(window_tools, kDesktopControlTool, "");
+        ok = expect(bg_usage.find("window") != std::string::npos,
+                    "desktop_control usage mentions the window prefix") && ok;
+    }
     // UI inspection: elements come with kinds, flags, labels and image-space
     // coordinates; the capture is kept for the image block and coordinate
     // mapping just like screenshot.
@@ -1447,7 +1568,11 @@ bool test_app_knowledge() {
             out.source = "accessibility";
             out.shot.width = 1280; out.shot.height = 640;
             out.shot.screen_width = 1280; out.shot.screen_height = 640;
-            out.shot.window = "演示应用"; out.shot.base64 = "AAAA";
+            // Title changes per inspection (like a document/unsaved marker);
+            // the canonical app label keeps the same knowledge file.
+            out.shot.app = "演示应用";
+            out.shot.window = (++inspects % 2 == 0) ? "演示应用 - 草稿A" : "演示应用 - 草稿B";
+            out.shot.base64 = "AAAA";
             UiElement tab;
             tab.kind = "button"; tab.role = "page tab"; tab.label = "未读";
             tab.x = 200; tab.y = 10; tab.width = 80; tab.height = 30;
@@ -1455,7 +1580,7 @@ bool test_app_knowledge() {
             msg.kind = "button"; msg.role = "menu item"; msg.label = "消息";
             msg.x = 10; msg.y = 90; msg.width = 180; msg.height = 36;
             out.elements = {msg, tab};
-            if (++inspects > 1) {
+            if (inspects > 1) {
                 UiElement item;
                 item.kind = "readable"; item.role = "static"; item.label = "新消息1";
                 item.x = 40; item.y = 150; item.width = 100; item.height = 20;
@@ -1500,6 +1625,41 @@ bool test_app_knowledge() {
     return ok;
 }
 
+// The checked-in Blender skill must load through the normal skill catalog
+// (SKILL.md frontmatter + notes + script + bundled pre-learned UI knowledge),
+// so `skill blender` works in the host agent without extra setup.
+bool test_blender_skill() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(AGENT_SOURCE_DIR) / "skills";
+    SkillCatalog catalog;
+    const std::size_t loaded = catalog.load(dir.string());
+    const Skill* skill = catalog.find("blender");
+    bool ok = expect(loaded >= 1 && skill != nullptr &&
+                         skill->description.find("Blender") != std::string::npos &&
+                         skill->when.find("Blender") != std::string::npos &&
+                         skill->body.find("F3") != std::string::npos &&
+                         skill->body.find("ctrl+j") != std::string::npos &&
+                         skill->scripts.size() == 1 && skill->scripts[0] == "install.sh",
+                     "the workspace ships a loadable Blender skill");
+    ok = expect(catalog.index_prompt().find("blender") != std::string::npos,
+                "the skill index advertises the Blender skill") && ok;
+    std::error_code ec;
+    const fs::path notes = (dir / "blender" / "reference" / "blender_notes.md");
+    const fs::path yaml = (dir / "blender" / "reference" / "blender_ui_knowledge.yaml");
+    ok = expect(fs::exists(notes, ec) && fs::exists(yaml, ec) &&
+                    fs::file_size(yaml, ec) > 10000,
+                "the Blender skill bundles reference notes and pre-learned UI knowledge") && ok;
+    // The pre-learned knowledge parses into the app tree with its levels.
+    std::ifstream in(yaml);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    AppNote note;
+    ok = expect(parse_app_note(text, note) && note.app == "Blender" &&
+                    note.levels.size() >= 5 && find_level(note, {"Add Menu", "Mesh"}) != nullptr &&
+                    find_level(note, {"F3 Search"}) != nullptr,
+                "pre-learned Blender UI knowledge parses into levels") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = test_capabilities();
     ok = test_tools() && ok;
@@ -1512,6 +1672,7 @@ int main() {
     ok = test_plugins() && ok;
     ok = test_sleep_consolidation() && ok;
     ok = test_app_knowledge() && ok;
+    ok = test_blender_skill() && ok;
     if (!ok) {
         return 1;
     }
