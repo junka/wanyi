@@ -872,6 +872,8 @@ struct WindowInput {
     int win_x = 0, win_y = 0;   // client origin on screen
     int px = 0, py = 0;         // last pointer position, window-local
     unsigned mods = 0;          // ShiftMask / ControlMask / Mod1Mask / Mod4Mask
+    unsigned long clock_ms = 0;  // monotonic synthetic event time (ms)
+    unsigned long last_time = 0;
 
     static constexpr unsigned kShift = 1;
     static constexpr unsigned kControl = 4;
@@ -894,12 +896,20 @@ struct WindowInput {
     }
     bool send_input(int type, int mask, unsigned detail, unsigned state) {
         if (api.send_event == nullptr) return false;
+        // Monotonic time: apps such as Blender's GHOST dedupe presses whose
+        // (keycode, time) match the previous release (key auto-repeat), so a
+        // constant 0 timestamp drops repeated characters like "aa" or "))".
+        clock_ms += 10;
+        const unsigned long stamp =
+            last_time == 0 ? clock_ms
+                           : (last_time + 1 > clock_ms ? last_time + 1 : clock_ms);
+        last_time = stamp;
         XInputEventLayout ev{};
         ev.type = type;
         ev.display = display;
         ev.window = win;
         ev.root = root;
-        ev.time = 0;
+        ev.time = stamp;
         ev.x = px;
         ev.y = py;
         ev.x_root = win_x + px;

@@ -173,7 +173,15 @@ std::string host_system_prompt(const std::string& boundaries,
         "(volume up|down|mute|get|set N, brightness up|down|get|set N) and locks or "
         "suspends; it asks first.\n"
         "- When the user asks to look around or at what is near the device (\"看看周围环境\", "
-        "\"what do you see\"), call the `camera` tool and inspect the attached image.\n";
+        "\"what do you see\"), call the `camera` tool and inspect the attached image.\n"
+        "- To inspect a local picture file (e.g. a Blender render or screenshot saved on disk), "
+        "call `view_image <path>` (optional max edge or `native`): the image is attached to "
+        "your next message; paths are relative to the workspace.\n"
+        "- For long-running work (renders, builds, datasets, big scripts), do not block the "
+        "tool call: start it with `job run <command>` and poll `job status <id>` or "
+        "`job wait <id> [seconds]`, read `job log <id>`, and stop it with `job kill <id>`; "
+        "`job list` shows background jobs. The log is a file under the workspace "
+        "(.wanyi_jobs/job-<id>.log) that you can also read with read_file.\n";
     if (!environment.empty()) {
         prompt += "\nEnvironment:\n";
         prompt += environment;

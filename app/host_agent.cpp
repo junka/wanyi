@@ -585,6 +585,7 @@ int main(int argc, char** argv) {
     // image lookup lambda captures it, so it must outlive the setup block.
     std::uint64_t attached_shot_seq = 0;
     std::uint64_t attached_cam_seq = 0;
+    std::uint64_t attached_view_seq = 0;
     if (!options.stub) {
 #if defined(AGENT_HAVE_CLAUDE) && defined(AGENT_HAVE_HTTP)
         const ClaudeSettings settings = load_claude_settings(options.settings_path);
@@ -658,8 +659,8 @@ int main(int argc, char** argv) {
         // is attached to the next inference request(s) of the turn as an image
         // block so it can read the screen and pick coordinates. Each capture
         // is attached once (until the next capture or the turn's end).
-        claude_engine->set_image_lookup([&tools, &attached_shot_seq, &attached_cam_seq](
-                                            std::uint32_t) {
+        claude_engine->set_image_lookup([&tools, &attached_shot_seq, &attached_cam_seq,
+                                         &attached_view_seq](std::uint32_t) {
             std::vector<claude::ImageInput> out;
             const ScreenShot& shot = tools.last_screenshot();
             if (shot.ok() && tools.screenshot_seq() != attached_shot_seq) {
@@ -672,6 +673,13 @@ int main(int argc, char** argv) {
             if (cam.ok() && tools.camera_seq() != attached_cam_seq) {
                 attached_cam_seq = tools.camera_seq();
                 out.push_back({cam.media_type, cam.base64});
+            }
+            // A local image opened with view_image (e.g. checking a Blender
+            // render) attaches once, like a screenshot.
+            const ScreenShot& view = tools.last_local_image();
+            if (view.ok() && tools.local_image_seq() != attached_view_seq) {
+                attached_view_seq = tools.local_image_seq();
+                out.push_back({view.media_type, view.base64});
             }
             return out;
         });

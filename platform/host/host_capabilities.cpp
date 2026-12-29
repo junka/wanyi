@@ -106,6 +106,13 @@ constexpr Capability kHost[] = {
      "drives a window in background.",
      "window <t>; move|click|drag|scroll|type|key|keydown|keyup",
      "the desktop input was applied", nullptr},
+    {kJobTool, B::confirm, E::outward, false, false,
+     "Run and manage long background tasks: run, list, status, wait, log, kill.",
+     "run CMD | list | status|wait ID [s] | log ID | kill ID",
+     "the job's state and output are reported", nullptr},
+    {kViewImageTool, B::act, E::read, false, false,
+     "View a local image file (png/jpg/webp/gif); the image is attached to your next message.",
+     "<path> [max_edge|native]", "the image is attached and described", nullptr},
     {kSensorAlertTool, B::act, E::local, true, false, "Raise a sensor alert on the device.",
      "The sensor reading.", "the alert is shown", nullptr},
     // Handoffs: side effects this agent leaves to the user.

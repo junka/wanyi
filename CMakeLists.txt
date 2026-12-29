@@ -219,7 +219,7 @@ if(AGENT_BUILD_LINUX_DEMO)
     # model backends configured from the user's settings, and SQLite
     # persistence. It is compiled as its own "wide" runtime: the same sources as
     # the core/adapters, built with larger fixed capacities (Text 2 KiB,
-    # MemoryText 4 KiB, ToolArgs 1 KiB, catalog 24) so skill documents and
+    # MemoryText 4 KiB, ToolArgs 8 KiB, catalog 32) so skill documents and
     # desktop replies are not clipped at the glasses' 191 bytes. The default
     # build of agent_core/agent_linux stays at the glasses capacities.
     set(WANYI_HOST_WIDE_SOURCES
@@ -273,7 +273,7 @@ if(AGENT_BUILD_LINUX_DEMO)
         AGENT_MEMORY_CONTEXT_CAPACITY=4096
         AGENT_TASK_TITLE_CAPACITY=128
         AGENT_TASK_SUMMARY_CAPACITY=1024
-        AGENT_TOOL_ARGS_CAPACITY=1024
+        AGENT_TOOL_ARGS_CAPACITY=8192
         AGENT_TOOL_CATALOG_CAPACITY=32
         AGENT_TOOL_STEP_CAPACITY=12
     )

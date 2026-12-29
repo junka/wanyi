@@ -15,6 +15,7 @@
 #include "skill.hpp"
 
 #include <unistd.h>
+#include <algorithm>
 
 #include <cstdio>
 #include <cstring>
@@ -70,6 +71,39 @@ bool test_capabilities() {
         msg.args.assign("mail send a@b.c | subj | body");
         ok = expect(host_policy.check(msg, ToolOrigin::model) == ToolVerdict::ask,
                     "sending mail asks first") && ok;
+    }
+    {
+        HostToolPolicy host_policy(set);
+        ToolRequest job;
+        job.name.assign(kJobTool);
+        job.args.assign("run echo hello");
+        ok = expect(host_policy.check(job, ToolOrigin::model) == ToolVerdict::allow,
+                    "a plain background job command is allowed") && ok;
+        job.args.assign("run sudo true");
+        ok = expect(host_policy.check(job, ToolOrigin::model) == ToolVerdict::ask,
+                    "a risky background job command asks first") && ok;
+        job.args.assign("run rm -rf /");
+        ok = expect(host_policy.check(job, ToolOrigin::model) == ToolVerdict::deny,
+                    "a catastrophic background job command is denied") && ok;
+        job.args.assign("list");
+        ok = expect(host_policy.check(job, ToolOrigin::model) == ToolVerdict::allow,
+                    "job management commands are allowed") && ok;
+        ToolRequest img;
+        img.name.assign(kViewImageTool);
+        img.args.assign("render.png");
+        ok = expect(host_policy.check(img, ToolOrigin::model) == ToolVerdict::allow,
+                    "view_image on a workspace picture is allowed") && ok;
+        img.args.assign(".ssh/id_rsa.png");
+        ok = expect(host_policy.check(img, ToolOrigin::model) == ToolVerdict::ask,
+                    "view_image on a sensitive path asks first") && ok;
+    }
+    // Wide host runtime: ToolArgs holds 8 KiB tool arguments (Blender script
+    // commands, large file edits), far beyond the glasses' 127 bytes.
+    {
+        ToolArgs args;
+        const std::string large(8000, 'x');
+        ok = expect(args.assign(large.c_str(), large.size()) && args.size() == 8000,
+                    "host ToolArgs carries an 8 KiB tool argument") && ok;
     }
     ok = expect(verdict(kSensorAlertTool, ToolOrigin::model) == ToolVerdict::deny &&
                     verdict(kSensorAlertTool, ToolOrigin::rule) == ToolVerdict::allow,
@@ -208,6 +242,86 @@ bool test_tools() {
     ok = expect(notified.find("notified (fake-desktop)") != std::string::npos &&
                     notified_text == "hello notify",
                 "notify dispatches through the hook runner's platform backend") && ok;
+
+    // Long background jobs: start detached, poll status, wait, read log, kill.
+    {
+        const std::string started =
+            run_tool(tools, kJobTool, "run echo job-hello; sleep 0.15; echo job-bye");
+        const std::size_t at = started.find("job ");
+        const int id = at == std::string::npos ? 0 : std::atoi(started.c_str() + at + 4);
+        ok = expect(id > 0 && started.find("started") != std::string::npos,
+                    "job run starts a background command and returns its id") && ok;
+        const std::string list = run_tool(tools, kJobTool, "list");
+        ok = expect(list.find("job " + std::to_string(id)) != std::string::npos,
+                    "job list shows running jobs") && ok;
+        const std::string waited =
+            run_tool(tools, kJobTool, ("wait " + std::to_string(id) + " 5").c_str());
+        ok = expect(waited.find("done") != std::string::npos &&
+                        waited.find("job-hello") != std::string::npos &&
+                        waited.find("job-bye") != std::string::npos,
+                    "job wait blocks until the command exits and returns its output") && ok;
+        const std::string status = run_tool(tools, kJobTool,
+                                            ("status " + std::to_string(id)).c_str());
+        ok = expect(status.find("done") != std::string::npos,
+                    "job status reports the finished state") && ok;
+        const std::string log =
+            run_tool(tools, kJobTool, ("log " + std::to_string(id)).c_str());
+        ok = expect(log.find("job-bye") != std::string::npos,
+                    "job log returns the captured output") && ok;
+        // A long-running job is still running after a short wait, then killed.
+        const std::string long_started = run_tool(tools, kJobTool, "run sleep 30");
+        const std::size_t lat = long_started.find("job ");
+        const int long_id =
+            lat == std::string::npos ? 0 : std::atoi(long_started.c_str() + lat + 4);
+        const std::string short_wait =
+            run_tool(tools, kJobTool, ("wait " + std::to_string(long_id) + " 0").c_str());
+        ok = expect(long_id > 0 && short_wait.find("still running") != std::string::npos,
+                    "job wait returns early and reports a still-running job") && ok;
+        const std::string killed =
+            run_tool(tools, kJobTool, ("kill " + std::to_string(long_id)).c_str());
+        ok = expect(killed.find("killed") != std::string::npos,
+                    "job kill stops a running job") && ok;
+        ok = expect(run_tool(tools, kJobTool, "status 999").find("unknown job") !=
+                        std::string::npos,
+                    "job reports an unknown id clearly") && ok;
+    }
+    // Local image viewing: PNG sniffing, base64 payload kept for the next
+    // request, workspace confinement and format checks.
+    {
+        const unsigned char png[] = {
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+            0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        };
+        std::ofstream out(root / "pixel.png", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(png), sizeof(png));
+        out.close();
+        {
+            std::ofstream text(root / "not_image.txt");
+            text << "hello";
+        }
+        const std::string viewed = run_tool(tools, kViewImageTool, "pixel.png");
+        ok = expect(viewed.find("1x1") != std::string::npos &&
+                        viewed.find("image/png") != std::string::npos &&
+                        viewed.find("attached") != std::string::npos &&
+                        tools.last_local_image().ok() &&
+                        tools.last_local_image().media_type == "image/png" &&
+                        !tools.last_local_image().base64.empty() &&
+                        tools.local_image_seq() == 1,
+                    "view_image reads a local PNG and keeps it for the next request") && ok;
+        ok = expect(run_tool(tools, kViewImageTool, "../outside.png").find("outside the workspace") !=
+                        std::string::npos &&
+                        run_tool(tools, kViewImageTool, "not_image.txt").find("not a") !=
+                            std::string::npos &&
+                        run_tool(tools, kViewImageTool, "").find("usage:") != std::string::npos,
+                    "view_image rejects escaped, non-image and missing paths") && ok;
+        ok = expect(run_tool(tools, kViewImageTool, "pixel.png native").find("1x1") !=
+                        std::string::npos,
+                    "view_image accepts a native/max-edge option") && ok;
+    }
 
     fs::remove_all(root, ec);
     return ok;
@@ -522,7 +636,9 @@ bool test_skills() {
                     sys.find("region x y w h") != std::string::npos &&
                     sys.find("`native`") != std::string::npos &&
                     sys.find("open_url") != std::string::npos &&
-                    sys.find("system_action") != std::string::npos,
+                    sys.find("system_action") != std::string::npos &&
+                    sys.find("`view_image <path>`") != std::string::npos &&
+                    sys.find("`job run <command>`") != std::string::npos,
                 "the system prompt names the screenshot, ui_inspect and camera visual triggers") && ok;
     ok = expect(sys.find("Linux desktop") != std::string::npos &&
                     sys.find("How to work:") != std::string::npos &&
@@ -1639,7 +1755,20 @@ bool test_blender_skill() {
                          skill->when.find("Blender") != std::string::npos &&
                          skill->body.find("F3") != std::string::npos &&
                          skill->body.find("ctrl+j") != std::string::npos &&
-                         skill->scripts.size() == 1 && skill->scripts[0] == "install.sh",
+                         skill->body.find("cyber_character.py") != std::string::npos &&
+                         skill->body.find("view_image") != std::string::npos &&
+                         skill->body.find("job run") != std::string::npos &&
+                         skill->scripts.size() == 5 &&
+                         std::find(skill->scripts.begin(), skill->scripts.end(), "install.sh") !=
+                             skill->scripts.end() &&
+                         std::find(skill->scripts.begin(), skill->scripts.end(),
+                                   "cyber_character.py") != skill->scripts.end() &&
+                         std::find(skill->scripts.begin(), skill->scripts.end(),
+                                   "render_scene.py") != skill->scripts.end() &&
+                         std::find(skill->scripts.begin(), skill->scripts.end(),
+                                   "export_scene.py") != skill->scripts.end() &&
+                         std::find(skill->scripts.begin(), skill->scripts.end(),
+                                   "run_blender.sh") != skill->scripts.end(),
                      "the workspace ships a loadable Blender skill");
     ok = expect(catalog.index_prompt().find("blender") != std::string::npos,
                 "the skill index advertises the Blender skill") && ok;

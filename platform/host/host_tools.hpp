@@ -56,6 +56,12 @@ public:
     // once after a `camera` call.
     const CameraFrame& last_camera_frame() const noexcept { return last_cam_; }
     std::uint64_t camera_seq() const noexcept { return camera_seq_; }
+    // A local image opened with the view_image tool: attached to the next
+    // request's image block once after the call (same mechanism as screenshot
+    // and camera, kept separate so it never becomes the desktop coordinate
+    // frame).
+    const ScreenShot& last_local_image() const noexcept { return last_view_; }
+    std::uint64_t local_image_seq() const noexcept { return view_seq_; }
 
     bool describe(ToolCatalog& catalog) noexcept override;
     bool submit(const ToolRequest& request, RequestId& id) noexcept override;
@@ -86,6 +92,25 @@ private:
     std::string run_notify(const std::string& args) const;
     std::string run_os_lookup(const std::string& args) const;
     std::string run_clipboard(const std::string& args) const;
+    std::string run_job(const std::string& args);
+    std::string run_view_image(const std::string& args);
+
+    // Background jobs started with the `job` tool (bounded table; the child
+    // runs in its own session and writes to a log file under the workspace).
+    struct Job {
+        int id = 0;
+        int pid = -1;
+        bool used = false;
+        bool reaped = false;
+        bool killed = false;
+        int status = 0;
+        std::string command;
+        std::string log_path;
+    };
+    bool job_running(Job& job);
+    Job* find_job(int id);
+    std::string job_state(Job& job);
+    std::string job_tail(const Job& job, std::size_t max_bytes) const;
 
     std::array<Slot, 4> slots_{};
     RequestId next_id_ = 0;
@@ -117,6 +142,10 @@ private:
     bool ui_last_segment_tab_ = false;
     CameraFrame last_cam_;
     std::uint64_t camera_seq_ = 0;
+    ScreenShot last_view_;
+    std::uint64_t view_seq_ = 0;
+    std::array<Job, 8> jobs_{};
+    int next_job_id_ = 1;
 };
 
 }  // namespace agent::host

@@ -126,7 +126,8 @@ ToolVerdict HostToolPolicy::check(const ToolRequest& request, ToolOrigin origin)
     // Host defaults: personal agent, allow local/read tools; ask only for
     // sensitive data or dangerous operations.
     if (request.name.equals(kReadFileTool) || request.name.equals(kCatTool) ||
-        request.name.equals(kWriteFileTool) || request.name.equals(kEditFileTool)) {
+        request.name.equals(kWriteFileTool) || request.name.equals(kEditFileTool) ||
+        request.name.equals(kViewImageTool)) {
         return is_sensitive_path(file_arg(request)) ? ToolVerdict::ask : ToolVerdict::allow;
     }
     if (request.name.equals(kBashTool)) {
@@ -135,6 +136,22 @@ ToolVerdict HostToolPolicy::check(const ToolRequest& request, ToolOrigin origin)
             case CommandRisk::ask: return ToolVerdict::ask;
             case CommandRisk::deny: return ToolVerdict::deny;
         }
+    }
+    // Background jobs run shell commands too: the `run <command>` payload is
+    // classified exactly like bash; managing jobs (list/status/wait/log/kill)
+    // only touches processes this agent started and runs without asking.
+    if (request.name.equals(kJobTool)) {
+        const std::string text(request.args.c_str(), request.args.size());
+        std::size_t i = 0;
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
+        if (text.compare(i, 4, "run ") == 0) {
+            switch (classify_command(text.substr(i + 4))) {
+                case CommandRisk::allow: return ToolVerdict::allow;
+                case CommandRisk::ask: return ToolVerdict::ask;
+                case CommandRisk::deny: return ToolVerdict::deny;
+            }
+        }
+        return ToolVerdict::allow;
     }
     // OS primitives that change the desktop ask first (locking/suspending a
     // session, changing system volume or brightness, driving pointer and

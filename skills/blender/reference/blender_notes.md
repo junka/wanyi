@@ -124,3 +124,68 @@ the window title (unsaved `*`, file name) does not split the app knowledge.
 - F3 `shade smooth`, `shade auto smooth`
 - F3 `export gltf`, `export obj`, `save as`
 - F3 `duplicate objects`, `join`
+
+## Scripted pipeline (v2, verified 2026-12-29)
+
+Blender's built-in Python (`bpy`) plus the scripts in `skills/blender/scripts/`
+replace long GUI key sequences for complex scenes (characters, materials,
+lights, camera, render, save, export). Scripts are versioned in the skill
+directory, so tool arguments stay short (the host runtime's ToolArgs is 8 KiB,
+but scripts live on disk anyway).
+
+### Headless (preferred, works with or without the GUI open)
+
+`run_blender.sh` wraps `blender --background --factory-startup --python <script> -- <args>`:
+
+```
+skills/blender/scripts/run_blender.sh cyber_character.py \
+    --out "$PWD/blender_out" --name cyber --render --save --glb \
+    --engine BLENDER_EEVEE --width 1080 --height 1350
+```
+
+Run it through the `job` tool so the turn is not blocked:
+
+```
+job run skills/blender/scripts/run_blender.sh cyber_character.py --out "$PWD/blender_out" --name cyber --render --save --glb
+job status <id>          # or: job wait <id> 60
+job log <id>             # tail of .wanyi_jobs/job-<id>.log
+view_image blender_out/cyber.png
+```
+
+The script writes `blender_out/cyber.png`, `cyber.blend`, `cyber.glb` and
+`cyber.log` with `RENDER_DONE` / `SAVE_DONE` / `GLB_DONE` / `ALL_DONE` markers.
+`view_image` attaches the render to the next model request for review; edit
+the script (colors/sizes/parts are plain parameters) and rerun to iterate.
+
+### Inside a GUI Blender via the Python console (background mode)
+
+Click the viewport (`window Blender; click 400 300`), switch to the Python
+console (`window Blender; key shift+f4`), then run a disk script:
+
+```
+window Blender; type WANYI_BLENDER_ARGS = ['--out', '/tmp/out', '--render']; key Return
+window Blender; type exec(open('/path/skills/blender/scripts/cyber_character.py').read()); key Return
+```
+
+Synthetic background input keeps focus and pointer unchanged. Keep the
+`type` text ASCII and single-line; for long commands write a small launcher
+script to disk and `exec(open(...))` that.
+
+### Verified primitives/API on Blender 5.3.1
+
+- `bpy.ops.mesh.primitive_{uv_sphere,ico_sphere,cube,cone,cylinder,torus}_add(...)`,
+  `bpy.ops.object.light_add(type='AREA'|'SPOT')`, `bpy.ops.object.camera_add(...)`.
+- `mat.use_nodes = True`; Principled BSDF inputs: `Base Color`, `Metallic`,
+  `Roughness`, `Emission Color`, `Emission Strength` (Blender 5 names; no
+  `Emission` input).
+- Engines: `BLENDER_EEVEE` (fast, `scene.eevee.taa_render_samples`) and
+  `CYCLES` (`scene.cycles.device='CPU'`, `scene.cycles.samples`). EEVEE works
+  headless without a GL context; Cycles CPU as well.
+- `bpy.ops.export_scene.gltf(filepath=..., export_format='GLB',
+  use_selection=True, export_apply=True)`; `bpy.ops.wm.save_as_mainfile(...)`.
+- The cyber humanoid scene (`cyber_character.py`): slim short-haired female
+  body, bionic right leg and left arm with emissive strips, human left leg and
+  right arm, glasses with cyan lenses, headphones with pink emissive rings,
+  back-slung blade + hilt, spine pack, neon floor grid, halo rings, key/fill/
+  rim lights and a 3/4 front camera. Renders in ~1.5 s at 540x675 / 16 samples
+  in EEVEE; full 1080x1350 / 32 samples takes a few seconds.

@@ -36,3 +36,6 @@
 # Simulator pairing state (device id and link secrets)
 .wanyi-glasses/
 .wanyi-soc/
+
+# Background job logs created by the host agent job tool.
+/.wanyi_jobs/

@@ -4,7 +4,11 @@
 #include "host_capabilities.hpp"
 #include "hooks.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include <regex.h>
 
@@ -14,7 +18,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -214,6 +220,122 @@ std::string parse_bing(const std::string& html, int limit) {
     return out;
 }
 #endif
+
+
+// --- Local image viewing helpers ------------------------------------------
+
+std::string encode_base64(const std::string& bytes) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    std::size_t i = 0;
+    while (i + 2 < bytes.size()) {
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) |
+                           (static_cast<unsigned char>(bytes[i + 1]) << 8) |
+                           static_cast<unsigned char>(bytes[i + 2]);
+        out += kTable[(v >> 18) & 63];
+        out += kTable[(v >> 12) & 63];
+        out += kTable[(v >> 6) & 63];
+        out += kTable[v & 63];
+        i += 3;
+    }
+    if (i + 1 == bytes.size()) {
+        const unsigned v = static_cast<unsigned char>(bytes[i]) << 16;
+        out += kTable[(v >> 18) & 63];
+        out += kTable[(v >> 12) & 63];
+        out += "==";
+    } else if (i + 2 == bytes.size()) {
+        const unsigned v = (static_cast<unsigned char>(bytes[i]) << 16) |
+                           (static_cast<unsigned char>(bytes[i + 1]) << 8);
+        out += kTable[(v >> 18) & 63];
+        out += kTable[(v >> 12) & 63];
+        out += kTable[(v >> 6) & 63];
+        out += '=';
+    }
+    return out;
+}
+
+std::string image_bytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
+}
+
+// Sniff the image format from magic bytes; returns the MIME type and image
+// dimensions when the header carries them.
+bool image_info(const std::string& bytes, std::string& media_type, int& width, int& height) {
+    const auto byte = [&bytes](std::size_t i) -> unsigned {
+        return i < bytes.size() ? static_cast<unsigned char>(bytes[i]) : 0U;
+    };
+    if (bytes.size() >= 24 && byte(0) == 0x89 && byte(1) == 'P' && byte(2) == 'N' &&
+        byte(3) == 'G') {
+        media_type = "image/png";
+        width = static_cast<int>((byte(16) << 24) | (byte(17) << 16) | (byte(18) << 8) |
+                                 byte(19));
+        height = static_cast<int>((byte(20) << 24) | (byte(21) << 16) | (byte(22) << 8) |
+                                  byte(23));
+        return width > 0 && height > 0;
+    }
+    if (bytes.size() >= 10 && (bytes.compare(0, 6, "GIF87a") == 0 ||
+                               bytes.compare(0, 6, "GIF89a") == 0)) {
+        media_type = "image/gif";
+        width = static_cast<int>(byte(6) | (byte(7) << 8));
+        height = static_cast<int>(byte(8) | (byte(9) << 8));
+        return width > 0 && height > 0;
+    }
+    if (bytes.size() >= 4 && byte(0) == 0xFF && byte(1) == 0xD8) {
+        media_type = "image/jpeg";
+        for (std::size_t i = 0; i + 9 < bytes.size(); ++i) {
+            if (byte(i) != 0xFF) continue;
+            const unsigned marker = byte(i + 1);
+            if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 &&
+                marker != 0xCC) {
+                height = static_cast<int>((byte(i + 5) << 8) | byte(i + 6));
+                width = static_cast<int>((byte(i + 7) << 8) | byte(i + 8));
+                return width > 0 && height > 0;
+            }
+        }
+        return false;
+    }
+    if (bytes.size() >= 30 && bytes.compare(0, 4, "RIFF") == 0 &&
+        bytes.compare(8, 4, "WEBP") == 0) {
+        media_type = "image/webp";
+        const std::string chunk = bytes.substr(12, 4);
+        if (chunk == "VP8X") {
+            width = 1 + static_cast<int>(byte(24) | (byte(25) << 8) | (byte(26) << 16));
+            height = 1 + static_cast<int>(byte(27) | (byte(28) << 8) | (byte(29) << 16));
+            return width > 0 && height > 0;
+        }
+        if (chunk == "VP8 " && bytes.size() >= 30) {
+            width = static_cast<int>((byte(26) | (byte(27) << 8)) & 0x3FFF);
+            height = static_cast<int>((byte(28) | (byte(29) << 8)) & 0x3FFF);
+            return width > 0 && height > 0;
+        }
+        if (chunk == "VP8L" && bytes.size() >= 25) {
+            const unsigned bits = byte(21) | (byte(22) << 8) | (byte(23) << 16) |
+                                  (byte(24) << 24);
+            width = static_cast<int>((bits & 0x3FFF) + 1);
+            height = static_cast<int>(((bits >> 14) & 0x3FFF) + 1);
+            return width > 0 && height > 0;
+        }
+        return false;
+    }
+    media_type.clear();
+    return false;
+}
+
+std::string shell_quote_arg(const std::string& text) {
+    std::string out = "'";
+    for (char c : text) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
 
 }  // namespace
 
@@ -959,6 +1081,274 @@ std::string HostToolExecutor::run_clipboard(const std::string& args) const {
     return current.empty() ? "(clipboard is empty or unavailable)" : current;
 }
 
+
+bool HostToolExecutor::job_running(Job& job) {
+    if (job.pid <= 0 || job.reaped) return false;
+    int status = 0;
+    const pid_t done = waitpid(static_cast<pid_t>(job.pid), &status, WNOHANG);
+    if (done == 0) return true;
+    if (done == static_cast<pid_t>(job.pid)) {
+        job.reaped = true;
+        job.status = status;
+        return false;
+    }
+    // ECHILD / ESRCH: the process is gone (e.g. reaped elsewhere).
+    job.reaped = true;
+    job.status = 0;
+    return false;
+}
+
+HostToolExecutor::Job* HostToolExecutor::find_job(int id) {
+    for (Job& job : jobs_) {
+        if (job.used && job.id == id) return &job;
+    }
+    return nullptr;
+}
+
+std::string HostToolExecutor::job_state(Job& job) {
+    if (job_running(job)) return "running";
+    if (job.killed) return "killed";
+    if (job.reaped && WIFEXITED(job.status)) {
+        return WEXITSTATUS(job.status) == 0 ? "done" : "failed";
+    }
+    if (job.reaped && WIFSIGNALED(job.status)) return "killed";
+    return "done";
+}
+
+std::string HostToolExecutor::job_tail(const Job& job, std::size_t max_bytes) const {
+    std::ifstream in(job.log_path, std::ios::binary);
+    if (!in) return "(no log)";
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size <= 0) return "(no output)";
+    const std::size_t want =
+        static_cast<std::size_t>(size) > max_bytes ? max_bytes : static_cast<std::size_t>(size);
+    in.seekg(size - static_cast<std::streamoff>(want));
+    std::string out(want, '\0');
+    in.read(out.data(), static_cast<std::streamsize>(want));
+    out.resize(static_cast<std::size_t>(in.gcount()));
+    // Cut on a UTF-8 boundary when only the tail is shown.
+    if (static_cast<std::size_t>(size) > max_bytes) {
+        std::size_t skip = 0;
+        while (skip < out.size() && (static_cast<unsigned char>(out[skip]) & 0xC0) == 0x80) ++skip;
+        out.erase(0, skip);
+        out += "\n... (tail only)";
+    }
+    return out;
+}
+
+std::string HostToolExecutor::run_job(const std::string& args) {
+    const std::string arg = trim(args);
+    if (arg.empty() || arg == "list") {
+        std::size_t active = 0;
+        for (Job& job : jobs_) {
+            if (job.used && job_running(job)) ++active;
+        }
+        if (active == 0) {
+            bool any = false;
+            for (Job& job : jobs_) {
+                if (job.used && job_state(job) == "running") {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return "(no running jobs)";
+        }
+        std::string out;
+        for (Job& job : jobs_) {
+            if (!job.used) continue;
+            const std::string state = job_state(job);
+            std::string line = "job " + std::to_string(job.id) + " " + state + " pid " +
+                               std::to_string(job.pid) + " (log " + job.log_path + "): " +
+                               job.command.substr(0, 80);
+            if (out.size() + line.size() + 1 > Text{}.capacity()) break;
+            out += line + "\n";
+        }
+        return out.empty() ? "(no jobs)" : trim(out);
+    }
+    if (arg.rfind("run ", 0) == 0) {
+        const std::string command = trim(arg.substr(4));
+        if (command.empty()) return "usage: job run <command>";
+        Job* slot = nullptr;
+        for (Job& candidate : jobs_) {
+            if (!candidate.used) {
+                slot = &candidate;
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            // Reuse the oldest finished slot so the 8-entry table never wedges.
+            for (Job& candidate : jobs_) {
+                if (candidate.used && !job_running(candidate)) {
+                    slot = &candidate;
+                    break;
+                }
+            }
+        }
+        if (slot == nullptr) {
+            return "job table is full; wait for or kill a job first (job list)";
+        }
+        const int id = next_job_id_++;
+        const std::filesystem::path dir = std::filesystem::path(workspace_) / ".wanyi_jobs";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::string log = (dir / ("job-" + std::to_string(id) + ".log")).string();
+        // Detach into its own session so it survives the tool call, with stdin
+        // /dev/null and stdout+stderr appended to the log file.
+        const std::string shell = "cd " + shell_quote_arg(workspace_) + " && exec bash -c " +
+                                  shell_quote_arg(command) + " > " + shell_quote_arg(log) +
+                                  " 2>&1";
+        const pid_t pid = fork();
+        if (pid < 0) return "cannot start job: fork failed";
+        if (pid == 0) {
+            setsid();
+            const int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+            execl("/bin/sh", "sh", "-c", shell.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        *slot = Job{};
+        slot->id = id;
+        slot->pid = static_cast<int>(pid);
+        slot->used = true;
+        slot->command = command;
+        slot->log_path = log;
+        return "job " + std::to_string(id) + " started (pid " + std::to_string(pid) +
+               "); log " + log + "; poll with job status " + std::to_string(id) +
+               " or job wait " + std::to_string(id) + " [seconds]";
+    }
+    std::istringstream is(arg);
+    std::string action;
+    is >> action;
+    if (action == "status" || action == "wait" || action == "log" || action == "kill") {
+        int id = 0;
+        is >> id;
+        Job* job = id > 0 ? find_job(id) : nullptr;
+        if (job == nullptr) return "unknown job id: use job list";
+        if (action == "status") {
+            const std::string state = job_state(*job);
+            const std::string tail = job_running(*job) ? job_tail(*job, 600) : job_tail(*job, 1200);
+            return "job " + std::to_string(job->id) + " " + state + " (pid " +
+                   std::to_string(job->pid) + "): " + job->command + "\n" + tail;
+        }
+        if (action == "wait") {
+            int seconds = 10;
+            is >> seconds;
+            seconds = std::max(0, std::min(120, seconds));
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(seconds);
+            while (job_running(*job)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return "job " + std::to_string(job->id) + " still running after " +
+                           std::to_string(seconds) + "s (pid " + std::to_string(job->pid) +
+                           ")\n" + job_tail(*job, 600);
+                }
+                usleep(100000);
+            }
+            const std::string state = job_state(*job);
+            return "job " + std::to_string(job->id) + " " + state + " (pid " +
+                   std::to_string(job->pid) + "): " + job->command + "\n" +
+                   job_tail(*job, 1200);
+        }
+        if (action == "log") {
+            return job_tail(*job, 1500);
+        }
+        // kill
+        if (job_running(*job)) {
+            // The job runs as a session leader: signal the whole process group.
+            if (kill(-static_cast<pid_t>(job->pid), SIGTERM) != 0) {
+                kill(static_cast<pid_t>(job->pid), SIGTERM);
+            }
+            job->killed = true;
+            for (int i = 0; i < 10 && job_running(*job); ++i) usleep(50000);
+            if (job_running(*job)) {
+                if (kill(-static_cast<pid_t>(job->pid), SIGKILL) != 0) {
+                    kill(static_cast<pid_t>(job->pid), SIGKILL);
+                }
+                (void)job_running(*job);
+            }
+        }
+        return "job " + std::to_string(job->id) + " " + job_state(*job);
+    }
+    return "usage: job run <command> | list | status <id> | wait <id> [seconds] | log <id> | "
+           "kill <id>";
+}
+
+std::string HostToolExecutor::run_view_image(const std::string& args) {
+    // Syntax: <path> [max_edge|native]. The image is kept in last_view_ with
+    // its base64 payload and attached to the next inference request; a large
+    // image is downscaled through ffmpeg to max_edge (default 1280).
+    std::istringstream is(trim(args));
+    std::string path;
+    std::string option;
+    is >> path;
+    is >> option;
+    if (path.empty()) return "usage: view_image <path> [max_edge|native]";
+    const std::string full = resolve(path);
+    if (full.empty()) return "path is outside the workspace or invalid";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(full, ec)) {
+        return "cannot read image: " + path;
+    }
+    std::string bytes = image_bytes(full);
+    if (bytes.empty()) return "cannot read image: " + path;
+    int max_edge = option == "native" ? 0 : 1280;
+    if (!option.empty() && option != "native") {
+        const bool digits = std::all_of(option.begin(), option.end(),
+                                        [](unsigned char c) { return c >= '0' && c <= '9'; });
+        if (digits) max_edge = std::max(64, std::min(4096, std::atoi(option.c_str())));
+    }
+    std::string media_type;
+    int width = 0, height = 0;
+    if (!image_info(bytes, media_type, width, height)) {
+        return "not a png/jpeg/webp/gif image: " + path;
+    }
+    // Downscale through ffmpeg when requested and the image is larger than
+    // max_edge (the model needs a readable, bounded payload).
+    if (max_edge > 0 && std::max(width, height) > max_edge) {
+        const std::string in = shell_quote_arg(full);
+        const std::string out = "/tmp/wanyi_host_view_" + std::to_string(getpid()) + ".png";
+        const std::string scale = std::to_string(max_edge) + ":-2";
+        const std::string cmd = "timeout 10 ffmpeg -hide_banner -loglevel error -i " + in +
+                                " -vf 'scale=" + scale + ":force_original_aspect_ratio=decrease' "
+                                "-frames:v 1 -y " + shell_quote_arg(out);
+        if (std::system(cmd.c_str()) == 0) {
+            std::string scaled = image_bytes(out);
+            std::string scaled_type;
+            int sw = 0, sh = 0;
+            if (image_info(scaled, scaled_type, sw, sh)) {
+                bytes = std::move(scaled);
+                media_type = scaled_type;
+                width = sw;
+                height = sh;
+            }
+        }
+        std::remove(out.c_str());
+    }
+    constexpr std::size_t kMaxBytes = 6 * 1024 * 1024;
+    if (bytes.size() > kMaxBytes) {
+        return "image is too large (" + std::to_string(bytes.size()) +
+               " bytes); pass a max edge like view_image " + path + " 1280";
+    }
+    ScreenShot view;
+    view.base64 = encode_base64(bytes);
+    view.media_type = media_type;
+    view.width = width;
+    view.height = height;
+    view.screen_width = width;
+    view.screen_height = height;
+    view.image_path = full;
+    view.window = path;
+    last_view_ = std::move(view);
+    ++view_seq_;
+    return "image " + path + " (" + std::to_string(width) + "x" + std::to_string(height) + ", " +
+           media_type + ", " + std::to_string(bytes.size()) +
+           " bytes) attached to your next message";
+}
+
 std::string HostToolExecutor::run(const ToolRequest& request) {
     const std::string args(request.args.c_str(), request.args.size());
     if (request.name.equals(kEchoTool)) {
@@ -1365,6 +1755,12 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
         if (const Plugin* plugin = plugins_->find(name)) {
             return plugins_->run(*plugin, args, workspace_);
         }
+    }
+    if (request.name.equals(kJobTool)) {
+        return run_job(args);
+    }
+    if (request.name.equals(kViewImageTool)) {
+        return run_view_image(args);
     }
     if (request.name.equals(kSkillTool)) {
         if (skills_ == nullptr || skills_->skills().empty()) {
