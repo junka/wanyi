@@ -94,6 +94,7 @@ private:
     std::string run_clipboard(const std::string& args) const;
     std::string run_job(const std::string& args);
     std::string run_view_image(const std::string& args);
+    std::string run_browser(const std::string& args);
 
     // Background jobs started with the `job` tool (bounded table; the child
     // runs in its own session and writes to a log file under the workspace).

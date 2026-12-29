@@ -181,7 +181,14 @@ std::string host_system_prompt(const std::string& boundaries,
         "tool call: start it with `job run <command>` and poll `job status <id>` or "
         "`job wait <id> [seconds]`, read `job log <id>`, and stop it with `job kill <id>`; "
         "`job list` shows background jobs. The log is a file under the workspace "
-        "(.wanyi_jobs/job-<id>.log) that you can also read with read_file.\n";
+        "(.wanyi_jobs/job-<id>.log) that you can also read with read_file.\n"
+        "- `fetch_url` returns the static HTML of a page; when a page needs JavaScript "
+        "to render, or a signed-in session (the user's cookies), use `browser` instead: "
+        "`browser text <url> [wait_ms]` (rendered visible text), `browser links <url>`, "
+        "`browser html <url>`, `browser eval <url> <js>`, `browser shot <url> <out.png> "
+        "[w h [wait_ms]]` (screenshot saved in the workspace and attached to your next "
+        "message), `browser login [url]` (opens a visible Chrome on the agent profile so "
+        "the user can sign in once; later calls reuse its cookies) and `browser status`.\n";
     if (!environment.empty()) {
         prompt += "\nEnvironment:\n";
         prompt += environment;

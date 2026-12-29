@@ -1349,6 +1349,155 @@ std::string HostToolExecutor::run_view_image(const std::string& args) {
            " bytes) attached to your next message";
 }
 
+std::string HostToolExecutor::run_browser(const std::string& args) {
+    // Syntax: text|links|html <http(s) URL> [wait_ms]
+    //         eval <http(s) URL> <js expression>
+    //         shot <http(s) URL> <out.png> [width height [wait_ms]]
+    //         login [url] | status
+    // Chrome runs headless through browser_cdp.py (CDP over stdlib WebSocket)
+    // on a persistent profile so signed-in sessions survive between calls;
+    // `login` opens a visible Chrome on that same profile for the user.
+    std::istringstream is(trim(args));
+    std::string command;
+    is >> command;
+    if (command.empty()) {
+        return "usage: browser text|links|html|eval|shot|login|status ...";
+    }
+    const auto allowed_url = [](const std::string& url) {
+        return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
+    };
+    // Locate the helper script beside the binary, in the source tree, or in
+    // the user's host dir (same lookup order as ui_inspect.py / mail_imap.py).
+    const auto script_path = [this]() {
+        const char* env = getenv("WANYI_BROWSER_SCRIPT");
+        if (env != nullptr && *env != '\0') return std::string(env);
+#ifdef WANYI_HOST_BROWSER_SCRIPT_PATH
+        if (access(WANYI_HOST_BROWSER_SCRIPT_PATH, R_OK) == 0) {
+            return std::string(WANYI_HOST_BROWSER_SCRIPT_PATH);
+        }
+#endif
+        const char* source = getenv("WANYI_SOURCE_DIR");
+        if (source != nullptr && *source != '\0') {
+            const std::string candidate = std::string(source) + "/platform/host/browser_cdp.py";
+            if (access(candidate.c_str(), R_OK) == 0) return candidate;
+        }
+        if (!home_.empty()) {
+            const std::string candidate = home_ + "/.wanyi-host/browser_cdp.py";
+            if (access(candidate.c_str(), R_OK) == 0) return candidate;
+        }
+        return std::string("platform/host/browser_cdp.py");
+    };
+    const char* py_env = getenv("WANYI_UI_PYTHON");
+    const std::string python = py_env != nullptr && *py_env != '\0' ? py_env : "python3";
+    const std::string script = script_path();
+    if (access(script.c_str(), R_OK) != 0) {
+        return "browser helper missing: " + script;
+    }
+    // Build the helper argv with every argument shell-quoted; the helper
+    // itself launches Chrome (headless, persistent profile) and prints one
+    // result bounded to 200 KB, which the executor then cuts to Text.
+    std::vector<std::string> argv{python, script, command};
+    if (command == "status") {
+        // no arguments
+    } else if (command == "login") {
+        std::string url;
+        is >> url;
+        if (!url.empty()) {
+            if (!allowed_url(url)) return "browser login only accepts http(s) URLs";
+            argv.push_back(url);
+        }
+    } else if (command == "text" || command == "links" || command == "html") {
+        std::string url;
+        std::string wait;
+        is >> url >> wait;
+        if (url.empty()) return "usage: browser " + command + " <http(s) URL> [wait_ms]";
+        if (!allowed_url(url)) return "browser URL must start with http:// or https://";
+        argv.push_back(url);
+        if (!wait.empty()) {
+            const bool digits = std::all_of(wait.begin(), wait.end(), [](unsigned char c) {
+                return c >= '0' && c <= '9';
+            });
+            if (!digits) return "wait_ms must be a number of milliseconds";
+            argv.push_back(wait);
+        }
+    } else if (command == "eval") {
+        std::string url;
+        is >> url;
+        if (url.empty() || !allowed_url(url)) return "usage: browser eval <http(s) URL> <js>";
+        std::string rest;
+        std::getline(is, rest);
+        const std::string js = trim(rest);
+        if (js.empty()) return "usage: browser eval <http(s) URL> <js>";
+        argv.push_back(url);
+        argv.push_back(js);
+    } else if (command == "shot") {
+        std::string url;
+        std::string out;
+        std::string width;
+        std::string height;
+        std::string wait;
+        is >> url >> out >> width >> height >> wait;
+        if (url.empty() || out.empty()) {
+            return "usage: browser shot <http(s) URL> <out.png> [width height [wait_ms]]";
+        }
+        if (!allowed_url(url)) return "browser URL must start with http:// or https://";
+        const std::string full = resolve(out);
+        if (full.empty()) return "path is outside the workspace or invalid";
+        argv.push_back(url);
+        argv.push_back(full);
+        if (!width.empty() || !height.empty()) {
+            if (width.empty() || height.empty()) {
+                return "usage: browser shot <http(s) URL> <out.png> [width height [wait_ms]]";
+            }
+            argv.push_back(width);
+            argv.push_back(height);
+            if (!wait.empty()) argv.push_back(wait);
+        }
+    } else {
+        return "usage: browser text|links|html|eval|shot|login|status ...";
+    }
+    std::string command_line = "PATH=" + shell_quote_arg(getenv("PATH") != nullptr ? getenv("PATH") : "/usr/bin:/bin") + " ";
+    command_line += "timeout 45 " + shell_quote_arg(python) + " " + shell_quote_arg(script);
+    for (std::size_t i = 2; i < argv.size(); ++i) {
+        command_line += " " + shell_quote_arg(argv[i]);
+    }
+    command_line += " 2>&1";
+    FILE* pipe = popen(command_line.c_str(), "r");
+    if (pipe == nullptr) return "cannot start browser helper";
+    std::string output;
+    char buffer[4096];
+    while (output.size() < 256 * 1024) {
+        const std::size_t got = std::fread(buffer, 1, sizeof(buffer), pipe);
+        if (got == 0) break;
+        output.append(buffer, got);
+    }
+    const int status = pclose(pipe);
+    output = trim(output);
+    if (output.empty()) {
+        return "browser command returned no output (status " + std::to_string(status) + ")";
+    }
+    if (status == 124) {
+        return "browser command timed out after 45s: " + output;
+    }
+    if (command == "shot" && output.rfind("shot ", 0) == 0) {
+        // Attach the captured page image to the next request, like view_image.
+        std::string out_path;
+        {
+            std::istringstream in(args);
+            std::string cmd, url, rel, w, h, wait;
+            in >> cmd >> url >> rel;
+            out_path = rel;
+        }
+        if (!out_path.empty()) {
+            const std::string attached = run_view_image(out_path);
+            if (attached.find("attached") != std::string::npos) {
+                output += "; " + attached;
+            }
+        }
+    }
+    return output;
+}
+
 std::string HostToolExecutor::run(const ToolRequest& request) {
     const std::string args(request.args.c_str(), request.args.size());
     if (request.name.equals(kEchoTool)) {
@@ -1761,6 +1910,9 @@ std::string HostToolExecutor::run(const ToolRequest& request) {
     }
     if (request.name.equals(kViewImageTool)) {
         return run_view_image(args);
+    }
+    if (request.name.equals(kBrowserTool)) {
+        return run_browser(args);
     }
     if (request.name.equals(kSkillTool)) {
         if (skills_ == nullptr || skills_->skills().empty()) {

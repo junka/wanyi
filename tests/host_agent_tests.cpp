@@ -117,6 +117,8 @@ bool test_capabilities() {
                     prompt_text.find("-> user") != std::string::npos,
                 "boundary prompt lists the tools, the asks, handoffs and no user_only")
         && ok;
+    ok = expect(prompt_text.find("- browser: done when") != std::string::npos,
+                "the boundary prompt lists the browser tool") && ok;
     // The dedicated-tools-first rule is derived from the list: surfaces with
     // a shell get it, surfaces without one (phone, glasses) do not.
     ok = expect(prompt_text.find("Dedicated tools come first") != std::string::npos &&
@@ -321,6 +323,39 @@ bool test_tools() {
         ok = expect(run_tool(tools, kViewImageTool, "pixel.png native").find("1x1") !=
                         std::string::npos,
                     "view_image accepts a native/max-edge option") && ok;
+    }
+    // Browser tool argument guards (the live Chrome path needs a browser; the
+    // helper itself is tested through a stub script here).
+    {
+        ok = expect(run_tool(tools, kBrowserTool, "").find("usage: browser") != std::string::npos &&
+                        run_tool(tools, kBrowserTool, "text").find("usage: browser") !=
+                            std::string::npos &&
+                        run_tool(tools, kBrowserTool, "text file:///etc/passwd")
+                                .find("http:// or https://") != std::string::npos &&
+                        run_tool(tools, kBrowserTool, "eval https://example.com")
+                                .find("usage: browser eval") != std::string::npos &&
+                        run_tool(tools, kBrowserTool, "shot https://example.com")
+                                .find("usage: browser shot") != std::string::npos &&
+                        run_tool(tools, kBrowserTool, "shot https://example.com ../x.png")
+                                .find("outside the workspace") != std::string::npos &&
+                        run_tool(tools, kBrowserTool, "bogus https://example.com")
+                                .find("usage: browser") != std::string::npos,
+                    "browser validates commands, URLs and workspace paths") && ok;
+        // A stub helper receives the parsed argv and its output is returned.
+        const fs::path stub = root / "browser_stub.py";
+        {
+            std::ofstream out(stub);
+            out << "import sys\nprint('stub:' + '|'.join(sys.argv[1:]))\n";
+        }
+        setenv("WANYI_BROWSER_SCRIPT", stub.string().c_str(), 1);
+        const std::string called =
+            run_tool(tools, kBrowserTool, "eval https://example.com document.title + ' / ' + 1");
+        ok = expect(called == "stub:eval|https://example.com|document.title + ' / ' + 1",
+                    "browser passes the parsed arguments to the helper and returns its output") && ok;
+        const std::string waited = run_tool(tools, kBrowserTool, "text https://example.com 2500");
+        ok = expect(waited == "stub:text|https://example.com|2500",
+                    "browser forwards an optional wait_ms") && ok;
+        unsetenv("WANYI_BROWSER_SCRIPT");
     }
 
     fs::remove_all(root, ec);
@@ -638,7 +673,9 @@ bool test_skills() {
                     sys.find("open_url") != std::string::npos &&
                     sys.find("system_action") != std::string::npos &&
                     sys.find("`view_image <path>`") != std::string::npos &&
-                    sys.find("`job run <command>`") != std::string::npos,
+                    sys.find("`job run <command>`") != std::string::npos &&
+                    sys.find("browser text <url>") != std::string::npos &&
+                    sys.find("browser login") != std::string::npos,
                 "the system prompt names the screenshot, ui_inspect and camera visual triggers") && ok;
     ok = expect(sys.find("Linux desktop") != std::string::npos &&
                     sys.find("How to work:") != std::string::npos &&
@@ -1438,6 +1475,110 @@ bool test_os_primitives() {
     return ok;
 }
 
+// Voice input is a platform capability (IOsPrimitives::transcribe_speech):
+// LinuxOs runs platform/host/asr.py against a local small model. The helper
+// protocol is exercised with a fake script; a real model run happens when
+// WANYI_ASR_DIR or ~/.wanyi-host/models/asr holds one.
+bool test_speech() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_host_asr_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const fs::path audio = root / "sample.wav";
+    {
+        std::ofstream out(audio, std::ios::binary);
+        out << "RIFF";
+    }
+    // 1. Helper protocol: meta, partial, final; the partial callback sees the
+    //    interim text and the final text stays separate.
+    const fs::path fake_ok = root / "fake_asr.py";
+    {
+        std::ofstream out(fake_ok);
+        out << "import sys\n"
+            << "mode = sys.argv[1]\n"
+            << "if mode == 'listen':\n"
+            << "    print('meta\\ttransducer\\t/models/asr', flush=True)\n"
+            << "    print('partial\\t你好', flush=True)\n"
+            << "    print('final\\t你好世界', flush=True)\n"
+            << "else:\n"
+            << "    print('meta\\tzipformer2_ctc\\t/models/ctc', flush=True)\n"
+            << "    print('final\\t打开文件', flush=True)\n";
+    }
+    fs::permissions(fake_ok, fs::perms::owner_all, fs::perm_options::add, ec);
+    setenv("WANYI_ASR_SCRIPT", fake_ok.c_str(), 1);
+    LinuxOs os(root.string());
+    std::vector<std::string> partials;
+    SpeechResult result;
+    bool ok = expect(os.transcribe_speech({}, 2,
+                                          [&partials](const std::string& text) {
+                                              partials.push_back(text);
+                                          },
+                                          result) &&
+                         result.text == "你好世界" && result.engine == "transducer" &&
+                         result.model_dir == "/models/asr" && partials.size() == 1 &&
+                         partials[0] == "你好",
+                     "listen streams partials via the callback and returns the final transcript");
+    // A file path goes through `transcribe` and keeps the engine/model fields.
+    SpeechResult file_result;
+    ok = expect(os.transcribe_speech(audio.string(), 0, {}, file_result) &&
+                    file_result.text == "打开文件" &&
+                    file_result.engine == "zipformer2_ctc" &&
+                    file_result.model_dir == "/models/ctc",
+                "an audio file path is transcribed through the helper") && ok;
+    // 2. Helper errors surface as the SpeechResult error, not empty text.
+    const fs::path fake_err = root / "fake_asr_err.py";
+    {
+        std::ofstream out(fake_err);
+        out << "print('error\\tASR model not found', flush=True)\n"
+            << "raise SystemExit(1)\n";
+    }
+    fs::permissions(fake_err, fs::perms::owner_all, fs::perm_options::add, ec);
+    setenv("WANYI_ASR_SCRIPT", fake_err.c_str(), 1);
+    SpeechResult missing;
+    ok = expect(!os.transcribe_speech({}, 2, {}, missing) &&
+                    missing.error == "ASR model not found" && missing.text.empty(),
+                "a helper error is reported as the speech error") && ok;
+    unsetenv("WANYI_ASR_SCRIPT");
+    // 3. A platform without a recognizer says unsupported instead of inventing text.
+    struct NoSpeechOs final : IOsPrimitives {
+        std::string notify(const std::string&, const std::string&) const override { return {}; }
+        std::string get_clipboard() const override { return {}; }
+        std::string set_clipboard(const std::string&) const override { return {}; }
+        std::string open_url(const std::string&) const override { return {}; }
+        std::string system_info(SystemStatus*) const override { return {}; }
+        std::string calendar_lookup(const std::string&) const override { return {}; }
+        std::string contacts_lookup(const std::string&) const override { return {}; }
+        std::string location() const override { return {}; }
+        std::string system_action(const std::string&) const override { return {}; }
+    } no_speech;
+    SpeechResult unsupported;
+    ok = expect(!no_speech.transcribe_speech({}, 1, {}, unsupported) &&
+                    unsupported.error.find("unsupported") != std::string::npos,
+                "platforms without ASR report unsupported") && ok;
+    // 4. Real model: optional, needs the local model directory and a 16 kHz
+    //    WAV (the checked-in repo has neither; the model lives in
+    //    ~/.wanyi-host/models/asr or sim/models/asr).
+    const char* asr_dir = std::getenv("WANYI_ASR_DIR");
+    std::string model_dir = asr_dir != nullptr && *asr_dir != '\0'
+                                ? std::string(asr_dir)
+                                : std::string(std::getenv("HOME") ? std::getenv("HOME") : "") +
+                                      "/.wanyi-host/models/asr";
+    const char* wav = std::getenv("WANYI_ASR_TEST_WAV");
+    if (fs::exists(fs::path(model_dir) / "tokens.txt", ec) && wav != nullptr && *wav != '\0') {
+        setenv("WANYI_ASR_DIR", model_dir.c_str(), 1);
+        SpeechResult real;
+        ok = expect(os.transcribe_speech(wav, 0, {}, real) && !real.text.empty(),
+                    "the local small model transcribes a real WAV") && ok;
+        unsetenv("WANYI_ASR_DIR");
+    } else {
+        std::cout << "(real ASR model/wav check skipped; fetch_models.sh --asr and "
+                     "WANYI_ASR_TEST_WAV)\n";
+    }
+    fs::remove_all(root, ec);
+    return ok;
+}
+
 bool test_plugins() {
     namespace fs = std::filesystem;
     const fs::path root = fs::temp_directory_path() / ("wanyi_host_plug_" + std::to_string(::getpid()));
@@ -1797,6 +1938,7 @@ int main() {
     ok = test_guard() && ok;
     ok = test_hooks() && ok;
     ok = test_os_primitives() && ok;
+    ok = test_speech() && ok;
     ok = test_skills() && ok;
     ok = test_plugins() && ok;
     ok = test_sleep_consolidation() && ok;

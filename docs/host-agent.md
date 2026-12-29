@@ -55,6 +55,7 @@
 | `camera` | act | 用摄像头（`/dev/video*`，ffmpeg v4l2 抓一帧，缩到 640 宽 JPEG）拍照并作为图像附件发给模型，用于“看看周围环境” |
 | `desktop_control` | confirm | 用截图坐标驱动鼠标键盘：`move x y`、`click x y [left\|middle\|right\|double]`、`drag x1 y1 x2 y2`、`scroll [x y] up\|down\|left\|right [n]`、`type <text>`、`key <name>`、`keydown/keyup <key>`；多个动作可用 `;` 串联在一次调用里执行（如模态快捷键盘序列 `key F3; type add cube; key Return`，避免超出单轮工具步数）；前缀 `window <窗口标题或 id>;` 让后续动作以**后台方式**发给该窗口（XSendEvent 合成事件，不移动真实指针、不抢焦点、被遮挡也能操作），`window;` 恢复全局 XTest 输入；坐标按截图与屏幕比例换算，先确认 |
 | `job` | confirm, outward（策略上按命令分类） | 长任务/后台任务：`run <command>` 分离启动（`setsid`，stdin=`/dev/null`，stdout/stderr 追加到 `<workspace>/.wanyi_jobs/job-<id>.log`），返回 job id 与日志路径；`list` 列出任务；`status <id>` 查看状态和日志尾部；`wait <id> [seconds]` 阻塞等待（0–120s）；`log <id>` 取日志尾部；`kill <id>` 结束整个进程组（SIGTERM→SIGKILL）。`run` 的命令沿用 `classify_command`：普通命令放行，危险命令询问，灾难性命令拒绝；管理命令直接放行。最多 8 个任务槽（满了复用已结束的槽） |
+| `browser` | act | 用真实 Chrome（headless + CDP，stdlib WebSocket，无第三方依赖）访问需要 JS 渲染或登录态的页面：`text <url> [wait_ms]`（渲染后的可见文本：标题/最终 URL/正文）、`links <url> [wait_ms]`（页面链接）、`html <url> [wait_ms]`、`eval <url> <js>`（在页面里求值并返回 JSON/字符串）、`shot <url> <out.png> [w h [wait_ms]]`（保存 PNG 到 workspace 并作为图像附件发给模型）、`login [url]`（用同一持久 profile 打开可见 Chrome 给用户登录一次，后续调用复用 cookie）、`status`（Chrome 路径/版本与 profile）。每次 headless 调用使用同一持久 profile（默认 `~/.wanyi-host/chrome-profile`，`WANYI_BROWSER_PROFILE` 可覆盖），Chrome 路径可用 `WANYI_BROWSER_CHROME` 覆盖；URL 只接受 http(s)，结果受 `Text` 截断 |
 | `view_image` | act | 查看 workspace 内的本地图片（PNG/JPEG/WebP/GIF，按文件头嗅探格式并读取宽高），`<path> [max_edge\|native]`：大图经 ffmpeg 等比缩到 max_edge（默认 1280），base64 存入独立图像槽并在下一次推理请求作为 image 块附加（与截图/摄像头同样的一次性去重机制，但不改变 desktop_control 的坐标基准）；敏感路径询问，越界/非图片/过大（>6MB）报错 |
 | `echo`、`sensor_alert`(user_only) | act | 与眼镜一致的基础工具 |
 | `send_or_pay`、`install_system` | handoff → user | 交给用户 |
@@ -160,6 +161,7 @@
 | app UI 知识 | `app_knowledge` | 学习并查询每次点击/检查到的 app 层级结构：YAML 列表存到 `~/.wanyi-host/apps/<app>.yaml`，层级按点击路径组织，元素带相对窗口坐标、点击次数、时间 | 无平台依赖（纯 C++，跨平台复用） |
 | 摄像头 | `camera` | `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1`，缩到 640 宽 JPEG，解析 SOF 取尺寸 | AVCaptureSession / CameraX / V4L2 |
 | 桌面输入 | `desktop_control` | 默认全局：`dlopen` libX11 + libXtst 的 `XTestFake*`（指针、按键、组合键、滚轮、keydown/keyup）；字符键入按 X 键盘布局用 `XkbKeycodeToKeysym` 判断是否需要 Shift（大小写/符号正确）；非 ASCII 走剪贴板粘贴（xclip/xsel/wl-copy，都没有时由后台 Tk 进程持有 X11 选区）；`scroll [x y]` 先移动指针再滚轮（左右用 button 6/7）；坐标按 截图/屏幕 比例放大。后台：`window <目标>;` 之后的动作走 `desktop_input_window(target, command)`，用 `XSendEvent` 合成 KeyPress/KeyRelease/ButtonPress/ButtonRelease/MotionNotify 直发给目标窗口（不移动真实指针、不改焦点/堆叠），自己维护 modifier `state` 掩码（Shift=1/Control=4/Alt=8/Super=64/Button1=256），坐标经 `XTranslateCoordinates(root→win)` 转成窗口局部坐标再作为 `x_root/y_root = 窗口原点 + 局部坐标` 发出 | CGEvent / Accessibility / ADB input / 不可用（iOS） |
+| 语音识别 | `/voice` → `transcribe_speech` | `asr.py` + sherpa-onnx 本地流式 zipformer 小模型（`arecord`/`pw-record` 录音，端点或 Enter 结束，partial 实时回调，文件路径用 ffmpeg 解码），不联网 | SFSpeechRecognizer（iOS）/ SpeechRecognizer（Android） |
 
 要点：
 - 接口是 `IOsPrimitives`（纯虚类），`HostToolExecutor::set_os()` 注入实现，`host_agent.cpp` 注入 `LinuxOs`；所有方法同步、有界、不抛异常。
@@ -276,9 +278,19 @@
    - 结果通过 `MemoryConsolidationResult` 返回，但故意 `changed = false`：`memory.md` 才是长期记忆的真源，不把扁平副本写回 SQLite。
    - `/sleep` 输出 `sleep consolidation: folded N, merged M, profile XB`。
 
+## 2k-2. 语音输入（`/voice`，平台层本地小模型 ASR）
+
+语音识别（ASR）是**平台能力**，不在 agent core 里定义接口：各端自己把语音转成普通用户文本再送进核心，机制不同但结果一致——iOS 用系统 `SFSpeechRecognizer`（`ios/App/Speech.swift`，优先设备端）、Android 用系统 `SpeechRecognizer`（`android/.../voice/SpeechStream.kt`，有 on-device sherpa-onnx 兜底），Linux 桌面这里用**本地小模型**（sherpa-onnx 流式 zipformer 14M，约 30 MB，Apache-2.0；中文+英文，不联网，音频不出本机）。核心永远只收到一个 `user_text` 事件。
+
+- **接口**：`IOsPrimitives::transcribe_speech(audio_path, seconds, on_partial, SpeechResult&)`（`platform/host/os_primitives.hpp`）。`audio_path` 为空时从麦克风录最多 `seconds` 秒（识别器检测到端点/静音自动结束，终端按 Enter 也可提前结束），`on_partial` 回调实时中间结果；非空时转写该音频文件（ffmpeg 解码，16 kHz mono 16-bit WAV 无需 ffmpeg）。平台没有识别能力时返回 `unsupported` 错误，不编造文本。
+- **实现**：`LinuxOs::transcribe_speech`（`os_primitives.cpp`）拉起 `platform/host/asr.py`（随构建拷到二进制旁，`WANYI_ASR_SCRIPT` 可覆盖，`WANYI_ASR_PYTHON` 指定解释器），按行读取 `meta/partial/final/error`；`asr.py listen` 用 `arecord`（没有则 `pw-record`）采 16 kHz 单声道 S16_LE 原始 PCM，100–200 ms 一帧喂给识别流，端点检测在说完约 1 秒静音后结束当前句，实时输出 `partial`，最终输出 `final`。
+- **模型**：默认 `~/.wanyi-host/models/asr`，`WANYI_ASR_DIR` 可覆盖，也会找 `sim/models/asr`；`sim/tools/fetch_models.sh --asr` 下载（`HF_ENDPOINT` 可指向镜像，校验 SHA-256）。支持两种布局：`encoder*/decoder*/joiner*.onnx + tokens.txt`（transducer，本机用 streaming-zipformer-zh-14M-2023-02-23 int8）或 `model.int8.onnx + tokens.txt`（streaming zipformer2 CTC，与 Android 同一模型）。运行时依赖 `python3` + `numpy` + `sherpa-onnx`（`pip install --user sherpa-onnx`）。
+- **入口**：`/voice [audio-file | seconds]`（`app/host_agent.cpp`）。`/voice /path/a.wav` 转写文件；`/voice` 或 `/voice 10` 录麦克风（默认 15 秒，1–60），中间结果打一行 `voice | <partial>`，最终以 `[语音] <文本>` 作为普通用户消息进入当前会话（和 iOS/Android 的 `[语音] ` 前缀一致）。没听清（空文本）只提示 `(no speech heard)` 不发消息；模型/麦克风缺失给出明确错误。
+- **测试**：`host_agent_tests` 的 `test_speech` 用假 `asr.py` 覆盖协议（partial 回调、final、音频文件、错误、无平台能力报 unsupported）；设置 `WANYI_ASR_TEST_WAV` 且模型目录存在时额外跑真实模型转写。
+
 ## 3. 交互
 
-直接输入文字；`/new` 新建一个空会话任务（不发消息给模型，自动生成「新任务 HHMM-xxxx」标题并暂停当前任务，之后输入的文字进入该会话），`/new <text>` 带首条文本新建任务，`/resume <id> <text>` 恢复暂停任务，`/tasks` 列出活跃/暂停任务，`/context` 查看当前活跃任务的上下文组成（预算、各记忆段字节数、固定容量、提示与工具数），`/cot` 打开/关闭 chain-of-thought 显示，`/sleep` 立即执行一次记忆整理，`/quit` 退出。
+直接输入文字；`/new` 新建一个空会话任务（不发消息给模型，自动生成「新任务 HHMM-xxxx」标题并暂停当前任务，之后输入的文字进入该会话），`/new <text>` 带首条文本新建任务，`/resume <id> <text>` 恢复暂停任务，`/tasks` 列出活跃/暂停任务，`/context` 查看当前活跃任务的上下文组成（预算、各记忆段字节数、固定容量、提示与工具数），`/cot` 打开/关闭 chain-of-thought 显示，`/sleep` 立即执行一次记忆整理，`/voice [audio-file | seconds]` 用本地小模型做语音输入（见 2k-2），`/quit` 退出。
 
 终端输出是纯文本、不做 TUI（最终由 GUI 承载），格式：
 
@@ -306,13 +318,14 @@ cmake --build build-host --target wanyi_host_agent host_agent_tests -j
 
 ## 4. 宽文本运行时
 
-眼镜/手机的核心默认容量（`Text` 191、`MemoryText` 511、`ToolArgs` 127、工具目录 16、单轮 4 步）是 SoC 预算。本机目标 `wanyi_host_runtime` 用同一组源码编译，但通过编译宏放大容量：`Text` 2047、`MemoryText` 4095、`TaskTitle` 127、`TaskSummary` 1023、`ToolArgs` 8191（8 KiB，放开了原先 1 KiB 的限制，可承载长脚本命令、大文件编辑等工具参数）、工具目录 32、单轮工具步骤 12（`include/agent/types.hpp` 的 `AGENT_*_CAPACITY` 宏；当前主机 31 个工具，加插件后仍不超过 32）。默认构建与各移植端不设置这些宏，行为不变。
+眼镜/手机的核心默认容量（`Text` 191、`MemoryText` 511、`ToolArgs` 127、工具目录 16、单轮 4 步）是 SoC 预算。本机目标 `wanyi_host_runtime` 用同一组源码编译，但通过编译宏放大容量：`Text` 2047、`MemoryText` 4095、`TaskTitle` 127、`TaskSummary` 1023、`ToolArgs` 8191（8 KiB，放开了原先 1 KiB 的限制，可承载长脚本命令、大文件编辑等工具参数）、工具目录 40、单轮工具步骤 12（`include/agent/types.hpp` 的 `AGENT_*_CAPACITY` 宏；当前主机 32 个工具，加插件后不超过 40）。默认构建与各移植端不设置这些宏，行为不变。
 
 ## 5. 局限
 
 - 核心文本容量仍是眼镜级固定值（`Text` 191 字节、`ToolArgs` 127 字节、`MemoryText` 511 字节）；超长输入在入口被拒绝，工具结果被按 UTF-8 边界截断，回复会被截断并加“…”——这是 core 的有界设计，不是桌面增强。
 - 子 agent 委派（`delegate_agent`）和空闲记忆整理（`IMemoryCurator`）尚未接入本机入口。
 - `web_search` 用必应 HTML 页解析（国家可达的 Bing 域名），依赖本机网络；`fetch_url` 是 10 秒超时的同步 GET，不做 JS 渲染；两者结果受 `Text` 191 字节限制。
+- `browser` 每次调用起一个 headless Chrome（约 1–3 秒），通过 `browser_cdp.py`（`platform/host/browser_cdp.py`，随二进制一起 configure_file）的 stdlib WebSocket 客户端驱动 CDP；`text/links/html/eval/shot` 只接受 http(s) URL（本地 file:// 页面请用 `fetch_url` 或 `open_url`），页面需要登录时先用 `browser login` 让用户在弹出的可见 Chrome 中登录一次；无 Chrome/Chromium 时返回明确错误。
 - CoT 显示的是响应里的 `thinking` 块原文：Claude 适配器提取后交给 sink，不进入回复、不写入任务记忆；网关若返回空 thinking 则没有输出。
 - `bash` 的参数拼接使用单引号转义，仅适合受控工作流；真正的产品化需要沙箱与更严格的命令白名单。
 - `ui_inspect` 的视觉路径依赖 PP-OCRv4 模型（默认 `~/.wanyi-host/models/ppocr/`，可用 `sim/tools/fetch_models.sh --ocr` 下载或 `WANYI_OCR_DIR` 指定）；OCR 对缩放后的小字、旋转/艺术字和图标按钮有误识别，按钮检测是启发式（填充矩形 + 文字占位符），不保证覆盖所有控件；a11y 路径依赖应用暴露 AT-SPI（Chrome web 内容、CEF 自绘区域在未启用无障碍时可能拿不到），两类结果在无 a11y 的 webview 中只能靠 OCR 补。

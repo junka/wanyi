@@ -219,7 +219,7 @@ if(AGENT_BUILD_LINUX_DEMO)
     # model backends configured from the user's settings, and SQLite
     # persistence. It is compiled as its own "wide" runtime: the same sources as
     # the core/adapters, built with larger fixed capacities (Text 2 KiB,
-    # MemoryText 4 KiB, ToolArgs 8 KiB, catalog 32) so skill documents and
+    # MemoryText 4 KiB, ToolArgs 8 KiB, catalog 40) so skill documents and
     # desktop replies are not clipped at the glasses' 191 bytes. The default
     # build of agent_core/agent_linux stays at the glasses capacities.
     set(WANYI_HOST_WIDE_SOURCES
@@ -274,7 +274,7 @@ if(AGENT_BUILD_LINUX_DEMO)
         AGENT_TASK_TITLE_CAPACITY=128
         AGENT_TASK_SUMMARY_CAPACITY=1024
         AGENT_TOOL_ARGS_CAPACITY=8192
-        AGENT_TOOL_CATALOG_CAPACITY=32
+        AGENT_TOOL_CATALOG_CAPACITY=40
         AGENT_TOOL_STEP_CAPACITY=12
     )
     if(TARGET agent_http)
@@ -299,9 +299,17 @@ if(AGENT_BUILD_LINUX_DEMO)
     # ships the same way.
     configure_file(platform/host/ui_inspect.py
         ${CMAKE_CURRENT_BINARY_DIR}/ui_inspect.py COPYONLY)
+    # The Chrome/CDP automation helper for the `browser` tool.
+    configure_file(platform/host/browser_cdp.py
+        ${CMAKE_CURRENT_BINARY_DIR}/browser_cdp.py COPYONLY)
+    # The local small-model ASR helper for `/voice` input.
+    configure_file(platform/host/asr.py
+        ${CMAKE_CURRENT_BINARY_DIR}/asr.py COPYONLY)
     target_compile_definitions(wanyi_host_runtime PUBLIC
         WANYI_HOST_MAIL_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/mail_imap.py"
-        WANYI_HOST_UI_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/ui_inspect.py")
+        WANYI_HOST_UI_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/ui_inspect.py"
+        WANYI_HOST_BROWSER_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/browser_cdp.py"
+        WANYI_HOST_ASR_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/asr.py")
 
     add_executable(wanyi_host_agent app/host_agent.cpp)
     target_link_libraries(wanyi_host_agent PRIVATE wanyi_host_runtime)

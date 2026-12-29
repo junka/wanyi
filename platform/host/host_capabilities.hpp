@@ -44,6 +44,7 @@ constexpr const char* kCameraTool = "camera";
 constexpr const char* kDesktopControlTool = "desktop_control";
 constexpr const char* kJobTool = "job";
 constexpr const char* kViewImageTool = "view_image";
+constexpr const char* kBrowserTool = "browser";
 constexpr const char* kEchoTool = "echo";
 constexpr const char* kSensorAlertTool = "sensor_alert";
 

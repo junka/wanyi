@@ -113,6 +113,10 @@ constexpr Capability kHost[] = {
     {kViewImageTool, B::act, E::read, false, false,
      "View a local image file (png/jpg/webp/gif); the image is attached to your next message.",
      "<path> [max_edge|native]", "the image is attached and described", nullptr},
+    {kBrowserTool, B::act, E::read, false, false,
+     "Drive real Chrome (CDP): rendered page text, links, html, JS eval, screenshot, sign-in.",
+     "text|links|html|eval|shot|login|status URL [args]", "the reply uses the rendered page content",
+     nullptr},
     {kSensorAlertTool, B::act, E::local, true, false, "Raise a sensor alert on the device.",
      "The sensor reading.", "the alert is shown", nullptr},
     // Handoffs: side effects this agent leaves to the user.
