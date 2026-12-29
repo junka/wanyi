@@ -305,11 +305,15 @@ if(AGENT_BUILD_LINUX_DEMO)
     # The local small-model ASR helper for `/voice` input.
     configure_file(platform/host/asr.py
         ${CMAKE_CURRENT_BINARY_DIR}/asr.py COPYONLY)
+    # The local small-model TTS helper for `/tts` spoken replies.
+    configure_file(platform/host/tts.py
+        ${CMAKE_CURRENT_BINARY_DIR}/tts.py COPYONLY)
     target_compile_definitions(wanyi_host_runtime PUBLIC
         WANYI_HOST_MAIL_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/mail_imap.py"
         WANYI_HOST_UI_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/ui_inspect.py"
         WANYI_HOST_BROWSER_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/browser_cdp.py"
-        WANYI_HOST_ASR_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/asr.py")
+        WANYI_HOST_ASR_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/asr.py"
+        WANYI_HOST_TTS_SCRIPT_PATH="${CMAKE_CURRENT_BINARY_DIR}/tts.py")
 
     add_executable(wanyi_host_agent app/host_agent.cpp)
     target_link_libraries(wanyi_host_agent PRIVATE wanyi_host_runtime)

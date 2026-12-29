@@ -5,6 +5,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -4950,6 +4951,349 @@ std::string LinuxOs::messaging(const std::string& command) const {
         return "usage: chat unread | chat messages <group|user> [limit] | chat send <to> | <content>";
     }
     return "usage: messaging mail unread|recent|search|read|send | chat unread|messages|send";
+}
+
+namespace {
+
+// Path to the bundled ASR helper script (platform/host/asr.py).
+std::string asr_script_path() {
+    const char* env = getenv("WANYI_ASR_SCRIPT");
+    if (env != nullptr && *env != '\0') return env;
+#ifdef WANYI_HOST_ASR_SCRIPT_PATH
+    if (access(WANYI_HOST_ASR_SCRIPT_PATH, R_OK) == 0) return WANYI_HOST_ASR_SCRIPT_PATH;
+#endif
+    const char* source = getenv("WANYI_SOURCE_DIR");
+    if (source != nullptr && *source != '\0') {
+        const std::string candidate = std::string(source) + "/platform/host/asr.py";
+        if (access(candidate.c_str(), R_OK) == 0) return candidate;
+    }
+    return "platform/host/asr.py";
+}
+
+std::string asr_python() {
+    const char* py_env = getenv("WANYI_ASR_PYTHON");
+    return py_env != nullptr && *py_env != '\0' ? std::string(py_env) : std::string("python3");
+}
+
+// Builds the helper command: python -u asr.py <mode> ... (with --models when
+// WANYI_ASR_DIR is set, and --seconds for listen).
+std::string asr_command(const std::string& mode, const std::string& audio_path, int seconds) {
+    std::string command = shell_quote(asr_python()) + " -u " +
+                          shell_quote(asr_script_path()) + " " + mode;
+    if (mode == "transcribe") command += " " + shell_quote(audio_path);
+    if (mode == "listen") {
+        const int bounded = std::max(1, std::min(seconds <= 0 ? 15 : seconds, 60));
+        command += " --seconds " + std::to_string(bounded);
+    }
+    const char* models = getenv("WANYI_ASR_DIR");
+    if (models != nullptr && *models != '\0') command += " --models " + shell_quote(models);
+    return command;
+}
+
+// Consumes one helper line ("meta\tkind\tdir", "partial\ttext", "final\ttext",
+// "error\tmessage") into `out`; returns the kind, or empty for a malformed line.
+// Interim partial text goes to `on_partial` and never overwrites the final
+// transcript.
+std::string apply_asr_line(const std::string& raw, SpeechResult& out,
+                           const std::function<void(const std::string&)>& on_partial) {
+    const std::string line = trim(raw);
+    if (line.empty()) return {};
+    const std::size_t tab = line.find('\t');
+    if (tab == std::string::npos) return {};
+    const std::string kind = line.substr(0, tab);
+    const std::string rest = line.substr(tab + 1);
+    if (kind == "meta") {
+        const std::size_t second = rest.find('\t');
+        out.engine = second == std::string::npos ? rest : rest.substr(0, second);
+        out.model_dir = second == std::string::npos ? std::string() : rest.substr(second + 1);
+    } else if (kind == "partial") {
+        if (on_partial) on_partial(rest);
+    } else if (kind == "final") {
+        out.text = rest;
+        out.error.clear();
+    } else if (kind == "error") {
+        out.text.clear();
+        out.error = rest;
+    }
+    return kind;
+}
+
+}  // namespace
+
+bool LinuxOs::transcribe_speech(const std::string& audio_path, int seconds,
+                                const std::function<void(const std::string&)>& on_partial,
+                                SpeechResult& out) const {
+    out = SpeechResult{};
+    const std::string script = asr_script_path();
+    if (access(script.c_str(), R_OK) != 0) {
+        out.error = "ASR helper missing: " + script;
+        return false;
+    }
+    if (audio_path.empty()) {
+        // Microphone: stream partial transcripts while the helper records and
+        // decodes (stopping at an endpoint or the time limit). Reading the
+        // pipe in slices keeps a partial-progress callback usable by a UI.
+        const int bounded = std::max(1, std::min(seconds <= 0 ? 15 : seconds, 60));
+        std::string command = asr_command("listen", {}, bounded);
+        const char* path_env = getenv("PATH");
+        if (path_env != nullptr && *path_env != '\0') {
+            command = std::string("PATH='") + path_env + "' " + command;
+        }
+        // Bounded by the helper's own --seconds plus model startup; the outer
+        // timeout is a backstop so a wedged recorder can never block the app.
+        command = "timeout " + std::to_string(bounded + 20) + " sh -c " + shell_quote(command) +
+                  " 2>/dev/null";
+        FILE* pipe = popen(command.c_str(), "r");
+        if (pipe == nullptr) {
+            out.error = "cannot start the speech recognizer";
+            return false;
+        }
+        std::string pending;
+        bool saw_final = false;
+        char buffer[2048];
+        while (true) {
+            const std::size_t got = std::fread(buffer, 1, sizeof(buffer), pipe);
+            if (got == 0) break;
+            pending.append(buffer, got);
+            std::size_t nl = 0;
+            while ((nl = pending.find('\n')) != std::string::npos) {
+                const std::string kind =
+                    apply_asr_line(pending.substr(0, nl), out, on_partial);
+                pending.erase(0, nl + 1);
+                if (kind == "final") saw_final = true;
+            }
+        }
+        const int status = pclose(pipe);
+        if (!pending.empty()) {
+            const std::string kind = apply_asr_line(pending, out, on_partial);
+            if (kind == "final") saw_final = true;
+        }
+        if (!out.error.empty()) return false;
+        if (!saw_final) {
+            out.error = status == 0
+                            ? "speech recognition returned no transcript"
+                            : "speech recognizer failed (exit " +
+                                  std::to_string(WIFEXITED(status) ? WEXITSTATUS(status)
+                                                                   : status) +
+                                  ")";
+            return false;
+        }
+        return true;
+    }
+    // Audio file: run to completion and take the final line.
+    const std::string command = asr_command("transcribe", audio_path, 0);
+    const std::string output = capture(command, 120, 64 * 1024);
+    if (output.empty()) {
+        out.error = "speech recognizer produced no output (" + command + ")";
+        return false;
+    }
+    std::istringstream lines(output);
+    std::string line;
+    bool saw_final = false;
+    while (std::getline(lines, line)) {
+        const std::string kind = apply_asr_line(line, out, on_partial);
+        if (kind == "final") saw_final = true;
+    }
+    if (!out.error.empty()) return false;
+    if (!saw_final) {
+        out.error = "speech recognition returned no transcript";
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+// Path to the bundled TTS helper script (platform/host/tts.py).
+std::string tts_script_path() {
+    const char* env = getenv("WANYI_TTS_SCRIPT");
+    if (env != nullptr && *env != '\0') return env;
+#ifdef WANYI_HOST_TTS_SCRIPT_PATH
+    if (access(WANYI_HOST_TTS_SCRIPT_PATH, R_OK) == 0) return WANYI_HOST_TTS_SCRIPT_PATH;
+#endif
+    const char* source = getenv("WANYI_SOURCE_DIR");
+    if (source != nullptr && *source != '\0') {
+        const std::string candidate = std::string(source) + "/platform/host/tts.py";
+        if (access(candidate.c_str(), R_OK) == 0) return candidate;
+    }
+    return "platform/host/tts.py";
+}
+
+std::string tts_python() {
+    const char* py_env = getenv("WANYI_TTS_PYTHON");
+    return py_env != nullptr && *py_env != '\0' ? std::string(py_env) : std::string("python3");
+}
+
+// Single-quotes text for sh while keeping newlines (a reply may span lines and
+// tts.py splits sentences on them); shell single quotes accept literal
+// newlines.
+std::string tts_quote(const std::string& text) {
+    std::string out = "'";
+    for (char c : text) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+// Builds the helper command: python -u tts.py speak [options] -- <text> (with
+// --models when WANYI_TTS_DIR is set, --player when WANYI_TTS_PLAYER is set,
+// and --out when WANYI_TTS_OUT overrides playback with a WAV file). The text
+// follows `--` so a reply starting with "-" is not read as an option.
+std::string tts_command(const std::string& text) {
+    std::string command = shell_quote(tts_python()) + " -u " +
+                          shell_quote(tts_script_path()) + " speak";
+    const char* models = getenv("WANYI_TTS_DIR");
+    if (models != nullptr && *models != '\0') command += " --models " + shell_quote(models);
+    const char* player = getenv("WANYI_TTS_PLAYER");
+    if (player != nullptr && *player != '\0') command += " --player " + shell_quote(player);
+    const char* out = getenv("WANYI_TTS_OUT");
+    if (out != nullptr && *out != '\0') command += " --out " + shell_quote(out);
+    command += " -- " + tts_quote(text);
+    return command;
+}
+
+// Consumes one helper line ("meta\tkind\tdir", "ready\t...", "final\ttext",
+// "error\tmessage") into `out`; returns the kind, or empty for a malformed
+// line or a progress line (ready).
+std::string apply_tts_line(const std::string& raw, SpeechOutput& out, bool& ready) {
+    const std::string line = trim(raw);
+    if (line.empty()) return {};
+    const std::size_t tab = line.find('\t');
+    if (tab == std::string::npos) return {};
+    const std::string kind = line.substr(0, tab);
+    const std::string rest = line.substr(tab + 1);
+    if (kind == "meta") {
+        const std::size_t second = rest.find('\t');
+        out.engine = second == std::string::npos ? rest : rest.substr(0, second);
+        out.model_dir = second == std::string::npos ? std::string() : rest.substr(second + 1);
+    } else if (kind == "ready") {
+        ready = true;
+    } else if (kind == "final") {
+        out.error.clear();
+    } else if (kind == "error") {
+        out.error = rest;
+    }
+    return kind;
+}
+
+}  // namespace
+
+LinuxOs::~LinuxOs() {
+    // Stop any speech still running when the agent exits.
+    if (speech_pid_ > 0) {
+        kill(-static_cast<pid_t>(speech_pid_), SIGTERM);
+        kill(static_cast<pid_t>(speech_pid_), SIGTERM);
+        int status = 0;
+        (void)waitpid(static_cast<pid_t>(speech_pid_), &status, 0);
+        speech_pid_ = -1;
+    }
+}
+
+bool LinuxOs::speak_text(const std::string& text, SpeechOutput& out) const {
+    out = SpeechOutput{};
+    // Empty text cancels speech in progress and is not an error.
+    if (text.empty()) {
+        if (speech_pid_ > 0) {
+            kill(-static_cast<pid_t>(speech_pid_), SIGTERM);
+            kill(static_cast<pid_t>(speech_pid_), SIGTERM);
+            int status = 0;
+            (void)waitpid(static_cast<pid_t>(speech_pid_), &status, 0);
+            speech_pid_ = -1;
+        }
+        return true;
+    }
+    const std::string script = tts_script_path();
+    if (access(script.c_str(), R_OK) != 0) {
+        out.error = "TTS helper missing: " + script;
+        return false;
+    }
+    // Replace any previous utterance: kill the old helper's process group
+    // (helper + player), so buffered audio stops too.
+    if (speech_pid_ > 0) {
+        kill(-static_cast<pid_t>(speech_pid_), SIGTERM);
+        kill(static_cast<pid_t>(speech_pid_), SIGTERM);
+        int status = 0;
+        (void)waitpid(static_cast<pid_t>(speech_pid_), &status, 0);
+        speech_pid_ = -1;
+    }
+    const std::string command = tts_command(text);
+    int out_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        out.error = "cannot start the speech synthesizer";
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        out.error = "cannot start the speech synthesizer";
+        return false;
+    }
+    if (pid == 0) {
+        // Child: own process group (so cancelling kills the player too),
+        // stdin from /dev/null, stdout into the pipe, stderr to /dev/null
+        // (the helper reports errors on stdout). The helper exits on its own
+        // when the agent goes away.
+        setpgid(0, 0);
+        close(out_pipe[0]);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        close(out_pipe[1]);
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        const char* path_env = getenv("PATH");
+        if (path_env != nullptr && *path_env != '\0') setenv("PATH", path_env, 1);
+        execlp("sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    close(out_pipe[1]);
+    speech_pid_ = static_cast<int>(pid);
+    // Read until `ready` (first utterance synthesized and playback started)
+    // or the helper exits. A reply made only of code is `silent` or `quiet`
+    // and finishes without audio; that is not an error either.
+    std::string pending;
+    bool ready = false;
+    bool saw_error = false;
+    while (!ready) {
+        char buffer[512];
+        const ssize_t got = read(out_pipe[0], buffer, sizeof(buffer));
+        if (got <= 0) break;
+        pending.append(buffer, static_cast<std::size_t>(got));
+        std::size_t nl = 0;
+        while ((nl = pending.find('\n')) != std::string::npos) {
+            const std::string kind = apply_tts_line(pending.substr(0, nl), out, ready);
+            pending.erase(0, nl + 1);
+            if (kind == "error") saw_error = true;
+        }
+    }
+    if (!ready && !pending.empty()) {
+        const std::string kind = apply_tts_line(pending, out, ready);
+        if (kind == "error") saw_error = true;
+    }
+    // `ready` is the wait point: the helper keeps speaking in the background
+    // after the pipe is closed (its stdout writes are best-effort). When the
+    // helper ended before ready, collect the exit status and reap it.
+    if (!ready) {
+        close(out_pipe[0]);
+        int status = 0;
+        (void)waitpid(static_cast<pid_t>(speech_pid_), &status, 0);
+        speech_pid_ = -1;
+        if (saw_error || !out.error.empty()) {
+            if (out.error.empty()) out.error = "speech synthesis failed";
+            return false;
+        }
+        // `silent`/`quiet`: nothing speakable (e.g. a reply that was only
+        // code); the agent stays silent rather than reporting an error.
+        return true;
+    }
+    close(out_pipe[0]);
+    return true;
 }
 
 }  // namespace agent::host

@@ -6,3 +6,5 @@
 *.keras
 *.gguf
 ppocr_keys_v1.txt
+asr/
+tts/

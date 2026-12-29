@@ -12,7 +12,8 @@
 //   wanyi_host_agent [--backend claude|stub] [--settings PATH] [--db PATH]
 //                    [--workspace DIR] [--router-model MODEL] [--trace] [--show-cot]
 //
-// Commands: /new [text], /resume <id> <text>, /tasks, /context, /cot, /sleep, /quit.
+// Commands: /new [text], /resume <id> <text>, /tasks, /context, /cot, /sleep,
+//           /voice [audio-file | seconds], /tts [on|off], /quit.
 
 #include "agent/agent_core.hpp"
 #include "agent/basic_rules.hpp"
@@ -251,7 +252,9 @@ private:
 
 class HostOutput final : public IAgentOutput {
 public:
-    HostOutput(Terminal& term, host::HookRunner& hooks) : term_(term), hooks_(hooks) {}
+    HostOutput(Terminal& term, host::HookRunner& hooks,
+               const host::IOsPrimitives& os, const bool& speak_replies)
+        : term_(term), hooks_(hooks), os_(os), speak_replies_(speak_replies) {}
     bool publish(const AgentResponse& response) noexcept override {
         last = response;
         ++count;
@@ -260,8 +263,9 @@ public:
         } else {
             term_.show_response(response);
         }
+        const std::string text(response.text.c_str(), response.text.size());
         host::HookPayload payload;
-        payload.text.assign(response.text.c_str(), response.text.size());
+        payload.text = text;
         payload.task_id = response.task_id;
         payload.is_error = response.is_error;
         host::HookEvent event = host::HookEvent::turn_finished;
@@ -273,6 +277,16 @@ public:
             event = host::HookEvent::error;
         }
         hooks_.fire(event, payload);
+        // Speech output (platform capability): with `/tts on`, replies and
+        // approval requests are spoken while the terminal stays usable.
+        if (speak_replies_ && !response.is_error && !text.empty() &&
+            (response.kind == ResponseKind::reply ||
+             response.kind == ResponseKind::approval_request)) {
+            host::SpeechOutput speech;
+            if (!os_.speak_text(text, speech) && !speech.error.empty()) {
+                std::cerr << "tts: " << speech.error << "\n";
+            }
+        }
         return true;
     }
     AgentResponse last;
@@ -281,6 +295,8 @@ public:
 private:
     Terminal& term_;
     host::HookRunner& hooks_;
+    const host::IOsPrimitives& os_;
+    const bool& speak_replies_;
 };
 
 // Trace adapter that combines the human-readable terminal events (tool calls,
@@ -325,6 +341,7 @@ struct Options {
     std::string plugins_dir;
     std::string hooks_dir;
     bool notify = true;
+    bool speak = false;
     std::string router_model;
 };
 
@@ -417,6 +434,8 @@ bool parse_options(int argc, char** argv, Options& options) {
             options.hooks_dir = argv[++i];
         } else if (arg == "--no-notify") {
             options.notify = false;
+        } else if (arg == "--speak") {
+            options.speak = true;
         } else if (arg == "--router-model" && has_value) {
             options.router_model = argv[++i];
         } else if (arg == "--trace") {
@@ -443,7 +462,8 @@ int main(int argc, char** argv) {
         std::cerr << "usage: " << argv[0]
                   << " [--backend claude|stub] [--settings PATH] [--db PATH]"
                      " [--workspace DIR] [--skills DIR] [--plugins DIR] [--hooks DIR]"
-                     " [--router-model MODEL] [--trace] [--show-cot] [--no-stream] [--no-notify]\n";
+                     " [--router-model MODEL] [--trace] [--show-cot] [--no-stream] [--no-notify]"
+                     " [--speak]\n";
         return 2;
     }
 
@@ -560,7 +580,8 @@ int main(int argc, char** argv) {
     LoopbackNetworkClient network;
     Terminal terminal;
     terminal.configure(options.show_cot);
-    HostOutput output(terminal, hooks);
+    bool speak_replies = options.speak;
+    HostOutput output(terminal, hooks, os_backend, speak_replies);
 
     // Model backends: Claude Messages (Anthropic-compatible) from the user's
     // Claude Code settings, or the deterministic local stubs.
@@ -771,7 +792,8 @@ int main(int argc, char** argv) {
     std::cout << "Host agent (" << model_description << "), workspace "
               << workspace_path.string() << ", skills " << skills.skills().size()
               << ", plugins " << plugins.plugins().size() << "\n"
-              << "Commands: /new [text], /resume <id> <text>, /tasks, /context, /cot, /sleep, /quit\n";
+              << "Commands: /new [text], /resume <id> <text>, /tasks, /context, /cot, /sleep, "
+                 "/voice [audio-file | seconds], /tts [on|off], /quit\n";
 
     const auto start = std::chrono::steady_clock::now();
     const auto now_ms = [&start] {
@@ -955,6 +977,88 @@ int main(int argc, char** argv) {
                 }
             }
             continue;
+        }
+        if (line == "/tts" || line.compare(0, 5, "/tts ") == 0) {
+            // Speech output (platform capability): when on, every reply and
+            // approval request is spoken through the local TTS model while
+            // the terminal stays usable; a new reply replaces the speech.
+            const std::string arg = line.size() > 5 ? trim_copy(line.substr(5)) : "";
+            if (arg.empty()) {
+                std::cout << "speech output " << (speak_replies ? "on" : "off") << "\n";
+                continue;
+            }
+            if (arg == "on") {
+                speak_replies = true;
+                std::cout << "speech output on\n";
+                continue;
+            }
+            if (arg == "off") {
+                speak_replies = false;
+                host::SpeechOutput ignored;
+                (void)os_backend.speak_text({}, ignored);
+                std::cout << "speech output off\n";
+                continue;
+            }
+            std::cout << "usage: /tts [on|off]\n";
+            continue;
+        }
+        if (line == "/voice" || line.compare(0, 7, "/voice ") == 0) {
+            // Voice input is a platform capability: the Linux OS backend runs a
+            // local small model (platform/host/asr.py, sherpa-onnx), returning
+            // plain text the same way iOS/Android system speech does. The
+            // transcript becomes an ordinary user message ("[语音] ...").
+            std::string arg = line.size() > 7 ? trim_copy(line.substr(7)) : "";
+            std::string audio_path;
+            int seconds = 15;
+            std::error_code voice_ec;
+            if (!arg.empty()) {
+                if (std::filesystem::exists(arg, voice_ec)) {
+                    audio_path = arg;
+                } else {
+                    char* end = nullptr;
+                    const long parsed = std::strtol(arg.c_str(), &end, 10);
+                    if (end == arg.c_str() || *end != '\0' || parsed < 1 || parsed > 60) {
+                        std::cout << "usage: /voice [audio-file | seconds]\n";
+                        continue;
+                    }
+                    seconds = static_cast<int>(parsed);
+                }
+            }
+            // Don't let the microphone hear the assistant's own speech.
+            {
+                host::SpeechOutput ignored;
+                (void)os_backend.speak_text({}, ignored);
+            }
+            std::cout << (audio_path.empty()
+                              ? "voice    | listening (" + std::to_string(seconds) +
+                                    "s, Enter stops)..."
+                              : "voice    | transcribing " + audio_path + "...")
+                      << "\n"
+                      << std::flush;
+            std::string last_partial;
+            SpeechResult speech;
+            const bool voice_ok = os_backend.transcribe_speech(
+                audio_path, seconds,
+                [&last_partial](const std::string& partial) {
+                    if (partial.empty() || partial == last_partial) return;
+                    last_partial = partial;
+                    std::cout << "voice    | " << partial << "\n" << std::flush;
+                },
+                speech);
+            if (!voice_ok) {
+                std::cout << "voice    | " << (speech.error.empty() ? "speech recognition failed"
+                                                                    : speech.error)
+                          << "\n";
+                continue;
+            }
+            if (speech.text.empty()) {
+                std::cout << "voice    | (no speech heard)\n";
+                continue;
+            }
+            if (speech.text != last_partial) {
+                std::cout << "voice    | " << speech.text << "\n";
+            }
+            line = "[语音] " + speech.text;
         }
         AgentEvent event;
         event.id = event_id++;

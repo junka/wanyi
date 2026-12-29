@@ -28,6 +28,7 @@
 // or a short error text, never throw. Paths/files are read under the given
 // workspace or the user's home directory only when explicitly selected.
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -113,6 +114,30 @@ struct LocationReading {
     bool has_coords = false;
     std::string source;    // "wifi-bssid" | "ip" | "none"
     std::string ssid;      // active wifi SSID, when known
+};
+
+// Speech-to-text result for the user's own voice input (transcribe_speech).
+// ASR is a platform capability, not an agent-core interface: the platform
+// turns speech into ordinary user text (iOS SFSpeechRecognizer, Android
+// SpeechRecognizer, a local small model on the Linux desktop), so the core
+// only ever sees a user_text event.
+struct SpeechResult {
+    std::string text;
+    std::string engine;    // e.g. "transducer" / "zipformer2_ctc" (local model kinds)
+    std::string model_dir; // where the local model was loaded from, if any
+    std::string error;
+    // A successful transcription may still be empty (no speech was heard).
+    bool ok() const noexcept { return error.empty(); }
+};
+
+// Text-to-speech info for speak_text. Like ASR, speech output is a platform
+// capability (iOS AVSpeechSynthesizer, Android TextToSpeech, a local small
+// model on the Linux desktop); the agent core only produces text.
+struct SpeechOutput {
+    std::string engine;    // e.g. "vits" / "matcha" (local model kinds)
+    std::string model_dir; // where the local model was loaded from, if any
+    std::string error;
+    bool ok() const noexcept { return error.empty(); }
 };
 
 // One element found by inspect_ui: what it is (readable text, editable field
@@ -279,6 +304,39 @@ public:
         return reading;
     }
 
+    // Speech recognition for voice input. `audio_path` empty records the
+    // microphone for up to `seconds` (stopping at the recognizer's endpoint /
+    // trailing silence; an interactive Enter stops early); non-empty
+    // transcribes that audio file. `on_partial` (optional) receives interim
+    // text while recording. Fills `out`; returns true when a transcript was
+    // produced. A platform without a recognizer reports unsupported instead
+    // of inventing text.
+    virtual bool transcribe_speech(
+        const std::string& audio_path, int seconds,
+        const std::function<void(const std::string&)>& on_partial,
+        SpeechResult& out) const {
+        (void)audio_path;
+        (void)seconds;
+        (void)on_partial;
+        out = SpeechResult{};
+        out.error = "speech recognition unsupported on this platform";
+        return false;
+    }
+
+    // Speech output for spoken replies. Speaks `text` aloud through the
+    // platform's speech engine; empty `text` stops any speech in progress and
+    // new text replaces the previous utterance. Non-blocking: returns once
+    // synthesis/playback has started (the first sentence is ready), so the
+    // caller keeps accepting input while the reply is spoken. Fills `out` with
+    // the engine/model used or the error; returns false when the platform has
+    // no speech output or it failed to start. Defaults report unsupported.
+    virtual bool speak_text(const std::string& text, SpeechOutput& out) const {
+        (void)text;
+        out = SpeechOutput{};
+        out.error = "speech output unsupported on this platform";
+        return false;
+    }
+
     // Notifications.
     virtual std::string notify(const std::string& title, const std::string& text) const = 0;
 
@@ -354,6 +412,7 @@ std::string x11_keysym_name(const std::string& key);
 class LinuxOs final : public IOsPrimitives {
 public:
     explicit LinuxOs(std::string home = {}) noexcept : home_(std::move(home)) {}
+    ~LinuxOs() override;
 
     std::string notify(const std::string& title, const std::string& text) const override;
     std::string get_clipboard() const override;
@@ -376,9 +435,16 @@ public:
     std::string desktop_input_window(const std::string& target,
                                      const std::string& command) const override;
     LocationReading location_reading() const override;
+    bool transcribe_speech(const std::string& audio_path, int seconds,
+                           const std::function<void(const std::string&)>& on_partial,
+                           SpeechResult& out) const override;
+    bool speak_text(const std::string& text, SpeechOutput& out) const override;
 
 private:
     std::string home_;
+    // Pid of the background TTS helper currently speaking (-1 when none);
+    // mutable so the const speak_text can track/replace it.
+    mutable int speech_pid_ = -1;
 };
 
 }  // namespace agent::host

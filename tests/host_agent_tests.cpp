@@ -1579,6 +1579,113 @@ bool test_speech() {
     return ok;
 }
 
+// Speech output is a platform capability (IOsPrimitives::speak_text): LinuxOs
+// runs platform/host/tts.py against a local small model. The helper protocol
+// is exercised with a fake script; a real model render happens when
+// WANYI_TTS_DIR or ~/.wanyi-host/models/tts holds one.
+bool test_tts() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("wanyi_host_tts_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    // 1. Helper protocol: meta + ready, then the helper keeps running in the
+    //    background; speak_text returns once playback has started.
+    const fs::path fake_ok = root / "fake_tts.py";
+    {
+        std::ofstream out(fake_ok);
+        out << "import sys, time\n"
+            << "print('meta\\tvits\\t/models/tts', flush=True)\n"
+            << "print('ready\\tchunks=2\\tplayer=fake', flush=True)\n"
+            << "time.sleep(0.3)\n"
+            << "print('final\\tspoken', flush=True)\n";
+    }
+    fs::permissions(fake_ok, fs::perms::owner_all, fs::perm_options::add, ec);
+    setenv("WANYI_TTS_SCRIPT", fake_ok.c_str(), 1);
+    LinuxOs os(root.string());
+    SpeechOutput result;
+    bool ok = expect(os.speak_text("你好世界", result) && result.engine == "vits" &&
+                         result.model_dir == "/models/tts" && result.ok(),
+                     "speak_text resolves the engine/model once playback has started");
+    // Empty text cancels speech and is not an error.
+    ok = expect(os.speak_text({}, result) && result.ok(),
+                "empty speak_text cancels speech without error") && ok;
+    // 2. Helper errors surface as the SpeechOutput error.
+    const fs::path fake_err = root / "fake_tts_err.py";
+    {
+        std::ofstream out(fake_err);
+        out << "print('error\\tTTS model not found', flush=True)\n"
+            << "raise SystemExit(1)\n";
+    }
+    fs::permissions(fake_err, fs::perms::owner_all, fs::perm_options::add, ec);
+    setenv("WANYI_TTS_SCRIPT", fake_err.c_str(), 1);
+    SpeechOutput failed;
+    ok = expect(!os.speak_text("你好", failed) && failed.error == "TTS model not found",
+                "a helper error is reported as the speech output error") && ok;
+    // A reply with nothing speakable (code only) ends silently, no error.
+    const fs::path fake_quiet = root / "fake_tts_quiet.py";
+    {
+        std::ofstream out(fake_quiet);
+        out << "print('meta\\tvits\\t/models/tts', flush=True)\n"
+            << "print('final\\tsilent', flush=True)\n";
+    }
+    fs::permissions(fake_quiet, fs::perms::owner_all, fs::perm_options::add, ec);
+    setenv("WANYI_TTS_SCRIPT", fake_quiet.c_str(), 1);
+    SpeechOutput quiet;
+    ok = expect(os.speak_text("```code```", quiet) && quiet.ok(),
+                "a silent (code-only) reply is not an error") && ok;
+    unsetenv("WANYI_TTS_SCRIPT");
+    // 3. A platform without TTS says unsupported instead of failing silently.
+    struct NoSpeechOs final : IOsPrimitives {
+        std::string notify(const std::string&, const std::string&) const override { return {}; }
+        std::string get_clipboard() const override { return {}; }
+        std::string set_clipboard(const std::string&) const override { return {}; }
+        std::string open_url(const std::string&) const override { return {}; }
+        std::string system_info(SystemStatus*) const override { return {}; }
+        std::string calendar_lookup(const std::string&) const override { return {}; }
+        std::string contacts_lookup(const std::string&) const override { return {}; }
+        std::string location() const override { return {}; }
+        std::string system_action(const std::string&) const override { return {}; }
+    } no_speech;
+    SpeechOutput unsupported;
+    ok = expect(!no_speech.speak_text("你好", unsupported) &&
+                    unsupported.error.find("unsupported") != std::string::npos,
+                "platforms without TTS report unsupported") && ok;
+    // 4. Real model: optional, renders a reply to a WAV file through the real
+    //    helper and model when they exist locally (no audio device needed).
+    const char* tts_dir = std::getenv("WANYI_TTS_DIR");
+    const std::string model_dir = tts_dir != nullptr && *tts_dir != '\0'
+                                      ? std::string(tts_dir)
+                                      : std::string(std::getenv("HOME") ? std::getenv("HOME") : "") +
+                                            "/.wanyi-host/models/tts";
+    const char* script_env = std::getenv("WANYI_TTS_TEST_SCRIPT");
+    const std::string script = script_env != nullptr && *script_env != '\0'
+                                   ? std::string(script_env)
+                                   : std::string(std::getenv("WANYI_SOURCE_DIR")
+                                                     ? std::getenv("WANYI_SOURCE_DIR")
+                                                     : ".") +
+                                         "/platform/host/tts.py";
+    if (fs::exists(fs::path(model_dir) / "tokens.txt", ec) &&
+        fs::exists(fs::path(model_dir) / "lexicon.txt", ec) && fs::exists(script, ec)) {
+        const fs::path wav = root / "tts.wav";
+        setenv("WANYI_TTS_SCRIPT", script.c_str(), 1);
+        setenv("WANYI_TTS_DIR", model_dir.c_str(), 1);
+        setenv("WANYI_TTS_OUT", wav.c_str(), 1);
+        SpeechOutput real;
+        const bool spoke = os.speak_text("你好，这是语音合成测试。", real);
+        unsetenv("WANYI_TTS_SCRIPT");
+        unsetenv("WANYI_TTS_DIR");
+        unsetenv("WANYI_TTS_OUT");
+        ok = expect(spoke && real.ok() && real.engine == "vits" &&
+                        fs::exists(wav, ec) && fs::file_size(wav, ec) > 1000,
+                    "the local small model renders a WAV through the real helper") && ok;
+    } else {
+        std::cout << "(real TTS model check skipped; fetch_models.sh --tts)\n";
+    }
+    fs::remove_all(root, ec);
+    return ok;
+}
+
 bool test_plugins() {
     namespace fs = std::filesystem;
     const fs::path root = fs::temp_directory_path() / ("wanyi_host_plug_" + std::to_string(::getpid()));
@@ -1939,6 +2046,7 @@ int main() {
     ok = test_hooks() && ok;
     ok = test_os_primitives() && ok;
     ok = test_speech() && ok;
+    ok = test_tts() && ok;
     ok = test_skills() && ok;
     ok = test_plugins() && ok;
     ok = test_sleep_consolidation() && ok;

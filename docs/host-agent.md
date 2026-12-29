@@ -20,6 +20,7 @@
 | `--trace` | 把 core 的 trace 事件打到 stderr |
 | `--show-cot` | 打印模型返回的 thinking 文本（也可在会话中用 `/cot` 开关） |
 | `--no-stream` | 关闭流式输出（默认开启：模型请求带 `stream: true`，thinking 与回复文本增量实时打印） |
+| `--speak` | 启动即打开回复语音播报（等同会话内 `/tts on`） |
 
 任务路由默认也用主模型：配置里的小模型（`GLM-5.3-Flash-N`）在网关中对路由请求长时间不返回，会拖到 20 s 超时后退回“继续当前任务”，导致无法切换任务；改用主模型后路由约 0.5 s 返回。
 
@@ -162,6 +163,7 @@
 | 摄像头 | `camera` | `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1`，缩到 640 宽 JPEG，解析 SOF 取尺寸 | AVCaptureSession / CameraX / V4L2 |
 | 桌面输入 | `desktop_control` | 默认全局：`dlopen` libX11 + libXtst 的 `XTestFake*`（指针、按键、组合键、滚轮、keydown/keyup）；字符键入按 X 键盘布局用 `XkbKeycodeToKeysym` 判断是否需要 Shift（大小写/符号正确）；非 ASCII 走剪贴板粘贴（xclip/xsel/wl-copy，都没有时由后台 Tk 进程持有 X11 选区）；`scroll [x y]` 先移动指针再滚轮（左右用 button 6/7）；坐标按 截图/屏幕 比例放大。后台：`window <目标>;` 之后的动作走 `desktop_input_window(target, command)`，用 `XSendEvent` 合成 KeyPress/KeyRelease/ButtonPress/ButtonRelease/MotionNotify 直发给目标窗口（不移动真实指针、不改焦点/堆叠），自己维护 modifier `state` 掩码（Shift=1/Control=4/Alt=8/Super=64/Button1=256），坐标经 `XTranslateCoordinates(root→win)` 转成窗口局部坐标再作为 `x_root/y_root = 窗口原点 + 局部坐标` 发出 | CGEvent / Accessibility / ADB input / 不可用（iOS） |
 | 语音识别 | `/voice` → `transcribe_speech` | `asr.py` + sherpa-onnx 本地流式 zipformer 小模型（`arecord`/`pw-record` 录音，端点或 Enter 结束，partial 实时回调，文件路径用 ffmpeg 解码），不联网 | SFSpeechRecognizer（iOS）/ SpeechRecognizer（Android） |
+| 语音播报 | `/tts` → `speak_text` | `tts.py` + sherpa-onnx 本地 VITS 小模型（逐句合成边合成边播放，`pw-play`/`paplay`/`aplay`/`ffplay`），不联网 | AVSpeechSynthesizer（iOS）/ TextToSpeech（Android） |
 
 要点：
 - 接口是 `IOsPrimitives`（纯虚类），`HostToolExecutor::set_os()` 注入实现，`host_agent.cpp` 注入 `LinuxOs`；所有方法同步、有界、不抛异常。
@@ -288,9 +290,19 @@
 - **入口**：`/voice [audio-file | seconds]`（`app/host_agent.cpp`）。`/voice /path/a.wav` 转写文件；`/voice` 或 `/voice 10` 录麦克风（默认 15 秒，1–60），中间结果打一行 `voice | <partial>`，最终以 `[语音] <文本>` 作为普通用户消息进入当前会话（和 iOS/Android 的 `[语音] ` 前缀一致）。没听清（空文本）只提示 `(no speech heard)` 不发消息；模型/麦克风缺失给出明确错误。
 - **测试**：`host_agent_tests` 的 `test_speech` 用假 `asr.py` 覆盖协议（partial 回调、final、音频文件、错误、无平台能力报 unsupported）；设置 `WANYI_ASR_TEST_WAV` 且模型目录存在时额外跑真实模型转写。
 
+## 2k-3. 语音播报（`/tts`，平台层本地小模型 TTS）
+
+语音合成（TTS）和 ASR 对应，同样是**平台能力**，不在 agent core 里定义接口：各端自己把回复文本变成声音——iOS 用 `AVSpeechSynthesizer`（`ios/App/Voice.swift`）、Android 用 `TextToSpeech`（`android/.../voice/Voice.kt` 的 `Speaker`），Linux 桌面用**本地小模型**（sherpa-onnx VITS，`vits-zh-hf-fanchen-C`，约 121 MB，Apache-2.0；中文，不联网，文本不出本机）。核心只产出文本，播报由平台层完成。
+
+- **接口**：`IOsPrimitives::speak_text(text, SpeechOutput&)`（`platform/host/os_primitives.hpp`）。空 `text` 立即停止当前播报；非空时开始播报新回复并**替换**上一条（非阻塞：首句合成、播放开始后立即返回，终端继续可输入）；`SpeechOutput` 带回 `engine`（`vits`/`matcha`）和 `model_dir`，平台没有播报能力或启动失败时返回 `error`，不静默吞掉。仅代码的回复（`silent`/`quiet`）不算错误，只是不出声。
+- **实现**：`LinuxOs::speak_text`（`os_primitives.cpp`）把 `platform/host/tts.py speak` 放进独立进程组（`setpgid`，取消时连播放器一起结束），读 `meta/ready/error` 行；`tts.py` 去掉 markdown 代码块/链接/强调，按句号/问号/换行分句，逐句 `OfflineTts.generate` 后把 16-bit 单声道 PCM 流进 `pw-play`（没有则 `paplay`/`aplay`/`ffplay`，`WANYI_TTS_PLAYER` 可覆盖），所以第一句就出声而不是等整段合成完；`WANYI_TTS_OUT` 把结果写成 WAV（测试用，不播放）。播放器退出（被新播报替换、用户停止）即停止后续合成；helper 发现父进程退出也会自行结束。
+- **模型**：默认 `~/.wanyi-host/models/tts`，`WANYI_TTS_DIR` 可覆盖，也会找 `sim/models/tts`；`sim/tools/fetch_models.sh --tts` 下载（`HF_ENDPOINT` 可指向镜像，校验 SHA-256）：`vits-zh-hf-fanchen-C.onnx` + `lexicon.txt` + `tokens.txt` + `date/number/phone/new_heteronym.fst`。也支持 matcha 布局（`model*.onnx` + `vocoder*.onnx` + `lexicon.txt` + `tokens.txt`）。运行时依赖 `python3` + `numpy` + `sherpa-onnx` 和一个播放器。
+- **入口**：`/tts [on|off]`（`app/host_agent.cpp`，`--speak` 启动即开）。打开后每条 `reply` 和 `approval_request`（审批提示会念出工具名）在打印的同时播报，出错响应不播；`/tts off` 关闭并停播；`/voice` 开始录音前也会先停播，避免麦克风听到自己的声音。新回复到达时自动替换正在播的内容。
+- **测试**：`host_agent_tests` 的 `test_tts` 用假 `tts.py` 覆盖协议（ready 后返回、engine/model、空文本取消、错误、仅代码静默、无平台能力报 unsupported）；`~/.wanyi-host/models/tts`（或 `WANYI_TTS_DIR`）有模型时额外用真实 helper/模型渲染 WAV（`WANYI_TTS_OUT`，不需要声卡）。
+
 ## 3. 交互
 
-直接输入文字；`/new` 新建一个空会话任务（不发消息给模型，自动生成「新任务 HHMM-xxxx」标题并暂停当前任务，之后输入的文字进入该会话），`/new <text>` 带首条文本新建任务，`/resume <id> <text>` 恢复暂停任务，`/tasks` 列出活跃/暂停任务，`/context` 查看当前活跃任务的上下文组成（预算、各记忆段字节数、固定容量、提示与工具数），`/cot` 打开/关闭 chain-of-thought 显示，`/sleep` 立即执行一次记忆整理，`/voice [audio-file | seconds]` 用本地小模型做语音输入（见 2k-2），`/quit` 退出。
+直接输入文字；`/new` 新建一个空会话任务（不发消息给模型，自动生成「新任务 HHMM-xxxx」标题并暂停当前任务，之后输入的文字进入该会话），`/new <text>` 带首条文本新建任务，`/resume <id> <text>` 恢复暂停任务，`/tasks` 列出活跃/暂停任务，`/context` 查看当前活跃任务的上下文组成（预算、各记忆段字节数、固定容量、提示与工具数），`/cot` 打开/关闭 chain-of-thought 显示，`/sleep` 立即执行一次记忆整理，`/voice [audio-file | seconds]` 用本地小模型做语音输入（见 2k-2），`/tts [on|off]` 开关回复语音播报（见 2k-3），`/quit` 退出。
 
 终端输出是纯文本、不做 TUI（最终由 GUI 承载），格式：
 
